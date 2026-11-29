@@ -10,6 +10,8 @@ pub use ffmpeg::FfmpegWriter;
 
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
     /// Ordem nativa do Windows.Graphics.Capture / D3D11.
@@ -32,7 +34,8 @@ impl PixelFormat {
 }
 
 /// Codec de vídeo (via encoders embutidos do ffmpeg).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum VideoCodec {
     H264,
     H265,
@@ -68,7 +71,8 @@ impl VideoCodec {
 }
 
 /// Contêiner do arquivo final.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Container {
     /// Tolerante a interrupções: mesmo travando, o arquivo aberto continua válido.
     Mkv,

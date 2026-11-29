@@ -16,6 +16,7 @@ use deskrec::capture::{self, DisplayInfo};
 use deskrec::config;
 use deskrec::encoder::{Container, PixelFormat, VideoCodec};
 use deskrec::pipeline::{self, PipelineStats, RecordingConfig, RecordingHandle};
+use deskrec::settings::AppSettings;
 use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 
 use crate::{AppWindow, MonitorItem};
@@ -59,17 +60,22 @@ pub fn run() -> Result<()> {
         ),
     };
 
+    // Preferências salvas entre execuções (ou padrões, se o JSON não existir).
+    let settings = AppSettings::load();
+    let selected = settings
+        .monitor
+        .as_deref()
+        .and_then(|name| displays.iter().position(|display| display.name == name))
+        .unwrap_or(0) as i32;
+
     ui.set_monitors(monitors);
     ui.set_backend_text(backend.into());
     ui.set_status_text(status.into());
-    ui.set_output_dir(
-        config::default_output_dir()
-            .to_string_lossy()
-            .to_string()
-            .into(),
-    );
-    ui.set_fps(30);
-    ui.set_selected_monitor(0);
+    ui.set_output_dir(settings.output_dir.to_string_lossy().to_string().into());
+    ui.set_fps(settings.fps as i32);
+    ui.set_codec(if settings.codec == VideoCodec::H265 { 1 } else { 0 });
+    ui.set_container(if settings.container == Container::Mp4 { 1 } else { 0 });
+    ui.set_selected_monitor(selected);
 
     let capturer = Rc::new(RefCell::new(capturer));
     let displays = Rc::new(RefCell::new(displays));
@@ -256,8 +262,19 @@ pub fn run() -> Result<()> {
         }
     });
 
+    ui.on_settings_changed({
+        let weak = ui.as_weak();
+        let displays = displays.clone();
+
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            persist(&ui, &displays);
+        }
+    });
+
     ui.on_browse_clicked({
         let weak = ui.as_weak();
+        let displays = displays.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -272,6 +289,7 @@ pub fn run() -> Result<()> {
                 Some(dir) => {
                     ui.set_output_dir(dir.to_string_lossy().to_string().into());
                     ui.set_status_text(format!("Pasta de saída: {}", dir.display()).into());
+                    persist(&ui, &displays);
                 }
                 None => ui.set_status_text("Seleção de pasta cancelada.".into()),
             }
@@ -279,6 +297,9 @@ pub fn run() -> Result<()> {
     });
 
     let result = ui.run().context("erro no loop de eventos do Slint");
+
+    // Última gravação de preferências cobre texto digitado sem `edited`.
+    persist(&ui, &displays);
 
     // Fechar a janela durante a gravação também precisa finalizar o arquivo.
     if let Some(capturer) = capturer.borrow_mut().as_mut() {
@@ -290,6 +311,35 @@ pub fn run() -> Result<()> {
     ticker.stop();
 
     result
+}
+
+/// Grava o estado atual da UI no `settings.json` (falha só registra aviso:
+/// não vale derrubar a gravação por causa de uma preferência).
+fn persist(ui: &AppWindow, displays: &Rc<RefCell<Vec<DisplayInfo>>>) {
+    let monitor = displays
+        .borrow()
+        .get(ui.get_selected_monitor().max(0) as usize)
+        .map(|display| display.name.clone());
+
+    let settings = AppSettings {
+        output_dir: PathBuf::from(ui.get_output_dir().to_string()),
+        fps: if ui.get_fps() == 60 { 60 } else { 30 },
+        codec: if ui.get_codec() == 1 {
+            VideoCodec::H265
+        } else {
+            VideoCodec::H264
+        },
+        container: if ui.get_container() == 1 {
+            Container::Mp4
+        } else {
+            Container::Mkv
+        },
+        monitor,
+    };
+
+    if let Err(err) = settings.save() {
+        log::warn!("falha ao salvar as configurações: {err}");
+    }
 }
 
 fn empty_monitors() -> ModelRc<MonitorItem> {

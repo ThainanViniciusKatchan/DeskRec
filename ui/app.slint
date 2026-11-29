@@ -54,6 +54,7 @@ export component AppWindow inherits Window {
     callback start-clicked();
     callback stop-clicked();
     callback browse-clicked();
+    callback settings-changed();
 
     VerticalLayout {
         padding: 18px;
@@ -134,7 +135,7 @@ export component AppWindow inherits Window {
 
                     TouchArea {
                         enabled: !root.recording;
-                        clicked => { root.selected-monitor = index; }
+                        clicked => { root.selected-monitor = index; root.settings-changed(); }
                     }
                 }
             }
@@ -193,13 +194,13 @@ export component AppWindow inherits Window {
                 label: "MKV";
                 active: root.container == 0;
                 interactive: !root.recording;
-                clicked => { root.container = 0; }
+                clicked => { root.container = 0; root.settings-changed(); }
             }
             Chip {
                 label: "MP4";
                 active: root.container == 1;
                 interactive: !root.recording;
-                clicked => { root.container = 1; }
+                clicked => { root.container = 1; root.settings-changed(); }
             }
 
             Rectangle { horizontal-stretch: 1; }
@@ -216,13 +217,13 @@ export component AppWindow inherits Window {
                 label: "H.264";
                 active: root.codec == 0;
                 interactive: !root.recording;
-                clicked => { root.codec = 0; }
+                clicked => { root.codec = 0; root.settings-changed(); }
             }
             Chip {
                 label: "H.265";
                 active: root.codec == 1;
                 interactive: !root.recording;
-                clicked => { root.codec = 1; }
+                clicked => { root.codec = 1; root.settings-changed(); }
             }
         }
 
@@ -242,6 +243,7 @@ export component AppWindow inherits Window {
                 text <=> root.output-dir;
                 placeholder-text: "Videos\\DeskRec";
                 enabled: !root.recording;
+                edited(text) => { root.settings-changed(); }
             }
 
             Button {

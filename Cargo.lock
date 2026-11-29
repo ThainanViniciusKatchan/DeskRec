@@ -1078,6 +1078,8 @@ dependencies = [
  "log",
  "pipewire",
  "rfd",
+ "serde",
+ "serde_json",
  "slint",
  "slint-build",
  "thiserror 2.0.21",
