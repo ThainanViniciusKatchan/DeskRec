@@ -1,0 +1,176 @@
+//! Validação do encoder/pipeline com frames sintéticos e `ffprobe`.
+//!
+//! Estes testes exigem `ffmpeg` e `ffprobe` no PATH; se faltarem, são ignorados
+//! (com aviso) em vez de falhar, porque o FFmpeg é dependência de runtime.
+//! Os arquivos são criados na pasta temporária do sistema e apagados no fim.
+
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use deskrec::encoder::PixelFormat;
+use deskrec::pipeline::{Frame, RecordingConfig, start};
+
+const WIDTH: u32 = 320;
+const HEIGHT: u32 = 240;
+const FPS: u32 = 30;
+
+fn tool_available(tool: &str) -> bool {
+    Command::new(tool)
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn tools_present() -> bool {
+    if tool_available("ffmpeg") && tool_available("ffprobe") {
+        return true;
+    }
+    eprintln!("ffmpeg/ffprobe ausentes no PATH: teste ignorado");
+    false
+}
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("deskrec-{tag}-{}", std::process::id()))
+}
+
+/// Preenche o buffer com um padrão determinístico (gradiente + barra móvel).
+fn paint(data: &mut [u8], frame_index: u32) {
+    let bar_start = (frame_index * 4) % WIDTH;
+
+    for (index, px) in data.chunks_exact_mut(4).enumerate() {
+        let x = (index % WIDTH as usize) as u32;
+        let y = (index / WIDTH as usize) as u32;
+
+        px[0] = (x * 255 / WIDTH) as u8; // B
+        px[1] = (y * 255 / HEIGHT) as u8; // G
+        px[2] = if x >= bar_start { 220 } else { 24 }; // R
+        px[3] = 255; // A
+    }
+}
+
+fn ffprobe_video(path: &std::path::Path) -> String {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-count_frames",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,width,height,nb_read_frames",
+            "-of",
+            "default=nw=1",
+        ])
+        .arg(path)
+        .output()
+        .expect("ffprobe não executou");
+
+    assert!(
+        output.status.success(),
+        "ffprobe falhou: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+#[test]
+fn synthetic_frames_produce_valid_mkv() {
+    if !tools_present() {
+        return;
+    }
+
+    let dir = temp_dir("synthetic");
+    std::fs::create_dir_all(&dir).unwrap();
+    let output = dir.join("synthetic.mkv");
+
+    let frames = FPS * 2; // 2 segundos
+    let mut config = RecordingConfig::new(&output, WIDTH, HEIGHT, FPS, PixelFormat::Bgra8);
+    // 1 s de buffer: absorve a inicialização do x264 sem descartar.
+    config.queue_capacity = FPS as usize;
+
+    let handle = start(config).expect("pipeline não iniciou");
+    let begin = std::time::Instant::now();
+
+    for i in 0..frames {
+        let mut data = handle.acquire();
+        paint(&mut data, i);
+        let pts = Duration::from_millis(u64::from(i) * 1000 / u64::from(FPS));
+
+        // Cadência real de captura: 30 fps, não uma rajada.
+        let due = Duration::from_millis(u64::from(i) * 1000 / u64::from(FPS));
+        while begin.elapsed() < due {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert!(handle.push(Frame::new(WIDTH, HEIGHT, pts, data)), "frame {i} recusado");
+    }
+
+    let summary = handle.finish().expect("pipeline não finalizou");
+
+    assert_eq!(summary.encoder.frames_written, u64::from(frames));
+    assert_eq!(summary.frames_dropped, 0);
+    assert!(summary.encoder.bytes > 1_000, "arquivo pequeno demais: {} bytes", summary.encoder.bytes);
+    assert_eq!(summary.encoder.output, output);
+
+    let probe = ffprobe_video(&output);
+    for expected in ["codec_name=h264", "width=320", "height=240"] {
+        assert!(probe.contains(expected), "esperado `{expected}` em:\n{probe}");
+    }
+
+    let count: u64 = probe
+        .lines()
+        .find_map(|line| line.strip_prefix("nb_read_frames="))
+        .expect("nb_read_frames ausente")
+        .trim()
+        .parse()
+        .expect("nb_read_frames inválido");
+    assert_eq!(count, u64::from(frames), "contagem de frames divergente");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn backpressure_accounts_for_every_frame() {
+    if !tools_present() {
+        return;
+    }
+
+    let dir = temp_dir("backpressure");
+    std::fs::create_dir_all(&dir).unwrap();
+    let output = dir.join("backpressure.mkv");
+
+    let mut config = RecordingConfig::new(&output, WIDTH, HEIGHT, FPS, PixelFormat::Bgra8);
+    config.queue_capacity = 1; // força o caminho de descarte
+
+    let handle = start(config).expect("pipeline não iniciou");
+    let total = 90u32;
+
+    for i in 0..total {
+        let mut data = handle.acquire();
+        paint(&mut data, i);
+        let pts = Duration::from_millis(u64::from(i) * 1000 / u64::from(FPS));
+        handle.push(Frame::new(WIDTH, HEIGHT, pts, data));
+    }
+
+    let stats = handle.stats();
+    let summary = handle.finish().expect("pipeline não finalizou");
+
+    assert_eq!(
+        summary.encoder.frames_written + summary.frames_dropped,
+        u64::from(total),
+        "todo frame precisa ser escrito ou contabilizado como descarte"
+    );
+    assert_eq!(stats.written(), summary.encoder.frames_written);
+    assert_eq!(stats.dropped(), summary.frames_dropped);
+
+    // Mesmo com descarte, o .mkv precisa continuar válido.
+    let probe = ffprobe_video(&output);
+    assert!(probe.contains("codec_name=h264"), "arquivo inválido:\n{probe}");
+    assert!(probe.contains("width=320"), "arquivo inválido:\n{probe}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}

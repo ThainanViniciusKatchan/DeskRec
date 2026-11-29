@@ -1,0 +1,8 @@
+//! Núcleo do DeskRec sem UI: configuração, captura, encoder FFmpeg e pipeline.
+//!
+//! A UI (`src/ui`) consome `capture` + `pipeline`; nada aqui depende do Slint.
+
+pub mod capture;
+pub mod config;
+pub mod encoder;
+pub mod pipeline;

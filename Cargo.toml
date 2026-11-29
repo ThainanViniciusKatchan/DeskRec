@@ -1,0 +1,35 @@
+[package]
+name = "deskrec"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"          # MSRV real: slint 1.19
+description = "Gravador de tela nativo (Windows/Linux), Rust puro + Slint + FFmpeg via stdin"
+
+[dependencies]
+slint = "1.19"                 # GUI nativa (winit + renderer), sem WebView
+crossbeam-channel = "0.5"      # canal bounded + try_send (descarte de frame)
+anyhow = "1"
+thiserror = "2"
+log = "0.4"
+env_logger = "0.11"
+dirs = "6"                     # pasta padrão ~/Videos
+time = { version = "0.3", features = ["formatting", "local-offset"] }
+
+# ---------- Windows: Windows.Graphics.Capture ----------
+[target.'cfg(windows)'.dependencies]
+windows-capture = "2.0"        # 2.0.1; WGC + DXGI, frames BGRA
+
+# ---------- Linux: portal + PipeWire, fallback X11 ----------
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["screencast", "tokio"] }
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+pipewire = "0.10"              # 0.10.1; exige libpipewire >= 0.3.62
+x11rb = "0.13"                 # fallback X11 puro (GetImage), sem dependência C
+
+[build-dependencies]
+slint-build = "1.19"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
