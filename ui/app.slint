@@ -8,6 +8,7 @@ export struct MonitorItem {
 component Chip inherits Rectangle {
     in property <string> label: "";
     in property <bool> active: false;
+    in property <bool> interactive: true;
     callback clicked();
 
     width: 60px;
@@ -26,6 +27,7 @@ component Chip inherits Rectangle {
     }
 
     TouchArea {
+        enabled: root.interactive;
         clicked => { root.clicked(); }
     }
 }
@@ -49,6 +51,7 @@ export component AppWindow inherits Window {
 
     callback start-clicked();
     callback stop-clicked();
+    callback browse-clicked();
 
     VerticalLayout {
         padding: 18px;
@@ -128,6 +131,7 @@ export component AppWindow inherits Window {
                     }
 
                     TouchArea {
+                        enabled: !root.recording;
                         clicked => { root.selected-monitor = index; }
                     }
                 }
@@ -150,11 +154,13 @@ export component AppWindow inherits Window {
             Chip {
                 label: "30";
                 active: root.fps == 30;
+                interactive: !root.recording;
                 clicked => { root.fps = 30; }
             }
             Chip {
                 label: "60";
                 active: root.fps == 60;
+                interactive: !root.recording;
                 clicked => { root.fps = 60; }
             }
 
@@ -176,10 +182,21 @@ export component AppWindow inherits Window {
             height: 16px;
         }
 
-        LineEdit {
+        HorizontalLayout {
             height: 34px;
-            text <=> root.output-dir;
-            placeholder-text: "Videos\\DeskRec";
+            spacing: 8px;
+
+            LineEdit {
+                text <=> root.output-dir;
+                placeholder-text: "Videos\\DeskRec";
+                enabled: !root.recording;
+            }
+
+            Button {
+                text: "Escolher pasta…";
+                enabled: !root.recording;
+                clicked => { root.browse-clicked(); }
+            }
         }
 
         // ---------- cronômetro / estado ----------

@@ -125,6 +125,7 @@ pub struct RecordingSummary {
 pub struct RecordingHandle {
     sink: PipelineSink,
     writer: Option<JoinHandle<Result<EncoderSummary>>>,
+    output: PathBuf,
     started: Instant,
 }
 
@@ -161,6 +162,17 @@ impl RecordingHandle {
             frames_dropped: self.sink.stats.dropped(),
             duration,
         })
+    }
+
+    /// Encerra a sessão descartando o arquivo (usado quando a captura não
+    /// conseguiu começar, para não deixar um `.mkv` vazio na pasta).
+    pub fn abort(mut self) -> Result<()> {
+        self.sink.close();
+        let result = self.join();
+        if let Err(err) = std::fs::remove_file(&self.output) {
+            log::warn!("não foi possível remover {}: {err}", self.output.display());
+        }
+        result.map(|_| ())
     }
 
     fn join(&mut self) -> Result<EncoderSummary> {
@@ -202,6 +214,7 @@ pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
     };
 
     let output = config.output.clone();
+    let output_for_thread = output.clone();
     let mut writer = FfmpegWriter::spawn(spec, &output)?;
 
     let capacity = config.queue_capacity.max(1);
@@ -230,9 +243,9 @@ pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
                     data: &frame.data,
                 };
 
-                writer
-                    .write_frame(&view)
-                    .with_context(|| format!("falha ao escrever o frame em {}", output.display()))?;
+                writer.write_frame(&view).with_context(|| {
+                    format!("falha ao escrever o frame em {}", output_for_thread.display())
+                })?;
 
                 thread_stats.written.fetch_add(1, Ordering::Relaxed);
                 // Devolve o buffer para a captura reaproveitar (ignora se cheio).
@@ -251,6 +264,7 @@ pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
             stats,
         },
         writer: Some(handle),
+        output,
         started: Instant::now(),
     })
 }
