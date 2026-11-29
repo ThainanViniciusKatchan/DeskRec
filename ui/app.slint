@@ -35,13 +35,15 @@ component Chip inherits Rectangle {
 export component AppWindow inherits Window {
     title: "DeskRec — Gravador de tela";
     width: 640px;
-    height: 560px;
+    height: 620px;
     background: #17181a;
     default-font-size: 14px;
 
     in-out property <[MonitorItem]> monitors: [];
     in-out property <int> selected-monitor: 0;
     in-out property <int> fps: 30;
+    in-out property <int> codec: 0;      // 0 = H.264, 1 = H.265
+    in-out property <int> container: 0;  // 0 = MKV, 1 = MP4
     in-out property <string> output-dir: "";
     in-out property <string> elapsed-text: "00:00:00";
     in-out property <bool> recording: false;
@@ -174,6 +176,56 @@ export component AppWindow inherits Window {
             }
         }
 
+        // ---------- formato / codec ----------
+        HorizontalLayout {
+            height: 32px;
+            spacing: 8px;
+
+            Text {
+                text: "Formato";
+                color: #9aa0a6;
+                font-size: 12px;
+                width: 64px;
+                vertical-alignment: center;
+            }
+
+            Chip {
+                label: "MKV";
+                active: root.container == 0;
+                interactive: !root.recording;
+                clicked => { root.container = 0; }
+            }
+            Chip {
+                label: "MP4";
+                active: root.container == 1;
+                interactive: !root.recording;
+                clicked => { root.container = 1; }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            Text {
+                text: "Codec";
+                color: #9aa0a6;
+                font-size: 12px;
+                width: 44px;
+                vertical-alignment: center;
+            }
+
+            Chip {
+                label: "H.264";
+                active: root.codec == 0;
+                interactive: !root.recording;
+                clicked => { root.codec = 0; }
+            }
+            Chip {
+                label: "H.265";
+                active: root.codec == 1;
+                interactive: !root.recording;
+                clicked => { root.codec = 1; }
+            }
+        }
+
         // ---------- pasta de saída ----------
         Text {
             text: "Pasta de saída";
@@ -262,7 +314,7 @@ export component AppWindow inherits Window {
             Rectangle { horizontal-stretch: 1; }
 
             Text {
-                text: "Saída: .mkv (FFmpeg)";
+                text: "Saída: " + (root.container == 1 ? "MP4" : "MKV") + " · " + (root.codec == 1 ? "H.265" : "H.264") + " (FFmpeg)";
                 color: #7c828a;
                 font-size: 12px;
                 vertical-alignment: center;

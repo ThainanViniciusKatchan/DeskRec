@@ -21,7 +21,9 @@ use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 
 use crate::capture::FrameSink;
 pub use crate::capture::Frame;
-use crate::encoder::{EncoderSummary, FfmpegWriter, FrameView, PixelFormat, VideoSpec};
+use crate::encoder::{
+    Container, EncoderSummary, FfmpegWriter, FrameView, PixelFormat, VideoCodec, VideoSpec,
+};
 
 /// Configuração de uma sessão de gravação.
 #[derive(Debug, Clone)]
@@ -31,18 +33,30 @@ pub struct RecordingConfig {
     pub height: u32,
     pub fps: u32,
     pub format: PixelFormat,
+    pub codec: VideoCodec,
+    pub container: Container,
     /// Tamanho da fila captura → encoder. Padrão: `fps/2`, entre 2 e 3 frames.
     pub queue_capacity: usize,
 }
 
 impl RecordingConfig {
     pub fn new(output: impl Into<PathBuf>, width: u32, height: u32, fps: u32, format: PixelFormat) -> Self {
+        let output = output.into();
+        // Contêiner segue a extensão do arquivo; H.264 como codec padrão.
+        let container = output
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .and_then(Container::from_extension)
+            .unwrap_or(Container::Mkv);
+
         Self {
-            output: output.into(),
+            output,
             width,
             height,
             fps,
             format,
+            codec: VideoCodec::H264,
+            container,
             queue_capacity: (fps as usize / 2).clamp(2, 3),
         }
     }
@@ -206,11 +220,26 @@ pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
         bail!("resolução inválida: {}x{}", config.width, config.height);
     }
 
+    // Extensão e contêiner precisam concordar, senão o arquivo mente sobre si.
+    let extension = config
+        .output
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
+    if Container::from_extension(extension) != Some(config.container) {
+        bail!(
+            "extensão .{extension} não corresponde ao contêiner .{}",
+            config.container.extension()
+        );
+    }
+
     let spec = VideoSpec {
         width: config.width,
         height: config.height,
         fps: config.fps,
         format: config.format,
+        codec: config.codec,
+        container: config.container,
     };
 
     let output = config.output.clone();

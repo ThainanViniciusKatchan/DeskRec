@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use super::{EncoderSummary, FrameView, VideoSpec};
+use super::{Container, EncoderSummary, FrameView, VideoCodec, VideoSpec};
 
 /// Tempo máximo de espera pelo ffmpeg depois de fechar o stdin.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -56,7 +56,9 @@ impl FfmpegWriter {
             .args(["-video_size", &format!("{}x{}", spec.width, spec.height)])
             .args(["-framerate", &spec.fps.to_string()])
             .args(["-i", "-"])
-            .args(["-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18"])
+            .args(["-an", "-c:v", spec.codec.encoder_name()])
+            .args(["-preset", spec.codec.preset()])
+            .args(["-crf", &spec.codec.crf().to_string()])
             .args(["-pix_fmt", "yuv420p"]);
 
         // yuv420p exige dimensões pares; só aplica o ajuste quando necessário.
@@ -64,7 +66,17 @@ impl FfmpegWriter {
             cmd.args(["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]);
         }
 
-        cmd.args(["-f", "matroska"])
+        if spec.codec == VideoCodec::H265 && spec.container == Container::Mp4 {
+            // Sem a tag hvc1, players da Apple se recusam a abrir HEVC em MP4.
+            cmd.args(["-tag:v", "hvc1"]);
+        }
+
+        if spec.container == Container::Mp4 {
+            // Move o índice para o início: o arquivo toca antes de terminar de baixar.
+            cmd.args(["-movflags", "+faststart"]);
+        }
+
+        cmd.args(["-f", spec.container.ffmpeg_format()])
             .arg(output)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

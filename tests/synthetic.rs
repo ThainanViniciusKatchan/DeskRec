@@ -7,7 +7,7 @@
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use deskrec::encoder::PixelFormat;
+use deskrec::encoder::{Container, PixelFormat, VideoCodec};
 use deskrec::pipeline::{Frame, RecordingConfig, start};
 
 const WIDTH: u32 = 320;
@@ -49,6 +49,14 @@ fn paint(data: &mut [u8], frame_index: u32) {
         px[2] = if x >= bar_start { 220 } else { 24 }; // R
         px[3] = 255; // A
     }
+}
+
+fn ffmpeg_has_encoder(name: &str) -> bool {
+    Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).contains(name))
+        .unwrap_or(false)
 }
 
 fn ffprobe_video(path: &std::path::Path) -> String {
@@ -171,6 +179,60 @@ fn backpressure_accounts_for_every_frame() {
     let probe = ffprobe_video(&output);
     assert!(probe.contains("codec_name=h264"), "arquivo inválido:\n{probe}");
     assert!(probe.contains("width=320"), "arquivo inválido:\n{probe}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn mp4_with_h265_produces_hevc_file() {
+    if !tools_present() {
+        return;
+    }
+    if !ffmpeg_has_encoder("libx265") {
+        eprintln!("ffmpeg sem libx265: teste ignorado");
+        return;
+    }
+
+    let dir = temp_dir("mp4-h265");
+    std::fs::create_dir_all(&dir).unwrap();
+    let output = dir.join("hevc.mp4");
+
+    let mut config = RecordingConfig::new(&output, WIDTH, HEIGHT, FPS, PixelFormat::Bgra8);
+    assert_eq!(config.container, Container::Mp4, "contêiner deveria seguir a extensão");
+    config.codec = VideoCodec::H265;
+
+    let handle = start(config).expect("pipeline não iniciou");
+    let total = FPS;
+
+    for i in 0..total {
+        let mut data = handle.acquire();
+        paint(&mut data, i);
+        let pts = Duration::from_millis(u64::from(i) * 1000 / u64::from(FPS));
+        handle.push(Frame::new(WIDTH, HEIGHT, pts, data));
+    }
+
+    let summary = handle.finish().expect("pipeline não finalizou");
+    assert_eq!(summary.encoder.frames_written + summary.frames_dropped, u64::from(total));
+    assert!(summary.encoder.frames_written >= 1);
+
+    let probe = ffprobe_video(&output);
+    assert!(probe.contains("codec_name=hevc"), "codec inesperado:\n{probe}");
+    assert!(probe.contains("width=320"), "arquivo inválido:\n{probe}");
+    assert!(probe.contains("height=240"), "arquivo inválido:\n{probe}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn container_must_match_extension() {
+    let dir = temp_dir("mismatch");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut config = RecordingConfig::new(dir.join("sala.mkv"), WIDTH, HEIGHT, FPS, PixelFormat::Bgra8);
+    config.container = Container::Mp4;
+
+    let error = start(config).err().expect("extensão .mkv com MP4 deveria falhar");
+    assert!(error.to_string().contains("não corresponde"), "erro inesperado: {error}");
 
     std::fs::remove_dir_all(&dir).ok();
 }

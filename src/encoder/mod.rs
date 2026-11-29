@@ -2,7 +2,7 @@
 //!
 //! O encoder **não** converte pixels: os frames chegam no formato nativo do
 //! backend de captura (BGRA no Windows/WGC, RGBA no PipeWire) e vão crus para o
-//! `stdin` do ffmpeg, que faz o `yuv420p`/H.264.
+//! `stdin` do ffmpeg, que faz o `yuv420p` e a codificação escolhida.
 
 pub mod ffmpeg;
 
@@ -31,13 +31,90 @@ impl PixelFormat {
     }
 }
 
-/// Geometria + cadência de uma sessão de gravação.
+/// Codec de vídeo (via encoders embutidos do ffmpeg).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    H265,
+}
+
+impl VideoCodec {
+    pub const fn encoder_name(self) -> &'static str {
+        match self {
+            Self::H264 => "libx264",
+            Self::H265 => "libx265",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::H265 => "H.265",
+        }
+    }
+
+    /// x265 comprime mais, então usa CRF mais alto para qualidade equivalente.
+    pub const fn crf(self) -> u32 {
+        match self {
+            Self::H264 => 18,
+            Self::H265 => 24,
+        }
+    }
+
+    /// Precisa ser rápido o bastante para acompanhar a captura em tempo real.
+    pub const fn preset(self) -> &'static str {
+        "veryfast"
+    }
+}
+
+/// Contêiner do arquivo final.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Container {
+    /// Tolerante a interrupções: mesmo travando, o arquivo aberto continua válido.
+    Mkv,
+    Mp4,
+}
+
+impl Container {
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Mkv => "mkv",
+            Self::Mp4 => "mp4",
+        }
+    }
+
+    pub const fn ffmpeg_format(self) -> &'static str {
+        match self {
+            Self::Mkv => "matroska",
+            Self::Mp4 => "mp4",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mkv => "MKV",
+            Self::Mp4 => "MP4",
+        }
+    }
+
+    pub fn from_extension(extension: &str) -> Option<Self> {
+        match extension.to_ascii_lowercase().as_str() {
+            "mkv" => Some(Self::Mkv),
+            "mp4" => Some(Self::Mp4),
+            _ => None,
+        }
+    }
+}
+
+/// Geometria + cadência + formato de saída de uma sessão de gravação.
 #[derive(Debug, Clone, Copy)]
 pub struct VideoSpec {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
     pub format: PixelFormat,
+    pub codec: VideoCodec,
+    pub container: Container,
 }
 
 impl VideoSpec {

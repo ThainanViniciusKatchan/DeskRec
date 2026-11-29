@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use deskrec::capture::{self, DisplayInfo};
 use deskrec::config;
-use deskrec::encoder::PixelFormat;
+use deskrec::encoder::{Container, PixelFormat, VideoCodec};
 use deskrec::pipeline::{self, PipelineStats, RecordingConfig, RecordingHandle};
 use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 
@@ -110,14 +110,29 @@ pub fn run() -> Result<()> {
                 (display.clone(), ui.get_fps().clamp(1, 240) as u32)
             };
 
-            let path = config::unique_output_path(&dir);
-            let handle = match pipeline::start(RecordingConfig::new(
+            let codec = if ui.get_codec() == 1 {
+                VideoCodec::H265
+            } else {
+                VideoCodec::H264
+            };
+            let container = if ui.get_container() == 1 {
+                Container::Mp4
+            } else {
+                Container::Mkv
+            };
+
+            let path = config::unique_output_path(&dir, container);
+            let mut recording = RecordingConfig::new(
                 &path,
                 display.width,
                 display.height,
                 fps,
                 PixelFormat::Bgra8,
-            )) {
+            );
+            recording.codec = codec;
+            recording.container = container;
+
+            let handle = match pipeline::start(recording) {
                 Ok(handle) => handle,
                 Err(err) => {
                     ui.set_status_text(format!("Falha ao iniciar o encoder: {err}").into());
@@ -151,8 +166,10 @@ pub fn run() -> Result<()> {
             ui.set_elapsed_text("00:00:00".into());
             ui.set_status_text(
                 format!(
-                    "Gravando · {} · {fps} fps · {}",
+                    "Gravando · {} · {fps} fps · {} · {} · {}",
                     display.name,
+                    container.label(),
+                    codec.label(),
                     path.display()
                 )
                 .into(),
