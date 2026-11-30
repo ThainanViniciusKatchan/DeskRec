@@ -10,7 +10,7 @@
 //! câmera ──▶ CameraTap (último frame)
 //! ```
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::capture::{Frame, FrameSink};
 use crate::settings::CameraOverlay;
@@ -38,6 +38,14 @@ impl CameraSlot {
     /// Frame mais recente (ou `None` enquanto a câmera não entregou nada).
     pub fn latest(&self) -> Option<Arc<CameraFrame>> {
         self.inner.lock().ok()?.clone()
+    }
+
+    /// Esquece o frame atual (usado ao desligar a sobreposição: sem isso a
+    /// última imagem da câmera continuaria congelada sobre o vídeo).
+    pub fn clear(&self) {
+        if let Ok(mut slot) = self.inner.lock() {
+            *slot = None;
+        }
     }
 
     fn publish(&self, width: u32, height: u32, data: Vec<u8>) -> Option<Arc<CameraFrame>> {
@@ -199,16 +207,29 @@ pub fn blit_bgra(
 }
 
 /// Sink que desenha a câmera sobre cada frame antes de entregar adiante.
+///
+/// A configuração fica atrás de um `RwLock` compartilhado para que trocar de
+/// layout no meio da gravação (posição, tamanho, ligar/desligar) valha no
+/// próximo frame, sem reiniciar a captura.
 pub struct OverlaySink {
     inner: Option<Box<dyn FrameSink>>,
     slot: Arc<CameraSlot>,
-    config: CameraOverlay,
+    config: Arc<RwLock<CameraOverlay>>,
     /// Buffers reaproveitados quando não há destino por trás.
     pool: Mutex<Vec<Vec<u8>>>,
 }
 
 impl OverlaySink {
     pub fn new(inner: Option<Box<dyn FrameSink>>, slot: Arc<CameraSlot>, config: CameraOverlay) -> Self {
+        Self::shared(inner, slot, Arc::new(RwLock::new(config)))
+    }
+
+    /// Mesmo sink, com a configuração compartilhada com quem controla a câmera.
+    pub fn shared(
+        inner: Option<Box<dyn FrameSink>>,
+        slot: Arc<CameraSlot>,
+        config: Arc<RwLock<CameraOverlay>>,
+    ) -> Self {
         Self {
             inner,
             slot,
@@ -232,13 +253,19 @@ impl FrameSink for OverlaySink {
     }
 
     fn push(&self, mut frame: Frame) -> bool {
-        if let Some(camera) = self.slot.latest()
+        let config = self
+            .config
+            .read()
+            .map(|config| config.clone())
+            .unwrap_or_default();
+
+        if let Some(camera) = self.slot.latest().filter(|_| config.enabled)
             && let Some(rect) = OverlayRect::calculate(
                 frame.width,
                 frame.height,
                 camera.width,
                 camera.height,
-                &self.config,
+                &config,
             )
         {
             blit_bgra(
@@ -326,6 +353,24 @@ mod tests {
         assert_eq!(pixel(2, 2), &[255, 255, 255, 255]);
         assert_eq!(pixel(3, 3), &[255, 255, 255, 255]);
         assert_eq!(pixel(1, 1), &[0, 0, 0, 0], "fora do retângulo intacto");
+    }
+
+    #[test]
+    fn disabled_config_leaves_the_frame_untouched() {
+        let slot = CameraSlot::new();
+        let tap = CameraTap::new(slot.clone());
+        tap.push(Frame::new(2, 2, Default::default(), vec![255u8; 16]));
+
+        let mut config = config(CameraCorner::TopLeft, 50, 0);
+        config.enabled = false;
+        let sink = OverlaySink::new(None, slot.clone(), config);
+
+        let frame = Frame::new(2, 2, Default::default(), vec![0u8; 16]);
+        assert!(sink.push(frame));
+
+        // Ao desligar, o último frame congelado também é descartado.
+        slot.clear();
+        assert!(slot.latest().is_none());
     }
 
     #[test]

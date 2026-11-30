@@ -12,6 +12,7 @@
 //!
 //! `CaptureTarget` diz o que gravar: um monitor inteiro ou uma janela.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -114,6 +115,64 @@ pub trait ScreenCapturer: Send {
     fn is_capturing(&self) -> bool;
 }
 
+/// Sink estável durante uma gravação.
+///
+/// Várias fontes podem compartilhá-lo, então trocar de monitor, janela ou
+/// câmera no meio da gravação só reconstrói a captura — o pipeline e o arquivo
+/// em escrita continuam os mesmos. Como a gravação tem geometria fixa, frames
+/// de outra resolução são reamostrados antes de seguir adiante.
+pub struct SwitchSink {
+    inner: Mutex<Box<dyn FrameSink>>,
+    width: u32,
+    height: u32,
+}
+
+impl SwitchSink {
+    pub fn new(inner: Box<dyn FrameSink>, width: u32, height: u32) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(inner),
+            width,
+            height,
+        })
+    }
+
+    /// Handle a ser entregue a uma fonte (todas apontam para o mesmo destino).
+    pub fn handle(self: &Arc<Self>) -> Box<dyn FrameSink> {
+        Box::new(self.clone())
+    }
+}
+
+impl FrameSink for Arc<SwitchSink> {
+    fn acquire(&self) -> Vec<u8> {
+        // A fonte pode ter resolução diferente da sessão; um buffer reciclado do
+        // encoder seria pequeno demais para ela. O ajuste acontece no `push`.
+        Vec::new()
+    }
+
+    fn push(&self, frame: Frame) -> bool {
+        let frame = if frame.width == self.width && frame.height == self.height {
+            frame
+        } else {
+            // A gravação tem geometria fixa: reamostra em vez de recusar o frame.
+            let mut data = vec![0u8; Frame::frame_bytes(self.width, self.height)];
+            resample_bgra(
+                frame.width,
+                frame.height,
+                &frame.data,
+                self.width,
+                self.height,
+                &mut data,
+            );
+            Frame::new(self.width, self.height, frame.pts, data)
+        };
+
+        match self.inner.lock() {
+            Ok(sink) => sink.push(frame),
+            Err(_) => false,
+        }
+    }
+}
+
 /// Reamostra um frame BGRA para outra geometria (vizinhança mais próxima).
 ///
 /// Usado quando a fonte muda de tamanho no meio da sessão (janela
@@ -186,6 +245,35 @@ mod tests {
         assert_eq!(&dst[12..16], &[0, 255, 0, 255], "canto superior direito");
         assert_eq!(&dst[48..52], &[255, 0, 0, 255], "canto inferior esquerdo");
         assert_eq!(&dst[60..64], &[255, 255, 255, 255], "canto inferior direito");
+    }
+
+    #[derive(Default)]
+    struct Sizes(Mutex<Vec<(u32, u32)>>);
+
+    impl FrameSink for Arc<Sizes> {
+        fn acquire(&self) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn push(&self, frame: Frame) -> bool {
+            if let Ok(mut sizes) = self.0.lock() {
+                sizes.push((frame.width, frame.height));
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn switch_sink_resamples_frames_to_the_recording_size() {
+        let sizes = Arc::new(Sizes::default());
+        let sink = SwitchSink::new(Box::new(sizes.clone()), 8, 6);
+
+        // Fonte menor (câmera) e depois uma já no tamanho da gravação.
+        assert!(sink.push(Frame::new(4, 4, Duration::ZERO, vec![0u8; 4 * 4 * 4])));
+        assert!(sink.push(Frame::new(8, 6, Duration::ZERO, vec![0u8; 8 * 6 * 4])));
+
+        let sizes = sizes.0.lock().expect("lista");
+        assert_eq!(*sizes, vec![(8, 6), (8, 6)]);
     }
 
     #[test]

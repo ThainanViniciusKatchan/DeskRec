@@ -20,14 +20,16 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use deskrec::audio::{self, AudioDevice, AudioRequest, AudioRole, AudioSession, AudioSource};
 use deskrec::camera::{self, CameraInfo, CameraSession};
-use deskrec::capture::{self, CaptureTarget, DisplayInfo, FrameSink, ScreenCapturer, WindowInfo};
+use deskrec::capture::{
+    self, CaptureTarget, DisplayInfo, FrameSink, ScreenCapturer, SwitchSink, WindowInfo,
+};
 use deskrec::config;
 use deskrec::encoder::{Container, PixelFormat, VideoCodec};
 use deskrec::overlay::{CameraSlot, CameraTap, OverlaySink};
@@ -109,9 +111,12 @@ pub fn run() -> Result<()> {
     let mic_devices: Rc<RefCell<Vec<AudioDevice>>> = Rc::new(RefCell::new(Vec::new()));
     let system_devices: Rc<RefCell<Vec<AudioDevice>>> = Rc::new(RefCell::new(Vec::new()));
     let session: Rc<RefCell<Option<RecordingHandle>>> = Rc::new(RefCell::new(None));
-    let camera_session: Rc<RefCell<Option<CameraSession>>> = Rc::new(RefCell::new(None));
-    // Câmera desenhada por cima da tela durante a gravação.
-    let overlay_session: Rc<RefCell<Option<CameraSession>>> = Rc::new(RefCell::new(None));
+    // Tudo que a troca de layout pode mudar com a gravação em andamento.
+    let live: Rc<RefCell<Option<LiveRecording>>> = Rc::new(RefCell::new(None));
+    // Codificação escolhida ao iniciar: trocar de layout no meio da gravação não
+    // pode mudar como os arquivos já abertos serão fechados.
+    let recording_container = Rc::new(Cell::new(0));
+    let recording_separate = Rc::new(Cell::new(true));
     let audio_session: Rc<RefCell<Option<AudioSession>>> = Rc::new(RefCell::new(None));
     let stats: Rc<RefCell<Option<Arc<PipelineStats>>>> = Rc::new(RefCell::new(None));
     // Origem do cronômetro; `None` quando não há gravação em andamento.
@@ -150,7 +155,7 @@ pub fn run() -> Result<()> {
         let displays = displays.clone();
         let windows = windows.clone();
         let cameras = cameras.clone();
-        let camera_session = camera_session.clone();
+        let live = live.clone();
         let preview_dirty = preview_dirty.clone();
 
         move || {
@@ -160,7 +165,7 @@ pub fn run() -> Result<()> {
             // volta assim que os arquivos forem fechados.
             if preview_dirty.load(Ordering::Relaxed)
                 && !ui.get_recording()
-                && camera_session.borrow().is_none()
+                && live.borrow().is_none()
             {
                 preview_dirty.store(false, Ordering::Relaxed);
                 refresh_preview(&ui, &preview_state, &displays, &windows, &cameras);
@@ -195,8 +200,9 @@ pub fn run() -> Result<()> {
         let displays = displays.clone();
         let windows = windows.clone();
         let cameras = cameras.clone();
-        let camera_session = camera_session.clone();
-        let overlay_session = overlay_session.clone();
+        let live = live.clone();
+        let recording_container = recording_container.clone();
+        let recording_separate = recording_separate.clone();
         let mic_devices = mic_devices.clone();
         let system_devices = system_devices.clone();
         let session = session.clone();
@@ -274,46 +280,48 @@ pub fn run() -> Result<()> {
             let mut sink: Box<dyn FrameSink> =
                 Box::new(PreviewTap::new(Some(Box::new(handle.sink())), buffer));
 
-            // Câmera sobreposta: só faz sentido sobre tela ou janela.
-            let mut overlay_note = String::new();
-            let overlay = match target {
-                RecordingTarget::Screen { .. } => overlay_for_recording(&ui, &cameras),
-                RecordingTarget::Camera { .. } => None,
+            // Câmera sobreposta: o sink fica montado sempre (transparente
+            // enquanto não há câmera), então ligar, mover ou desligar a
+            // sobreposição ao trocar de layout não mexe no pipeline.
+            let slot = CameraSlot::new();
+            let config = Arc::new(RwLock::new(overlay_config(&ui)));
+            sink = Box::new(OverlaySink::shared(Some(sink), slot.clone(), config.clone()));
+
+            let mut overlay = Overlay::new(slot, config);
+            let camera = if matches!(target, RecordingTarget::Screen { .. }) {
+                overlay_camera(&ui, &cameras)
+            } else {
+                None
             };
+            let overlay_note = overlay.apply(camera.as_ref(), overlay_config(&ui), fps);
 
-            if let Some((camera, config)) = overlay {
-                let slot = CameraSlot::new();
-                sink = Box::new(OverlaySink::new(Some(sink), slot.clone(), config));
-
-                let camera_fps = fps.min(camera.fps.max(1));
-                match camera::start(&camera, camera_fps, Box::new(CameraTap::new(slot))) {
-                    Ok(started) => {
-                        *overlay_session.borrow_mut() = Some(started);
-                        overlay_note = format!(" · câmera sobreposta: {}", camera.name);
-                    }
-                    Err(err) => {
-                        log::warn!("falha ao iniciar a câmera sobreposta: {err:#}");
-                        overlay_note = format!(" · câmera sobreposta indisponível: {err:#}");
-                    }
+            // Sink estável: a fonte (tela/janela/câmera) pode ser trocada no
+            // meio da gravação sem reabrir o pipeline nem o arquivo.
+            let live_sink = SwitchSink::new(sink, target.width(), target.height());
+            let source_camera = match start_capture(&target, &capturer, fps, live_sink.handle()) {
+                Ok(session) => session,
+                Err(err) => {
+                    let _ = handle.abort();
+                    overlay.stop();
+                    ui.set_status_text(format!("Falha ao iniciar a captura: {err}").into());
+                    ui.set_preview_active(false);
+                    preview_dirty.store(true, Ordering::Relaxed);
+                    return;
                 }
-            }
-
-            let started = start_capture(&target, &capturer, &camera_session, fps, sink);
-
-            if let Err(err) = started {
-                let _ = handle.abort();
-                if let Some(camera) = overlay_session.borrow_mut().take() {
-                    let _ = camera.stop();
-                }
-                ui.set_status_text(format!("Falha ao iniciar a captura: {err}").into());
-                ui.set_preview_active(false);
-                preview_dirty.store(true, Ordering::Relaxed);
-                return;
-            }
+            };
 
             *stats.borrow_mut() = Some(handle.stats());
             *session.borrow_mut() = Some(handle);
             *session_start.borrow_mut() = Some(Instant::now());
+            recording_container.set(if container == Container::Mp4 { 1 } else { 0 });
+            recording_separate.set(ui.get_audio_separate());
+            *live.borrow_mut() = Some(LiveRecording {
+                sink: live_sink,
+                target: target.clone(),
+                fps,
+                source_camera,
+                overlay,
+            });
             ui.set_preview_active(true);
             ui.set_preview_label(
                 format!(
@@ -412,8 +420,9 @@ pub fn run() -> Result<()> {
     ui.on_stop_clicked({
         let weak = ui.as_weak();
         let capturer = capturer.clone();
-        let camera_session = camera_session.clone();
-        let overlay_session = overlay_session.clone();
+        let live = live.clone();
+        let recording_container = recording_container.clone();
+        let recording_separate = recording_separate.clone();
         let session = session.clone();
         let audio_session = audio_session.clone();
         let stats = stats.clone();
@@ -428,11 +437,12 @@ pub fn run() -> Result<()> {
             };
 
             let preview_dirty = preview_dirty.clone();
-            let camera_session = camera_session.borrow_mut().take();
-            let overlay_session = overlay_session.borrow_mut().take();
+            // Solta o elo estável entre fonte e pipeline (o `finish` fecha a fila).
+            let recording = live.borrow_mut().take();
             let audio_session = audio_session.borrow_mut().take();
-            let separate = ui.get_audio_separate();
-            let container = if ui.get_container() == 1 {
+            // Formato escolhido no início: o layout pode ter sido trocado depois.
+            let separate = recording_separate.get();
+            let container = if recording_container.get() == 1 {
                 Container::Mp4
             } else {
                 Container::Mkv
@@ -454,16 +464,8 @@ pub fn run() -> Result<()> {
             // fora da thread da UI, voltando pelo event loop.
             let weak_ui = ui.as_weak();
             std::thread::spawn(move || {
-                if let Some(camera_session) = camera_session
-                    && let Err(err) = camera_session.stop()
-                {
-                    log::warn!("falha ao encerrar a câmera: {err:#}");
-                }
-
-                if let Some(overlay_session) = overlay_session
-                    && let Err(err) = overlay_session.stop()
-                {
-                    log::warn!("falha ao encerrar a câmera sobreposta: {err:#}");
+                if let Some(recording) = recording {
+                    recording.stop();
                 }
 
                 let audio_result = audio_session.map(|session| session.stop());
@@ -667,35 +669,60 @@ pub fn run() -> Result<()> {
         let system_devices = system_devices.clone();
         let layouts = layouts.clone();
         let active = active.clone();
+        let live = live.clone();
         let preview_dirty = preview_dirty.clone();
 
         move |index| {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_recording() {
-                return;
-            }
 
             let target = index.max(0) as usize;
             if target >= layouts.borrow().len() || target == active.get() {
                 return;
             }
 
-            // O que está na tela pertence ao layout que estava ativo.
-            store_active(
-                &ui,
-                &layouts,
-                &active,
-                &displays,
-                &windows,
-                &cameras,
-                &mic_devices,
-                &system_devices,
-            );
+            let live_recording = ui.get_recording();
+
+            // Durante a gravação ninguém editou as configurações (os controles
+            // ficam travados), então não há o que guardar no layout anterior.
+            if !live_recording {
+                store_active(
+                    &ui,
+                    &layouts,
+                    &active,
+                    &displays,
+                    &windows,
+                    &cameras,
+                    &mic_devices,
+                    &system_devices,
+                );
+            }
 
             active.set(target);
             ui.set_selected_layout(target as i32);
 
             let layout = layouts.borrow()[target].clone();
+
+            if live_recording {
+                let note = switch_layout_live(
+                    &ui,
+                    &layout,
+                    &capturer,
+                    &displays,
+                    &windows,
+                    &cameras,
+                    &live,
+                );
+                persist(&ui, &layouts, active.get());
+                ui.set_status_text(
+                    format!(
+                        "Gravando com o layout «{}» · fonte de vídeo e câmera sobreposta ao vivo{note}; áudio e codificação valem na próxima gravação.",
+                        layout.name
+                    )
+                    .into(),
+                );
+                return;
+            }
+
             load_layout(
                 &ui,
                 &layout,
@@ -903,11 +930,8 @@ pub fn run() -> Result<()> {
     if let Some(capturer) = capturer.borrow_mut().as_mut() {
         let _ = capturer.stop();
     }
-    if let Some(camera) = camera_session.borrow_mut().take() {
-        let _ = camera.stop();
-    }
-    if let Some(camera) = overlay_session.borrow_mut().take() {
-        let _ = camera.stop();
+    if let Some(recording) = live.borrow_mut().take() {
+        recording.stop();
     }
     preview_state.borrow_mut().stop();
     if let Some(audio) = audio_session.borrow_mut().take() {
@@ -923,6 +947,7 @@ pub fn run() -> Result<()> {
 }
 
 /// Fonte escolhida para a gravação.
+#[derive(Clone)]
 enum RecordingTarget {
     Screen {
         target: CaptureTarget,
@@ -963,6 +988,52 @@ impl RecordingTarget {
             Self::Screen { label, .. } => label,
             Self::Camera { camera, .. } => &camera.name,
         }
+    }
+
+    /// Mesma origem de frames? (monitor/janela/câmera idênticos)
+    fn same_frame_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Screen { target: a, .. }, Self::Screen { target: b, .. }) => a == b,
+            (Self::Camera { camera: a, .. }, Self::Camera { camera: b, .. }) => a.name == b.name,
+            _ => false,
+        }
+    }
+}
+
+/// Estado da gravação em andamento que a troca de layout pode alterar.
+///
+/// O `SwitchSink` é o elo estável entre a captura e o pipeline: trocar de fonte
+/// reconstrói só a captura, e o arquivo continua o mesmo.
+struct LiveRecording {
+    sink: Arc<SwitchSink>,
+    target: RecordingTarget,
+    /// Cadência da captura; o fps do arquivo é o do início.
+    fps: u32,
+    /// Sessão da câmera quando é ela a fonte dos frames.
+    source_camera: Option<CameraSession>,
+    overlay: Overlay,
+}
+
+impl LiveRecording {
+    fn label(&self) -> String {
+        format!(
+            "{} · {}×{} · {} fps",
+            self.target.label(),
+            self.target.width(),
+            self.target.height(),
+            self.fps
+        )
+    }
+
+    /// Encerra as sessões abertas (fora da thread da UI).
+    fn stop(self) {
+        if let Some(session) = self.source_camera
+            && let Err(err) = session.stop()
+        {
+            log::warn!("falha ao encerrar a câmera: {err:#}");
+        }
+
+        self.overlay.stop();
     }
 }
 
@@ -1017,26 +1088,41 @@ fn recording_target(
     }
 }
 
+/// Inicia a captura de `target`, devolvendo a sessão quando a fonte é a câmera
+/// (o capturador de tela é único e vive na UI).
 fn start_capture(
     target: &RecordingTarget,
     capturer: &Rc<RefCell<Option<Box<dyn ScreenCapturer>>>>,
-    camera_session: &Rc<RefCell<Option<CameraSession>>>,
     fps: u32,
     sink: Box<dyn FrameSink>,
-) -> Result<()> {
+) -> Result<Option<CameraSession>> {
     match target {
         RecordingTarget::Screen { target, .. } => {
             let mut guard = capturer.borrow_mut();
             let capturer = guard
                 .as_mut()
                 .context("backend de captura indisponível")?;
-            capturer.start(*target, fps, sink)
+            capturer.start(*target, fps, sink)?;
+            Ok(None)
         }
-        RecordingTarget::Camera { camera, .. } => {
-            let session = camera::start(camera, fps, sink)?;
-            *camera_session.borrow_mut() = Some(session);
-            Ok(())
-        }
+        RecordingTarget::Camera { camera, .. } => Ok(Some(camera::start(camera, fps, sink)?)),
+    }
+}
+
+/// Encerra a fonte atual antes de trocar (o backend aceita uma sessão por vez).
+fn stop_capture(
+    recording: &mut LiveRecording,
+    capturer: &Rc<RefCell<Option<Box<dyn ScreenCapturer>>>>,
+) {
+    if let Some(session) = recording.source_camera.take()
+        && let Err(err) = session.stop()
+    {
+        log::warn!("falha ao encerrar a câmera da gravação: {err:#}");
+    }
+    if let Some(capturer) = capturer.borrow_mut().as_mut()
+        && let Err(err) = capturer.stop()
+    {
+        log::warn!("falha ao encerrar a captura: {err}");
     }
 }
 
@@ -1279,15 +1365,181 @@ fn overlay_for_recording(
         return None;
     }
 
-    let camera = cameras
-        .borrow()
-        .get(ui.get_overlay_camera().max(0) as usize)?
-        .clone();
+    let camera = overlay_camera(ui, cameras)?;
 
     let mut config = overlay_config(ui);
     config.camera = Some(camera.name.clone());
 
     Some((camera, config))
+}
+
+/// Câmera escolhida para a sobreposição (nenhuma quando a lista está vazia).
+fn overlay_camera(ui: &AppWindow, cameras: &Rc<RefCell<Vec<CameraInfo>>>) -> Option<CameraInfo> {
+    cameras
+        .borrow()
+        .get(ui.get_overlay_camera().max(0) as usize)
+        .cloned()
+}
+
+/// Câmera desenhada sobre a imagem, com a configuração compartilhada com o
+/// `OverlaySink` (mudar posição/tamanho vale já no próximo frame).
+struct Overlay {
+    slot: Arc<CameraSlot>,
+    config: Arc<RwLock<CameraOverlay>>,
+    session: Option<CameraSession>,
+    /// Câmera em uso agora (para não reabrir a mesma a cada troca de layout).
+    name: Option<String>,
+}
+
+impl Overlay {
+    fn new(slot: Arc<CameraSlot>, config: Arc<RwLock<CameraOverlay>>) -> Self {
+        Self {
+            slot,
+            config,
+            session: None,
+            name: None,
+        }
+    }
+
+    /// Liga, move, troca ou desliga a câmera sobreposta no vídeo em curso.
+    /// Devolve uma nota para a linha de status; vazia quando nada mudou.
+    fn apply(&mut self, camera: Option<&CameraInfo>, config: CameraOverlay, fps: u32) -> String {
+        let camera = camera.filter(|_| config.enabled);
+
+        // O sink só desenha quando há câmera, então a configuração compartilhada
+        // espelha o que está no vídeo — não o desejo salvo no layout.
+        if let Ok(mut shared) = self.config.write() {
+            *shared = CameraOverlay {
+                camera: camera.map(|camera| camera.name.clone()),
+                enabled: camera.is_some(),
+                ..config.clone()
+            };
+        }
+
+        if self.name.as_deref() == camera.map(|camera| camera.name.as_str()) {
+            return String::new();
+        }
+
+        if let Some(session) = self.session.take()
+            && let Err(err) = session.stop()
+        {
+            log::warn!("falha ao encerrar a câmera sobreposta: {err:#}");
+        }
+        self.name = None;
+        // Sem isso a última imagem da câmera ficaria congelada no vídeo.
+        self.slot.clear();
+
+        let Some(camera) = camera else {
+            return if config.enabled {
+                " · câmera sobreposta: nenhuma câmera disponível".to_string()
+            } else {
+                " · sobreposição desligada".to_string()
+            };
+        };
+
+        let fps = fps.min(camera.fps.max(1));
+        match camera::start(camera, fps, Box::new(CameraTap::new(self.slot.clone()))) {
+            Ok(session) => {
+                self.session = Some(session);
+                self.name = Some(camera.name.clone());
+                format!(" · câmera sobreposta: {}", camera.name)
+            }
+            Err(err) => {
+                log::warn!("falha ao iniciar a câmera sobreposta: {err:#}");
+                format!(" · câmera sobreposta indisponível: {err:#}")
+            }
+        }
+    }
+
+    fn stop(mut self) {
+        if let Some(session) = self.session.take()
+            && let Err(err) = session.stop()
+        {
+            log::warn!("falha ao encerrar a câmera sobreposta: {err:#}");
+        }
+        self.slot.clear();
+    }
+}
+
+/// Troca de layout durante a gravação: a fonte de frames (câmera, monitor,
+/// janela) e a câmera sobreposta passam a valer no mesmo arquivo, sem parar a
+/// gravação. Fps, áudio e formato continuam como foram iniciados.
+fn switch_layout_live(
+    ui: &AppWindow,
+    layout: &RecordingLayout,
+    capturer: &Rc<RefCell<Option<Box<dyn ScreenCapturer>>>>,
+    displays: &Rc<RefCell<Vec<DisplayInfo>>>,
+    windows: &Rc<RefCell<Vec<WindowInfo>>>,
+    cameras: &Rc<RefCell<Vec<CameraInfo>>>,
+    live: &Rc<RefCell<Option<LiveRecording>>>,
+) -> String {
+    apply_layout(ui, layout);
+    // Só listas já carregadas: enumerar dispositivos agora disputaria câmera e
+    // microfone com a própria gravação.
+    select_saved(ui, layout, displays, windows, cameras);
+
+    let mut guard = live.borrow_mut();
+    let Some(recording) = guard.as_mut() else {
+        return String::new();
+    };
+    let mut notes: Vec<String> = Vec::new();
+
+    // 1. Origem dos frames: o arquivo e o encoder continuam os mesmos.
+    match recording_target(ui, displays, windows, cameras, recording.fps) {
+        Ok(next) if !recording.target.same_frame_source(&next) => {
+            let previous = std::mem::replace(&mut recording.target, next);
+            stop_capture(recording, capturer);
+
+            match start_capture(
+                &recording.target,
+                capturer,
+                recording.fps,
+                recording.sink.handle(),
+            ) {
+                Ok(session) => recording.source_camera = session,
+                Err(err) => {
+                    // Volta para a fonte anterior: a gravação não pode ficar sem
+                    // frames por causa de um dispositivo indisponível.
+                    notes.push(format!(" · fonte não trocada: {err}"));
+                    recording.target = previous;
+                    match start_capture(
+                        &recording.target,
+                        capturer,
+                        recording.fps,
+                        recording.sink.handle(),
+                    ) {
+                        Ok(session) => recording.source_camera = session,
+                        Err(back) => log::warn!("falha ao retomar a fonte anterior: {back:#}"),
+                    }
+                }
+            }
+
+            ui.set_preview_label(recording.label().into());
+        }
+        Ok(_) => {}
+        Err(err) => notes.push(format!(" · fonte não trocada: {err}")),
+    }
+
+    // 2. Câmera sobreposta do novo layout — nunca sobre a própria câmera.
+    let on_camera = matches!(recording.target, RecordingTarget::Camera { .. });
+    let camera = if layout.overlay.enabled && !on_camera {
+        layout
+            .overlay
+            .camera
+            .as_deref()
+            .and_then(|name| cameras.borrow().iter().find(|camera| camera.name == name).cloned())
+    } else {
+        None
+    };
+
+    let note = recording
+        .overlay
+        .apply(camera.as_ref(), layout.overlay.clone(), recording.fps);
+    if !note.is_empty() {
+        notes.push(note);
+    }
+
+    notes.join("")
 }
 
 fn overlay_config(ui: &AppWindow) -> CameraOverlay {
