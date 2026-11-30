@@ -3,6 +3,10 @@
 //! Arquivo: `%APPDATA%\DeskRec\settings.json` (Windows) ou
 //! `~/.config/DeskRec/settings.json` (Linux).
 //!
+//! A gravação é descrita por **layouts**: cada layout guarda fonte de vídeo,
+//! câmera sobreposta, áudio e codificação. A tela inicial só escolhe o layout e
+//! grava; a tela de configurações edita o layout ativo.
+//!
 //! Leitura nunca falha: JSON inválido/ausente cai nos padrões e registra um
 //! aviso. A escrita é atômica (arquivo temporário + rename) para não deixar um
 //! JSON truncado se o processo morrer no meio.
@@ -29,64 +33,212 @@ pub enum CaptureSource {
     Camera,
 }
 
+/// Canto onde a câmera sobreposta fica.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CameraCorner {
+    TopLeft,
+    #[default]
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+/// Câmera desenhada por cima da tela/janela (picture-in-picture).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraOverlay {
+    /// `true` = a câmera aparece sobre a gravação de tela/janela.
+    pub enabled: bool,
+    /// Nome da câmera sobreposta.
+    pub camera: Option<String>,
+    /// Largura da câmera em porcentagem da largura gravada (5–70).
+    pub size_percent: u32,
+    pub corner: CameraCorner,
+    /// Margem em porcentagem da largura gravada (0–20).
+    pub margin_percent: u32,
+}
+
+fn default_overlay_size() -> u32 {
+    22
+}
+
+fn default_overlay_margin() -> u32 {
+    3
+}
+
+impl Default for CameraOverlay {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            camera: None,
+            size_percent: default_overlay_size(),
+            corner: CameraCorner::default(),
+            margin_percent: default_overlay_margin(),
+        }
+    }
+}
+
+impl CameraOverlay {
+    /// Limita tamanho e margem ao que a UI oferece.
+    pub fn sanitized(mut self) -> Self {
+        self.size_percent = self.size_percent.clamp(5, 70);
+        self.margin_percent = self.margin_percent.min(20);
+        self
+    }
+}
+
+/// Um layout de gravação: tudo o que a tela inicial escolhe de uma vez.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecordingLayout {
+    pub name: String,
+    pub source: CaptureSource,
+    /// Nome do monitor usado por último (índice muda quando um monitor é
+    /// desconectado, o nome não).
+    pub monitor: Option<String>,
+    /// Título da janela usada por último.
+    pub window: Option<String>,
+    /// Nome da câmera usada quando a fonte é a câmera.
+    pub camera: Option<String>,
+    pub fps: u32,
+    pub codec: VideoCodec,
+    pub container: Container,
+    pub audio_source: AudioSource,
+    /// Nome do dispositivo de microfone (índice muda entre execuções).
+    pub audio_mic: Option<String>,
+    /// Nome do dispositivo de saída usado no loopback.
+    pub audio_system: Option<String>,
+    /// Volume do microfone em porcentagem (0–400).
+    pub audio_mic_volume: u32,
+    /// Volume do sistema em porcentagem (0–400).
+    pub audio_system_volume: u32,
+    /// `true` = arquivo de áudio separado; `false` = juntar no vídeo ao parar.
+    pub audio_separate: bool,
+    /// `true` = descarta frames quando o encoder não acompanha a captura.
+    pub drop_frames: bool,
+    pub overlay: CameraOverlay,
+}
+
+impl Default for RecordingLayout {
+    fn default() -> Self {
+        Self {
+            name: "Layout padrão".to_string(),
+            source: CaptureSource::Screen,
+            monitor: None,
+            window: None,
+            camera: None,
+            fps: 30,
+            codec: VideoCodec::H264,
+            container: Container::Mkv,
+            audio_source: AudioSource::Off,
+            audio_mic: None,
+            audio_system: None,
+            audio_mic_volume: 100,
+            audio_system_volume: 100,
+            audio_separate: true,
+            drop_frames: true,
+            overlay: CameraOverlay::default(),
+        }
+    }
+}
+
+impl RecordingLayout {
+    /// Normaliza valores vindos do disco para o que a UI realmente oferece.
+    pub fn sanitized(mut self) -> Self {
+        if self.name.trim().is_empty() {
+            self.name = "Layout".to_string();
+        } else {
+            self.name = self.name.trim().to_string();
+        }
+
+        if self.fps != 60 {
+            self.fps = 30;
+        }
+
+        self.audio_mic_volume = self.audio_mic_volume.min(400);
+        self.audio_system_volume = self.audio_system_volume.min(400);
+        self.overlay = self.overlay.sanitized();
+
+        self
+    }
+
+    /// Resumo curto mostrado na lista de layouts.
+    pub fn details(&self) -> String {
+        let source = match self.source {
+            CaptureSource::Screen => self
+                .monitor
+                .clone()
+                .map(|name| format!("Tela — {name}"))
+                .unwrap_or_else(|| "Tela toda".to_string()),
+            CaptureSource::Window => self
+                .window
+                .clone()
+                .map(|title| format!("Janela — {title}"))
+                .unwrap_or_else(|| "Janela".to_string()),
+            CaptureSource::Camera => self
+                .camera
+                .clone()
+                .map(|name| format!("Câmera — {name}"))
+                .unwrap_or_else(|| "Câmera".to_string()),
+        };
+
+        let mut details = format!(
+            "{source} · {} fps · {} · {}",
+            self.fps,
+            self.container.label(),
+            self.codec.label()
+        );
+
+        if self.overlay.enabled && self.source != CaptureSource::Camera {
+            details.push_str(" · câmera sobreposta");
+        }
+
+        if self.audio_source.is_enabled() {
+            details.push_str(&format!(" · audio: {}", self.audio_source.label()));
+        }
+
+        details
+    }
+}
+
 /// Preferências que sobrevivem entre execuções.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    /// Pasta onde as gravações são salvas (comum a todos os layouts).
     pub output_dir: PathBuf,
+    /// Layouts de gravação criados pelo usuário (nunca vazio depois de
+    /// `sanitized`).
+    pub layouts: Vec<RecordingLayout>,
+    /// Índice do layout ativo.
+    pub active_layout: usize,
+    /// Espelho do layout ativo, mantido para que versões anteriores do app
+    /// continuem lendo o JSON e vice-versa.
     pub fps: u32,
     pub codec: VideoCodec,
     pub container: Container,
-    /// Nome do monitor usado por último (índice muda quando um monitor é
-    /// desconectado, o nome não).
     pub monitor: Option<String>,
-    /// Tipo de fonte de vídeo usado por último.
-    #[serde(default)]
     pub source: CaptureSource,
-    /// Título da janela usada por último.
-    #[serde(default)]
     pub window: Option<String>,
-    /// Nome da câmera usada por último.
-    #[serde(default)]
     pub camera: Option<String>,
-    #[serde(default)]
     pub audio_source: AudioSource,
-    /// Nome do dispositivo de microfone (índice muda entre execuções).
-    #[serde(default)]
     pub audio_mic: Option<String>,
-    /// Nome do dispositivo de saída usado no loopback.
-    #[serde(default)]
     pub audio_system: Option<String>,
-    /// Volume do microfone em porcentagem (0–400).
-    #[serde(default = "default_volume")]
     pub audio_mic_volume: u32,
-    /// Volume do sistema em porcentagem (0–400).
-    #[serde(default = "default_volume")]
     pub audio_system_volume: u32,
-    /// `true` = arquivo de áudio separado; `false` = juntar no vídeo ao parar.
-    #[serde(default = "default_audio_separate")]
     pub audio_separate: bool,
-    /// `true` = descarta frames quando o encoder não acompanha a captura.
-    #[serde(default = "default_drop_frames")]
     pub drop_frames: bool,
 }
 
-fn default_audio_separate() -> bool {
-    true
-}
-
-fn default_volume() -> u32 {
-    100
-}
-
-fn default_drop_frames() -> bool {
-    true
-}
-
 impl Default for AppSettings {
+    /// Configuração mínima: a lista de layouts começa vazia e `sanitized` cria o
+    /// primeiro — é assim que um JSON antigo (sem layouts) vira um layout.
     fn default() -> Self {
         Self {
             output_dir: config::default_output_dir(),
+            layouts: Vec::new(),
+            active_layout: 0,
             fps: 30,
             codec: VideoCodec::H264,
             container: Container::Mkv,
@@ -106,16 +258,64 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Layout ativo (sempre existe depois de `sanitized`).
+    pub fn active(&self) -> &RecordingLayout {
+        &self.layouts[self.active_layout.min(self.layouts.len().saturating_sub(1))]
+    }
+
     /// Normaliza valores vindos do disco para o que a UI realmente oferece.
     pub fn sanitized(mut self) -> Self {
-        if self.fps != 60 {
-            self.fps = 30;
+        // JSON antigo (antes dos layouts): o espelho vira o primeiro layout.
+        if self.layouts.is_empty() {
+            self.layouts.push(RecordingLayout {
+                source: self.source,
+                monitor: self.monitor.clone(),
+                window: self.window.clone(),
+                camera: self.camera.clone(),
+                fps: self.fps,
+                codec: self.codec,
+                container: self.container,
+                audio_source: self.audio_source,
+                audio_mic: self.audio_mic.clone(),
+                audio_system: self.audio_system.clone(),
+                audio_mic_volume: self.audio_mic_volume,
+                audio_system_volume: self.audio_system_volume,
+                audio_separate: self.audio_separate,
+                drop_frames: self.drop_frames,
+                ..RecordingLayout::default()
+            });
+            self.active_layout = 0;
         }
 
-        self.audio_mic_volume = self.audio_mic_volume.min(400);
-        self.audio_system_volume = self.audio_system_volume.min(400);
+        self.layouts = self
+            .layouts
+            .drain(..)
+            .map(RecordingLayout::sanitized)
+            .collect();
+        self.active_layout = self.active_layout.min(self.layouts.len().saturating_sub(1));
+        self.mirror_from_active();
 
         self
+    }
+
+    /// Copia o layout ativo para os campos de compatibilidade.
+    fn mirror_from_active(&mut self) {
+        let layout = self.active().clone();
+
+        self.fps = layout.fps;
+        self.codec = layout.codec;
+        self.container = layout.container;
+        self.monitor = layout.monitor;
+        self.source = layout.source;
+        self.window = layout.window;
+        self.camera = layout.camera;
+        self.audio_source = layout.audio_source;
+        self.audio_mic = layout.audio_mic;
+        self.audio_system = layout.audio_system;
+        self.audio_mic_volume = layout.audio_mic_volume;
+        self.audio_system_volume = layout.audio_system_volume;
+        self.audio_separate = layout.audio_separate;
+        self.drop_frames = layout.drop_frames;
     }
 
     pub fn load() -> Self {
@@ -132,13 +332,13 @@ impl AppSettings {
                 Ok(settings) => settings.sanitized(),
                 Err(err) => {
                     log::warn!("{} inválido ({err}); usando padrões", path.display());
-                    Self::default()
+                    Self::default().sanitized()
                 }
             },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default().sanitized(),
             Err(err) => {
                 log::warn!("falha ao ler {}: {err}; usando padrões", path.display());
-                Self::default()
+                Self::default().sanitized()
             }
         }
     }
@@ -182,15 +382,15 @@ mod tests {
     #[test]
     fn roundtrip_keeps_every_field() {
         let path = temp_file("roundtrip");
-        let settings = AppSettings {
-            output_dir: PathBuf::from(r"D:\gravacoes"),
+        let layout = RecordingLayout {
+            name: "Aulas".to_string(),
+            source: CaptureSource::Window,
+            monitor: Some("G27FC A".to_string()),
+            window: Some("Documento — Bloco de Notas".to_string()),
+            camera: Some("ACER HD User Facing".to_string()),
             fps: 60,
             codec: VideoCodec::H265,
             container: Container::Mp4,
-            monitor: Some("G27FC A".to_string()),
-            source: CaptureSource::Window,
-            window: Some("Documento — Bloco de Notas".to_string()),
-            camera: Some("ACER HD User Facing".to_string()),
             audio_source: AudioSource::Both,
             audio_mic: Some("Micrófone".to_string()),
             audio_system: Some("Alto-falantes".to_string()),
@@ -198,10 +398,25 @@ mod tests {
             audio_system_volume: 130,
             audio_separate: false,
             drop_frames: false,
+            overlay: CameraOverlay {
+                enabled: true,
+                camera: Some("ACER HD User Facing".to_string()),
+                size_percent: 30,
+                corner: CameraCorner::BottomLeft,
+                margin_percent: 5,
+            },
+        };
+
+        let settings = AppSettings {
+            output_dir: PathBuf::from(r"D:\gravacoes"),
+            layouts: vec![layout.clone(), RecordingLayout::default()],
+            active_layout: 0,
+            ..AppSettings::default()
         };
 
         settings.save_to(&path).expect("salvar");
-        assert_eq!(AppSettings::load_from(&path), settings);
+        // Os campos de compatibilidade são preenchidos a partir do layout ativo.
+        assert_eq!(AppSettings::load_from(&path), settings.sanitized());
 
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
@@ -210,12 +425,18 @@ mod tests {
     fn missing_or_broken_file_falls_back_to_defaults() {
         let path = temp_file("broken");
 
-        // Arquivo ausente.
-        assert_eq!(AppSettings::load_from(&path), AppSettings::default());
+        // Arquivo ausente (o primeiro layout é criado ao normalizar).
+        assert_eq!(
+            AppSettings::load_from(&path),
+            AppSettings::default().sanitized()
+        );
 
         // JSON truncado.
         std::fs::write(&path, br#"{"fps": 60, "codec": "h26"#).unwrap();
-        assert_eq!(AppSettings::load_from(&path), AppSettings::default());
+        assert_eq!(
+            AppSettings::load_from(&path),
+            AppSettings::default().sanitized()
+        );
 
         // Campos parciais usam os padrões restantes.
         std::fs::write(&path, br#"{"fps": 45}"#).unwrap();
@@ -230,5 +451,44 @@ mod tests {
         assert_eq!(AppSettings::load_from(&path).audio_mic_volume, 400);
 
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn legacy_json_becomes_the_first_layout() {
+        let path = temp_file("legacy");
+        std::fs::write(
+            &path,
+            br#"{"fps": 60, "codec": "h265", "container": "mp4", "source": "window",
+                 "window": "Bloco de Notas", "audio_source": "both"}"#,
+        )
+        .unwrap();
+
+        let settings = AppSettings::load_from(&path);
+        assert_eq!(settings.layouts.len(), 1);
+
+        let layout = settings.active();
+        assert_eq!(layout.source, CaptureSource::Window);
+        assert_eq!(layout.window.as_deref(), Some("Bloco de Notas"));
+        assert_eq!(layout.audio_source, AudioSource::Both);
+        assert_eq!(layout.fps, 60);
+        assert_eq!(layout.container, Container::Mp4);
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn overlay_limits_are_clamped() {
+        let layout = RecordingLayout {
+            overlay: CameraOverlay {
+                size_percent: 1,
+                margin_percent: 90,
+                ..CameraOverlay::default()
+            },
+            ..RecordingLayout::default()
+        };
+
+        let layout = layout.sanitized();
+        assert_eq!(layout.overlay.size_percent, 5);
+        assert_eq!(layout.overlay.margin_percent, 20);
     }
 }
