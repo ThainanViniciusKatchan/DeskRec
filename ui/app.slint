@@ -1,8 +1,97 @@
-import { Button, LineEdit, ScrollView, Slider } from "std-widgets.slint";
+import { LineEdit, ScrollView, Slider } from "std-widgets.slint";
 
 export struct MonitorItem {
     name: string,
     details: string,
+}
+
+// ---------- TOKENS DE DESIGN ----------
+global Palette {
+    out property <color> bg-app: #111317;
+    out property <color> bg-card: #181b21;
+    out property <color> bg-elevated: #212630;
+    out property <color> bg-hover: #29303d;
+    out property <color> border: #262c36;
+    out property <color> border-subtle: #1f242d;
+
+    out property <color> accent: #4c9aff;
+    out property <color> accent-soft: #1d324c;
+    out property <color> accent-border: #3d7acc;
+
+    out property <color> danger: #e5484d;
+    out property <color> danger-hover: #f05a5f;
+    out property <color> danger-soft: #361b20;
+    out property <color> live: #3dd68c;
+
+    out property <color> text-primary: #f1f3f5;
+    out property <color> text-secondary: #9aa4b2;
+    out property <color> text-muted: #667080;
+}
+
+// ---------- COMPONENTES BASE ----------
+
+component Card inherits Rectangle {
+    background: Palette.bg-card;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: Palette.border;
+    clip: true;
+}
+
+component SectionTitle inherits Text {
+    color: Palette.text-secondary;
+    font-size: 12px;
+    font-weight: 600;
+    vertical-alignment: center;
+}
+
+component FieldLabel inherits Text {
+    color: Palette.text-secondary;
+    font-size: 12px;
+    width: 68px;
+    vertical-alignment: center;
+}
+
+// Botão customizado com variantes visuais (0 = padrão, 1 = destaque, 2 = perigo, 3 = discreto)
+component ActionButton inherits Rectangle {
+    in property <string> text: "";
+    in property <int> variant: 0;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 34px;
+    min-width: 76px;
+    border-radius: 8px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    border-width: root.variant == 1 || root.variant == 2 ? 0px : 1px;
+    border-color: root.variant == 3 ? transparent : Palette.border;
+    background: root.variant == 1 ? (ta.has-hover && root.enabled ? #5ea5ff : Palette.accent)
+              : root.variant == 2 ? (ta.has-hover && root.enabled ? Palette.danger-hover : Palette.danger)
+              : root.variant == 3 ? (ta.has-hover && root.enabled ? Palette.bg-hover : transparent)
+              : (ta.has-hover && root.enabled ? Palette.bg-hover : Palette.bg-elevated);
+
+    animate background { duration: 120ms; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+
+        Text {
+            text: root.text;
+            color: root.variant == 1 || root.variant == 2 ? #ffffff : Palette.text-primary;
+            font-size: 13px;
+            font-weight: root.variant == 1 || root.variant == 2 ? 600 : 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
 }
 
 component Chip inherits Rectangle {
@@ -11,63 +100,104 @@ component Chip inherits Rectangle {
     in property <bool> interactive: true;
     callback clicked();
 
-    width: 60px;
+    min-width: 62px;
     height: 32px;
-    border-radius: 5px;
-    background: active ? #31557a : #1f2124;
+    border-radius: 7px;
+    opacity: root.interactive ? 1.0 : 0.45;
+    background: root.active ? Palette.accent-soft
+              : (ta.has-hover && root.interactive ? Palette.bg-hover : Palette.bg-elevated);
     border-width: 1px;
-    border-color: active ? #5b9be0 : #2c2f34;
+    border-color: root.active ? Palette.accent-border : Palette.border;
 
-    Text {
-        text: root.label;
-        color: root.active ? #ffffff : #b9bec6;
-        font-size: 13px;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        overflow: elide;
+    animate background, border-color { duration: 120ms; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+
+        Text {
+            text: root.label;
+            color: root.active ? #ffffff : Palette.text-secondary;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
     }
 
-    TouchArea {
+    ta := TouchArea {
         enabled: root.interactive;
+        mouse-cursor: root.interactive ? pointer : default;
         clicked => { root.clicked(); }
     }
 }
 
-// Aba da tela de configurações: texto com sublinhado quando ativa.
+component ToggleSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> interactive: true;
+    callback toggled();
+
+    width: 42px;
+    height: 24px;
+    border-radius: 12px;
+    opacity: root.interactive ? 1.0 : 0.45;
+    background: root.checked ? Palette.accent : #2c3340;
+    animate background { duration: 140ms; easing: ease-out; }
+
+    Rectangle {
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        y: 3px;
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        background: #ffffff;
+        animate x { duration: 140ms; easing: ease-in-out; }
+    }
+
+    TouchArea {
+        enabled: root.interactive;
+        mouse-cursor: root.interactive ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+}
+
 component TabButton inherits Rectangle {
     in property <string> label: "";
     in property <bool> active: false;
     callback clicked();
 
-    height: 34px;
-    border-radius: 5px;
-    background: root.active ? #1f2124 : #00000000;
+    height: 32px;
+    border-radius: 7px;
+    background: root.active ? Palette.bg-elevated : (ta.has-hover ? #1c2028 : transparent);
     border-width: 1px;
-    border-color: root.active ? #2c2f34 : #00000000;
+    border-color: root.active ? Palette.border : transparent;
 
-    Text {
-        text: root.label;
-        color: root.active ? #eceef1 : #8a9199;
-        font-size: 13px;
-        font-weight: root.active ? 700 : 400;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    animate background { duration: 120ms; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+
+        Text {
+            text: root.label;
+            color: root.active ? Palette.text-primary : Palette.text-secondary;
+            font-size: 13px;
+            font-weight: root.active ? 600 : 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
     }
 
-    Rectangle {
-        y: parent.height - 2px;
-        width: parent.width;
-        height: 2px;
-        background: root.active ? #5b9be0 : #00000000;
-    }
-
-    TouchArea {
+    ta := TouchArea {
+        mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
 }
 
-// Linha selecionável de uma fonte de vídeo (monitor, janela ou câmera) ou de um
-// layout de gravação.
 component SourceRow inherits Rectangle {
     in property <string> name: "";
     in property <string> details: "";
@@ -75,26 +205,43 @@ component SourceRow inherits Rectangle {
     in property <bool> interactive: true;
     callback clicked();
 
-    height: 34px;
-    border-radius: 5px;
-    background: root.selected ? #26384a : #00000000;
+    height: 36px;
+    border-radius: 7px;
+    opacity: root.interactive ? 1.0 : 0.65;
+    background: root.selected ? Palette.accent-soft
+              : (ta.has-hover && root.interactive ? Palette.bg-hover : transparent);
     border-width: 1px;
-    border-color: root.selected ? #3f6f9e : #00000000;
+    border-color: root.selected ? Palette.accent-border : transparent;
+
+    animate background, border-color { duration: 110ms; easing: ease-out; }
+
+    // Indicador lateral de item ativo
+    Rectangle {
+        visible: root.selected;
+        x: 4px;
+        y: 8px;
+        width: 3px;
+        height: parent.height - 16px;
+        border-radius: 2px;
+        background: Palette.accent;
+    }
 
     HorizontalLayout {
-        padding-left: 10px;
+        padding-left: 14px;
         padding-right: 10px;
         spacing: 8px;
 
         Text {
             text: root.name;
-            color: #e4e7ea;
+            color: root.selected ? #ffffff : Palette.text-primary;
+            font-size: 13px;
+            font-weight: root.selected ? 600 : 400;
             vertical-alignment: center;
             overflow: elide;
         }
         Text {
             text: root.details;
-            color: #8a9199;
+            color: root.selected ? #b7d3f5 : Palette.text-muted;
             font-size: 11px;
             vertical-alignment: center;
             overflow: elide;
@@ -102,14 +249,180 @@ component SourceRow inherits Rectangle {
         }
     }
 
-    TouchArea {
+    ta := TouchArea {
         enabled: root.interactive;
+        mouse-cursor: root.interactive ? pointer : default;
         clicked => { root.clicked(); }
     }
 }
 
-// Painel de uma fonte de áudio: volume e lista de dispositivos.
-component AudioSourceBox inherits Rectangle {
+// Painel de pré-visualização reutilizado na Tela Inicial e em Configurações -> Layouts
+component PreviewPanel inherits Card {
+    in property <image> preview-image;
+    in property <bool> preview-active: false;
+    in property <string> preview-label: "Nenhuma fonte selecionada";
+    in property <bool> recording: false;
+
+    background: #0b0d10;
+
+    VerticalLayout {
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+
+            Image {
+                width: parent.width;
+                height: parent.height;
+                source: root.preview-image;
+                image-fit: contain;
+                visible: root.preview-active;
+            }
+
+            if !root.preview-active : VerticalLayout {
+                alignment: center;
+                spacing: 4px;
+
+                Text {
+                    text: "Pré-visualização pausada";
+                    color: Palette.text-secondary;
+                    font-size: 13px;
+                    font-weight: 500;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "Selecione um layout ou configure uma fonte de vídeo.";
+                    color: Palette.text-muted;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+
+        Rectangle {
+            height: 30px;
+            background: Palette.bg-card;
+
+            Rectangle {
+                y: 0px;
+                width: parent.width;
+                height: 1px;
+                background: Palette.border-subtle;
+            }
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+
+                Text {
+                    text: root.preview-label;
+                    color: Palette.text-secondary;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+
+                // Selo de status ao vivo / gravando
+                Rectangle {
+                    width: root.recording ? 78px : (root.preview-active ? 64px : 62px);
+                    height: 18px;
+                    border-radius: 9px;
+                    y: (parent.height - self.height) / 2;
+                    background: root.recording ? Palette.danger-soft
+                              : (root.preview-active ? #163327 : Palette.bg-elevated);
+
+                    HorizontalLayout {
+                        padding-left: 7px;
+                        padding-right: 7px;
+                        spacing: 5px;
+                        alignment: center;
+
+                        Rectangle {
+                            width: 6px;
+                            height: 6px;
+                            border-radius: 3px;
+                            y: (parent.height - self.height) / 2;
+                            background: root.recording ? Palette.danger
+                                      : (root.preview-active ? Palette.live : Palette.text-muted);
+                        }
+
+                        Text {
+                            text: root.recording ? "REC" : (root.preview-active ? "VIVO" : "OFF");
+                            color: root.recording ? Palette.danger
+                                 : (root.preview-active ? Palette.live : Palette.text-muted);
+                            font-size: 10px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Miniatura 2x2 para escolher o canto da câmera sobreposta de forma visual
+component CornerPicker inherits Rectangle {
+    in-out property <int> corner: 1; // 0 = sup. esq., 1 = sup. dir., 2 = inf. esq., 3 = inf. dir.
+    in property <bool> interactive: true;
+    callback changed();
+
+    width: 112px;
+    height: 68px;
+    border-radius: 8px;
+    background: Palette.bg-app;
+    border-width: 1px;
+    border-color: Palette.border;
+    opacity: root.interactive ? 1.0 : 0.45;
+
+    // 0: Sup. Esq.
+    Rectangle {
+        x: 6px; y: 6px; width: 48px; height: 26px; border-radius: 4px;
+        background: root.corner == 0 ? Palette.accent : (q0.has-hover && root.interactive ? Palette.bg-hover : Palette.bg-elevated);
+        animate background { duration: 110ms; }
+        q0 := TouchArea {
+            enabled: root.interactive;
+            mouse-cursor: root.interactive ? pointer : default;
+            clicked => { root.corner = 0; root.changed(); }
+        }
+    }
+    // 1: Sup. Dir.
+    Rectangle {
+        x: 58px; y: 6px; width: 48px; height: 26px; border-radius: 4px;
+        background: root.corner == 1 ? Palette.accent : (q1.has-hover && root.interactive ? Palette.bg-hover : Palette.bg-elevated);
+        animate background { duration: 110ms; }
+        q1 := TouchArea {
+            enabled: root.interactive;
+            mouse-cursor: root.interactive ? pointer : default;
+            clicked => { root.corner = 1; root.changed(); }
+        }
+    }
+    // 2: Inf. Esq.
+    Rectangle {
+        x: 6px; y: 36px; width: 48px; height: 26px; border-radius: 4px;
+        background: root.corner == 2 ? Palette.accent : (q2.has-hover && root.interactive ? Palette.bg-hover : Palette.bg-elevated);
+        animate background { duration: 110ms; }
+        q2 := TouchArea {
+            enabled: root.interactive;
+            mouse-cursor: root.interactive ? pointer : default;
+            clicked => { root.corner = 2; root.changed(); }
+        }
+    }
+    // 3: Inf. Dir.
+    Rectangle {
+        x: 58px; y: 36px; width: 48px; height: 26px; border-radius: 4px;
+        background: root.corner == 3 ? Palette.accent : (q3.has-hover && root.interactive ? Palette.bg-hover : Palette.bg-elevated);
+        animate background { duration: 110ms; }
+        q3 := TouchArea {
+            enabled: root.interactive;
+            mouse-cursor: root.interactive ? pointer : default;
+            clicked => { root.corner = 3; root.changed(); }
+        }
+    }
+}
+
+component AudioSourceBox inherits Card {
     in property <string> title: "";
     in property <[string]> devices: [];
     in-out property <int> selected: 0;
@@ -117,33 +430,25 @@ component AudioSourceBox inherits Rectangle {
     in property <bool> interactive: true;
     callback settings-changed();
 
-    min-height: 78px;
-    vertical-stretch: 1;
-    border-radius: 6px;
-    background: #1f2124;
-    border-width: 1px;
-    border-color: #2c2f34;
-    clip: true;
-
     VerticalLayout {
-        padding: 6px;
-        spacing: 4px;
+        padding: 12px;
+        spacing: 8px;
 
         HorizontalLayout {
-            height: 24px;
-            spacing: 8px;
+            height: 26px;
+            spacing: 10px;
 
             Text {
                 text: root.title;
-                color: #b9bec6;
-                font-size: 12px;
+                color: Palette.text-primary;
+                font-size: 13px;
                 font-weight: 600;
-                width: 72px;
+                width: 80px;
                 vertical-alignment: center;
             }
 
             Slider {
-                width: 190px;
+                horizontal-stretch: 1;
                 minimum: 0;
                 maximum: 400;
                 step: 5;
@@ -152,91 +457,69 @@ component AudioSourceBox inherits Rectangle {
                 changed(value) => { root.settings-changed(); }
             }
 
-            Text {
-                text: Math.round(root.volume) + "%";
-                color: #9aa0a6;
-                font-size: 11px;
-                width: 44px;
-                vertical-alignment: center;
-            }
+            Rectangle {
+                width: 48px;
+                height: 22px;
+                border-radius: 5px;
+                background: Palette.bg-elevated;
 
-            Rectangle { horizontal-stretch: 1; }
+                Text {
+                    text: Math.round(root.volume) + "%";
+                    color: Palette.text-secondary;
+                    font-size: 11px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Palette.border-subtle;
         }
 
         ScrollView {
-            height: root.devices.length == 0 ? 20px : Math.min(28px * root.devices.length + 4px, 92px);
+            height: root.devices.length == 0 ? 32px : Math.min(30px * root.devices.length + 4px, 94px);
 
             VerticalLayout {
-                spacing: 2px;
+                alignment: start;
+                spacing: 3px;
 
                 if root.devices.length == 0 : Text {
                     text: "Nenhum dispositivo encontrado.";
-                    color: #7c828a;
+                    color: Palette.text-muted;
                     font-size: 12px;
+                    height: 28px;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
 
-                for device[index] in root.devices : Rectangle {
-                    height: 26px;
-                    border-radius: 5px;
-                    background: root.selected == index ? #26384a : #00000000;
-                    border-width: 1px;
-                    border-color: root.selected == index ? #3f6f9e : #00000000;
-
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
-
-                        Text {
-                            text: device;
-                            color: #e4e7ea;
-                            font-size: 12px;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                    }
-
-                    TouchArea {
-                        enabled: root.interactive;
-                        clicked => { root.selected = index; root.settings-changed(); }
-                    }
+                for device[index] in root.devices : SourceRow {
+                    height: 28px;
+                    name: device;
+                    selected: root.selected == index;
+                    interactive: root.interactive;
+                    clicked => { root.selected = index; root.settings-changed(); }
                 }
             }
         }
     }
 }
 
-// Título de seção da tela de configurações.
-component SectionTitle inherits Text {
-    text: "";
-    color: #9aa0a6;
-    font-size: 12px;
-    font-weight: 600;
-    height: 16px;
-}
-
-// Rótulo curto à esquerda de um controle (campo, sliders, chips).
-component FieldLabel inherits Text {
-    text: "";
-    color: #9aa0a6;
-    font-size: 12px;
-    width: 62px;
-    vertical-alignment: center;
-}
+// ---------- JANELA PRINCIPAL ----------
 
 export component AppWindow inherits Window {
     title: "DeskRec — Gravador de tela";
-    width: 700px;
-    height: root.page == 0 ? 470px : 640px;
-    background: #17181a;
-    default-font-size: 14px;
+    width: 760px;
+    height: 600px;
+    background: Palette.bg-app;
+    default-font-size: 13px;
 
-    // 0 = tela inicial (layout, gravar, cronômetro), 1 = configurações
+    // 0 = tela inicial, 1 = configurações
     in-out property <int> page: 0;
 
-    // Aba ativa das configurações:
-    // 0 = layouts, 1 = vídeo (fonte + câmera sobreposta), 2 = áudio, 3 = codificação
+    // 0 = layouts, 1 = vídeo, 2 = áudio, 3 = codificação
     in-out property <int> settings-tab: 0;
 
     // ---------- layouts de gravação ----------
@@ -245,7 +528,6 @@ export component AppWindow inherits Window {
     in-out property <string> layout-name: "";
 
     // ---------- fonte de vídeo ----------
-    // 0 = tela toda (monitor), 1 = janela, 2 = câmera
     in-out property <int> video-source: 0;
     in-out property <[MonitorItem]> monitors: [];
     in-out property <int> selected-monitor: 0;
@@ -257,9 +539,9 @@ export component AppWindow inherits Window {
     // ---------- câmera sobreposta ----------
     in-out property <bool> overlay-enabled: false;
     in-out property <int> overlay-camera: 0;
-    in-out property <float> overlay-size: 22;    // % da largura gravada
-    in-out property <int> overlay-corner: 1;     // 0 = sup. esq., 1 = sup. dir., 2 = inf. esq., 3 = inf. dir.
-    in-out property <float> overlay-margin: 3;   // % da largura gravada
+    in-out property <float> overlay-size: 22;
+    in-out property <int> overlay-corner: 1;
+    in-out property <float> overlay-margin: 3;
 
     // ---------- pré-visualização ----------
     in-out property <image> preview-image;
@@ -268,11 +550,11 @@ export component AppWindow inherits Window {
 
     // ---------- codificação ----------
     in-out property <int> fps: 30;
-    in-out property <int> codec: 0;      // 0 = H.264, 1 = H.265
-    in-out property <int> container: 0;  // 0 = MKV, 1 = MP4
+    in-out property <int> codec: 0;
+    in-out property <int> container: 0;
 
     // ---------- áudio ----------
-    in-out property <int> audio-mode: 0; // 0 = desligado, 1 = microfone, 2 = sistema, 3 = ambos
+    in-out property <int> audio-mode: 0;
     in-out property <[string]> mic-devices: [];
     in-out property <int> mic-selected: 0;
     in-out property <[string]> sys-devices: [];
@@ -303,614 +585,658 @@ export component AppWindow inherits Window {
 
     VerticalLayout {
         padding: 18px;
-        spacing: 10px;
+        spacing: 14px;
 
         // ===================== TELA INICIAL =====================
         if root.page == 0 : VerticalLayout {
-            spacing: 10px;
+            spacing: 14px;
 
+            // Cabeçalho
             HorizontalLayout {
-                height: 26px;
-                Text {
-                    text: "DeskRec";
-                    font-size: 20px;
-                    font-weight: 700;
-                    color: #eceef1;
-                    vertical-alignment: center;
+                height: 36px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Rectangle {
+                        width: 10px;
+                        height: 10px;
+                        border-radius: 5px;
+                        y: (parent.height - self.height) / 2;
+                        background: root.recording ? Palette.danger : Palette.accent;
+                    }
+
+                    Text {
+                        text: "DeskRec";
+                        font-size: 19px;
+                        font-weight: 700;
+                        color: Palette.text-primary;
+                        vertical-alignment: center;
+                    }
                 }
+
                 Rectangle { horizontal-stretch: 1; }
-                Button {
+
+                ActionButton {
                     text: "Configurações";
                     clicked => { root.page = 1; }
                 }
             }
 
-            SectionTitle { text: "Layout de gravação"; }
+            // Área principal: Preview em destaque + Seletor rápido de Layout
+            HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 14px;
 
-            Rectangle {
-                height: 148px;
-                border-radius: 6px;
-                background: #1f2124;
-                border-width: 1px;
-                border-color: #2c2f34;
-                clip: true;
+                PreviewPanel {
+                    horizontal-stretch: 1;
+                    preview-image: root.preview-image;
+                    preview-active: root.preview-active;
+                    preview-label: root.preview-label;
+                    recording: root.recording;
+                }
 
-                ScrollView {
-                    x: 6px;
-                    y: 6px;
-                    width: parent.width - 12px;
-                    height: parent.height - 12px;
+                Card {
+                    width: 236px;
 
                     VerticalLayout {
-                        spacing: 2px;
+                        padding: 12px;
+                        spacing: 8px;
 
-                        if root.layouts.length == 0 : Text {
-                            text: "Nenhum layout criado.";
-                            color: #7c828a;
-                            font-size: 12px;
-                            height: 32px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
+                        HorizontalLayout {
+                            height: 20px;
+
+                            SectionTitle { text: "Layouts"; }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text {
+                                text: root.recording ? "Bloqueado" : "";
+                                color: Palette.text-muted;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
                         }
 
-                        for item[index] in root.layouts : SourceRow {
-                            name: item.name;
-                            details: item.details;
-                            selected: root.selected-layout == index;
-                            interactive: !root.recording;
-                            clicked => { root.layout-selected(index); }
+                        ScrollView {
+                            vertical-stretch: 1;
+
+                            VerticalLayout {
+                                alignment: start;
+                                spacing: 4px;
+
+                                if root.layouts.length == 0 : Text {
+                                    text: "Nenhum layout criado.";
+                                    color: Palette.text-muted;
+                                    font-size: 12px;
+                                    height: 40px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                for item[index] in root.layouts : SourceRow {
+                                    name: item.name;
+                                    details: item.details;
+                                    selected: root.selected-layout == index;
+                                    interactive: !root.recording;
+                                    clicked => { root.layout-selected(index); }
+                                }
+                            }
+                        }
+
+                        ActionButton {
+                            text: "Gerenciar layouts";
+                            variant: 3;
+                            height: 30px;
+                            clicked => {
+                                root.settings-tab = 0;
+                                root.page = 1;
+                            }
                         }
                     }
                 }
             }
 
-            // ---------- cronômetro ----------
-            Rectangle {
-                height: 104px;
-                border-radius: 6px;
-                background: #1f2124;
-                border-width: 1px;
-                border-color: #2c2f34;
+            // Dock inferior de gravação (Cronômetro + Botão Principal Único)
+            Card {
+                height: 88px;
 
                 HorizontalLayout {
-                    padding-left: 16px;
-                    padding-right: 16px;
-                    spacing: 12px;
-
-                    Text {
-                        text: root.elapsed-text;
-                        font-size: 44px;
-                        font-weight: 600;
-                        color: root.recording ? #ff6b6b : #dfe3e8;
-                        vertical-alignment: center;
-                    }
-
-                    Rectangle { horizontal-stretch: 1; }
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    spacing: 16px;
 
                     VerticalLayout {
-                        width: 300px;
                         alignment: center;
-                        spacing: 4px;
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+
+                            Text {
+                                text: root.elapsed-text;
+                                font-size: 34px;
+                                font-weight: 700;
+                                color: root.recording ? Palette.danger : Palette.text-primary;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                width: 78px;
+                                height: 22px;
+                                border-radius: 11px;
+                                y: (parent.height - self.height) / 2;
+                                background: root.recording ? Palette.danger-soft : Palette.bg-elevated;
+
+                                Text {
+                                    text: root.recording ? "GRAVANDO" : "PRONTO";
+                                    color: root.recording ? Palette.danger : Palette.text-secondary;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Rectangle { horizontal-stretch: 1; }
+                        }
 
                         Text {
-                            text: root.recording ? "GRAVANDO" : "PARADO";
-                            color: root.recording ? #ff6b6b : #8a9199;
-                            font-size: 12px;
-                            font-weight: 700;
-                        }
-                        Text {
                             text: root.status-text;
-                            color: #8a9199;
+                            color: Palette.text-muted;
                             font-size: 11px;
-                            wrap: word-wrap;
-                            max-height: 44px;
                             overflow: elide;
                         }
                     }
-                }
-            }
 
-            HorizontalLayout {
-                height: 40px;
-                spacing: 10px;
+                    // Ação primária única e contextual
+                    Rectangle {
+                        width: 196px;
+                        height: 46px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 10px;
+                        background: root.recording
+                            ? (rec-ta.has-hover ? #472228 : Palette.danger-soft)
+                            : (rec-ta.has-hover ? Palette.danger-hover : Palette.danger);
+                        border-width: root.recording ? 1px : 0px;
+                        border-color: Palette.danger;
 
-                Button {
-                    text: "Iniciar gravação";
-                    enabled: !root.recording;
-                    clicked => { root.start-clicked(); }
-                }
-                Button {
-                    text: "Parar";
-                    enabled: root.recording;
-                    clicked => { root.stop-clicked(); }
-                }
-            }
+                        animate background { duration: 130ms; easing: ease-out; }
 
-            Text {
-                text: "backend: " + root.backend-text;
-                color: #55595e;
-                font-size: 11px;
-                horizontal-alignment: right;
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 10px;
+
+                            // Ícone vetorial simples: círculo (gravar) ou quadrado (parar)
+                            Rectangle {
+                                width: root.recording ? 12px : 11px;
+                                height: root.recording ? 12px : 11px;
+                                border-radius: root.recording ? 2px : 6px;
+                                y: (parent.height - self.height) / 2;
+                                background: root.recording ? Palette.danger : #ffffff;
+                            }
+
+                            Text {
+                                text: root.recording ? "Parar gravação" : "Iniciar gravação";
+                                color: root.recording ? #ffd7d9 : #ffffff;
+                                font-size: 14px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        rec-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                if root.recording {
+                                    root.stop-clicked();
+                                } else {
+                                    root.start-clicked();
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
         // ===================== CONFIGURAÇÕES =====================
         if root.page == 1 : VerticalLayout {
-            spacing: 8px;
+            spacing: 12px;
 
+            // Cabeçalho
             HorizontalLayout {
-                height: 26px;
+                height: 36px;
+                spacing: 12px;
+
+                ActionButton {
+                    text: "← Voltar";
+                    width: 92px;
+                    clicked => { root.page = 0; }
+                }
+
                 Text {
                     text: "Configurações";
                     font-size: 18px;
                     font-weight: 700;
-                    color: #eceef1;
+                    color: Palette.text-primary;
                     vertical-alignment: center;
                 }
+
                 Rectangle { horizontal-stretch: 1; }
-                Button {
-                    text: "Voltar";
-                    clicked => { root.page = 0; }
+
+                if root.recording : Rectangle {
+                    width: 210px;
+                    height: 26px;
+                    border-radius: 13px;
+                    y: (parent.height - self.height) / 2;
+                    background: Palette.danger-soft;
+
+                    Text {
+                        text: "Gravando — edição bloqueada";
+                        color: Palette.danger;
+                        font-size: 11px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
                 }
             }
 
-            // ---------- abas ----------
-            HorizontalLayout {
-                spacing: 4px;
-
-                TabButton {
-                    width: 96px;
-                    label: "Layouts";
-                    active: root.settings-tab == 0;
-                    clicked => { root.settings-tab = 0; }
-                }
-                TabButton {
-                    width: 82px;
-                    label: "Vídeo";
-                    active: root.settings-tab == 1;
-                    clicked => { root.settings-tab = 1; }
-                }
-                TabButton {
-                    width: 82px;
-                    label: "Áudio";
-                    active: root.settings-tab == 2;
-                    clicked => { root.settings-tab = 2; }
-                }
-                TabButton {
-                    width: 116px;
-                    label: "Codificação";
-                    active: root.settings-tab == 3;
-                    clicked => { root.settings-tab = 3; }
-                }
-
-                Rectangle { horizontal-stretch: 1; }
-            }
-
+            // Barra de abas em trilha segmentada
             Rectangle {
-                height: 1px;
-                background: #2c2f34;
+                height: 40px;
+                border-radius: 9px;
+                background: Palette.bg-card;
+                border-width: 1px;
+                border-color: Palette.border;
+
+                HorizontalLayout {
+                    padding: 4px;
+                    spacing: 4px;
+
+                    TabButton {
+                        horizontal-stretch: 1;
+                        label: "Layouts";
+                        active: root.settings-tab == 0;
+                        clicked => { root.settings-tab = 0; }
+                    }
+                    TabButton {
+                        horizontal-stretch: 1;
+                        label: "Vídeo";
+                        active: root.settings-tab == 1;
+                        clicked => { root.settings-tab = 1; }
+                    }
+                    TabButton {
+                        horizontal-stretch: 1;
+                        label: "Áudio";
+                        active: root.settings-tab == 2;
+                        clicked => { root.settings-tab = 2; }
+                    }
+                    TabButton {
+                        horizontal-stretch: 1;
+                        label: "Codificação";
+                        active: root.settings-tab == 3;
+                        clicked => { root.settings-tab = 3; }
+                    }
+                }
             }
 
+            // Conteúdo rolável da aba ativa
             ScrollView {
                 vertical-stretch: 1;
 
                 VerticalLayout {
-                    spacing: 8px;
+                    alignment: start;
+                    spacing: 12px;
+                    padding-right: 4px;
 
-                    // ========== ABA LAYOUTS ==========
+                    // ========== ABA 0: LAYOUTS ==========
                     if root.settings-tab == 0 : VerticalLayout {
-                        spacing: 8px;
+                        spacing: 12px;
 
-                        Rectangle {
-                            height: 120px;
-                            border-radius: 6px;
-                            background: #1f2124;
-                            border-width: 1px;
-                            border-color: #2c2f34;
-                            clip: true;
+                        Card {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 10px;
 
-                            ScrollView {
-                                x: 6px;
-                                y: 6px;
-                                width: parent.width - 12px;
-                                height: parent.height - 12px;
+                                SectionTitle { text: "Perfis salvos"; }
 
-                                VerticalLayout {
-                                    spacing: 2px;
+                                ScrollView {
+                                    height: 118px;
 
-                                    if root.layouts.length == 0 : Text {
-                                        text: "Nenhum layout criado.";
-                                        color: #7c828a;
-                                        font-size: 12px;
-                                        height: 30px;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
+                                    VerticalLayout {
+                                        alignment: start;
+                                        spacing: 3px;
 
-                                    for item[index] in root.layouts : SourceRow {
-                                        name: item.name;
-                                        details: item.details;
-                                        selected: root.selected-layout == index;
-                                        interactive: !root.recording;
-                                        clicked => { root.layout-selected(index); }
+                                        if root.layouts.length == 0 : Text {
+                                            text: "Nenhum layout criado.";
+                                            color: Palette.text-muted;
+                                            font-size: 12px;
+                                            height: 32px;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+
+                                        for item[index] in root.layouts : SourceRow {
+                                            name: item.name;
+                                            details: item.details;
+                                            selected: root.selected-layout == index;
+                                            interactive: !root.recording;
+                                            clicked => { root.layout-selected(index); }
+                                        }
                                     }
                                 }
-                            }
-                        }
-
-                        HorizontalLayout {
-                            height: 34px;
-                            spacing: 8px;
-
-                            LineEdit {
-                                text <=> root.layout-name;
-                                placeholder-text: "Nome do layout";
-                                enabled: !root.recording;
-                                edited(text) => { root.settings-changed(); }
-                            }
-
-                            Button {
-                                text: "Novo";
-                                enabled: !root.recording;
-                                clicked => { root.layout-new-clicked(); }
-                            }
-                            Button {
-                                text: "Duplicar";
-                                enabled: !root.recording;
-                                clicked => { root.layout-duplicate-clicked(); }
-                            }
-                            Button {
-                                text: "Excluir";
-                                enabled: !root.recording && root.layouts.length > 1;
-                                clicked => { root.layout-delete-clicked(); }
-                            }
-                        }
-
-                        SectionTitle { text: "Pré-visualização"; }
-
-                        Rectangle {
-                            height: 190px;
-                            border-radius: 6px;
-                            background: #0e0f11;
-                            border-width: 1px;
-                            border-color: #2c2f34;
-                            clip: true;
-
-                            Image {
-                                x: 1px;
-                                y: 1px;
-                                width: parent.width - 2px;
-                                height: parent.height - 30px;
-                                source: root.preview-image;
-                                image-fit: contain;
-                                visible: root.preview-active;
-                            }
-
-                            Text {
-                                visible: !root.preview-active;
-                                x: 0;
-                                y: 0;
-                                width: parent.width;
-                                height: parent.height - 30px;
-                                text: "Sem pré-visualização";
-                                color: #6b7178;
-                                font-size: 12px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-
-                            Rectangle {
-                                x: 1px;
-                                y: parent.height - 29px;
-                                width: parent.width - 2px;
-                                height: 28px;
-                                background: #17181a;
 
                                 HorizontalLayout {
-                                    padding-left: 10px;
-                                    padding-right: 10px;
-                                    spacing: 10px;
+                                    height: 34px;
+                                    spacing: 8px;
 
-                                    Text {
-                                        text: root.preview-label;
-                                        color: #8a9199;
-                                        font-size: 11px;
-                                        vertical-alignment: center;
-                                        overflow: elide;
+                                    LineEdit {
                                         horizontal-stretch: 1;
+                                        text <=> root.layout-name;
+                                        placeholder-text: "Nome do layout selecionado";
+                                        enabled: !root.recording;
+                                        edited(text) => { root.settings-changed(); }
                                     }
-                                    Text {
-                                        text: root.preview-active ? "AO VIVO" : "PARADO";
-                                        color: root.preview-active ? #5fd08a : #55595e;
-                                        font-size: 10px;
-                                        font-weight: 700;
-                                        vertical-alignment: center;
+
+                                    ActionButton {
+                                        text: "Novo";
+                                        variant: 1;
+                                        enabled: !root.recording;
+                                        clicked => { root.layout-new-clicked(); }
+                                    }
+                                    ActionButton {
+                                        text: "Duplicar";
+                                        enabled: !root.recording;
+                                        clicked => { root.layout-duplicate-clicked(); }
+                                    }
+                                    ActionButton {
+                                        text: "Excluir";
+                                        variant: 2;
+                                        enabled: !root.recording && root.layouts.length > 1;
+                                        clicked => { root.layout-delete-clicked(); }
                                     }
                                 }
                             }
+                        }
+
+                        PreviewPanel {
+                            height: 210px;
+                            preview-image: root.preview-image;
+                            preview-active: root.preview-active;
+                            preview-label: root.preview-label;
+                            recording: root.recording;
                         }
 
                         Text {
-                            text: "Layouts guardam fonte de vídeo, câmera sobreposta, áudio e codificação.";
-                            color: #7c828a;
+                            text: "Cada layout guarda fonte de vídeo, câmera sobreposta, áudio e codificação.";
+                            color: Palette.text-muted;
                             font-size: 11px;
                             wrap: word-wrap;
                         }
                     }
 
-                    // ========== ABA VÍDEO ==========
+                    // ========== ABA 1: VÍDEO ==========
                     if root.settings-tab == 1 : VerticalLayout {
-                        spacing: 8px;
+                        spacing: 12px;
 
-                        SectionTitle { text: "Fonte de vídeo"; }
+                        Card {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 10px;
 
-                        HorizontalLayout {
-                            height: 32px;
-                            spacing: 6px;
+                                HorizontalLayout {
+                                    height: 32px;
+                                    spacing: 6px;
 
-                            Chip {
-                                label: "Tela toda";
-                                width: 92px;
-                                active: root.video-source == 0;
-                                interactive: !root.recording;
-                                clicked => { root.video-source = 0; root.settings-changed(); }
-                            }
-                            Chip {
-                                label: "Janela";
-                                width: 72px;
-                                active: root.video-source == 1;
-                                interactive: !root.recording;
-                                clicked => { root.video-source = 1; root.settings-changed(); }
-                            }
-                            Chip {
-                                label: "Câmera";
-                                width: 80px;
-                                active: root.video-source == 2;
-                                interactive: !root.recording;
-                                clicked => { root.video-source = 2; root.settings-changed(); }
-                            }
-
-                            Rectangle { horizontal-stretch: 1; }
-
-                            Chip {
-                                label: "Atualizar";
-                                width: 86px;
-                                interactive: !root.recording;
-                                clicked => { root.refresh-targets-clicked(); }
-                            }
-                        }
-
-                        Rectangle {
-                            height: 140px;
-                            border-radius: 6px;
-                            background: #1f2124;
-                            border-width: 1px;
-                            border-color: #2c2f34;
-                            clip: true;
-
-                            ScrollView {
-                                x: 6px;
-                                y: 6px;
-                                width: parent.width - 12px;
-                                height: parent.height - 12px;
-
-                                VerticalLayout {
-                                    spacing: 2px;
-
-                                    if root.video-source == 0 : VerticalLayout {
-                                        spacing: 2px;
-
-                                        if root.monitors.length == 0 : Text {
-                                            text: "Nenhum monitor detectado.";
-                                            color: #7c828a;
-                                            font-size: 12px;
-                                            height: 32px;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
-                                        }
-
-                                        for monitor[index] in root.monitors : SourceRow {
-                                            name: monitor.name;
-                                            details: monitor.details;
-                                            selected: root.selected-monitor == index;
-                                            interactive: !root.recording;
-                                            clicked => { root.selected-monitor = index; root.settings-changed(); }
-                                        }
+                                    Chip {
+                                        label: "Tela toda";
+                                        active: root.video-source == 0;
+                                        interactive: !root.recording;
+                                        clicked => { root.video-source = 0; root.settings-changed(); }
+                                    }
+                                    Chip {
+                                        label: "Janela";
+                                        active: root.video-source == 1;
+                                        interactive: !root.recording;
+                                        clicked => { root.video-source = 1; root.settings-changed(); }
+                                    }
+                                    Chip {
+                                        label: "Câmera";
+                                        active: root.video-source == 2;
+                                        interactive: !root.recording;
+                                        clicked => { root.video-source = 2; root.settings-changed(); }
                                     }
 
-                                    if root.video-source == 1 : VerticalLayout {
-                                        spacing: 2px;
+                                    Rectangle { horizontal-stretch: 1; }
 
-                                        if root.window-items.length == 0 : Text {
-                                            text: "Nenhuma janela ativa no momento.";
-                                            color: #7c828a;
-                                            font-size: 12px;
-                                            height: 32px;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
-                                        }
-
-                                        for item[index] in root.window-items : SourceRow {
-                                            name: item.name;
-                                            details: item.details;
-                                            selected: root.selected-window == index;
-                                            interactive: !root.recording;
-                                            clicked => { root.selected-window = index; root.settings-changed(); }
-                                        }
-                                    }
-
-                                    if root.video-source == 2 : VerticalLayout {
-                                        spacing: 2px;
-
-                                        if root.camera-items.length == 0 : Text {
-                                            text: "Nenhuma câmera encontrada.";
-                                            color: #7c828a;
-                                            font-size: 12px;
-                                            height: 32px;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
-                                        }
-
-                                        for item[index] in root.camera-items : SourceRow {
-                                            name: item.name;
-                                            details: item.details;
-                                            selected: root.selected-camera == index;
-                                            interactive: !root.recording;
-                                            clicked => { root.selected-camera = index; root.settings-changed(); }
-                                        }
+                                    ActionButton {
+                                        text: "Atualizar lista";
+                                        height: 32px;
+                                        enabled: !root.recording;
+                                        clicked => { root.refresh-targets-clicked(); }
                                     }
                                 }
-                            }
-                        }
-
-                        SectionTitle { text: "Câmera sobreposta"; }
-
-                        HorizontalLayout {
-                            height: 32px;
-                            spacing: 6px;
-
-                            Chip {
-                                label: "Ligada";
-                                width: 72px;
-                                active: root.overlay-enabled;
-                                interactive: !root.recording && root.video-source != 2;
-                                clicked => { root.overlay-enabled = true; root.settings-changed(); }
-                            }
-                            Chip {
-                                label: "Desligada";
-                                width: 86px;
-                                active: !root.overlay-enabled;
-                                interactive: !root.recording && root.video-source != 2;
-                                clicked => { root.overlay-enabled = false; root.settings-changed(); }
-                            }
-
-                            Rectangle { horizontal-stretch: 1; }
-
-                            Text {
-                                text: root.video-source == 2 ? "Só vale para tela ou janela." : "";
-                                color: #7c828a;
-                                font-size: 11px;
-                                vertical-alignment: center;
-                            }
-                        }
-
-                        if root.overlay-enabled && root.video-source != 2 : VerticalLayout {
-                            spacing: 6px;
-
-                            HorizontalLayout {
-                                height: 30px;
-                                spacing: 8px;
-
-                                FieldLabel { text: "Posição"; }
-                                Chip {
-                                    label: "Sup. esq.";
-                                    width: 86px;
-                                    active: root.overlay-corner == 0;
-                                    interactive: !root.recording;
-                                    clicked => { root.overlay-corner = 0; root.settings-changed(); }
-                                }
-                                Chip {
-                                    label: "Sup. dir.";
-                                    width: 86px;
-                                    active: root.overlay-corner == 1;
-                                    interactive: !root.recording;
-                                    clicked => { root.overlay-corner = 1; root.settings-changed(); }
-                                }
-                                Chip {
-                                    label: "Inf. esq.";
-                                    width: 86px;
-                                    active: root.overlay-corner == 2;
-                                    interactive: !root.recording;
-                                    clicked => { root.overlay-corner = 2; root.settings-changed(); }
-                                }
-                                Chip {
-                                    label: "Inf. dir.";
-                                    width: 86px;
-                                    active: root.overlay-corner == 3;
-                                    interactive: !root.recording;
-                                    clicked => { root.overlay-corner = 3; root.settings-changed(); }
-                                }
-
-                                Rectangle { horizontal-stretch: 1; }
-                            }
-
-                            HorizontalLayout {
-                                height: 30px;
-                                spacing: 8px;
-
-                                FieldLabel { text: "Tamanho"; }
-                                Slider {
-                                    width: 180px;
-                                    minimum: 5;
-                                    maximum: 60;
-                                    step: 1;
-                                    enabled: !root.recording;
-                                    value <=> root.overlay-size;
-                                    changed(value) => { root.settings-changed(); }
-                                }
-                                Text {
-                                    text: Math.round(root.overlay-size) + "%";
-                                    color: #9aa0a6;
-                                    font-size: 11px;
-                                    width: 40px;
-                                    vertical-alignment: center;
-                                }
-
-                                FieldLabel {
-                                    text: "Margem";
-                                    width: 54px;
-                                    horizontal-alignment: right;
-                                }
-                                Slider {
-                                    width: 110px;
-                                    minimum: 0;
-                                    maximum: 15;
-                                    step: 1;
-                                    enabled: !root.recording;
-                                    value <=> root.overlay-margin;
-                                    changed(value) => { root.settings-changed(); }
-                                }
-                                Text {
-                                    text: Math.round(root.overlay-margin) + "%";
-                                    color: #9aa0a6;
-                                    font-size: 11px;
-                                    width: 40px;
-                                    vertical-alignment: center;
-                                }
-                            }
-
-                            Rectangle {
-                                height: 96px;
-                                border-radius: 6px;
-                                background: #1f2124;
-                                border-width: 1px;
-                                border-color: #2c2f34;
-                                clip: true;
 
                                 ScrollView {
-                                    x: 6px;
-                                    y: 6px;
-                                    width: parent.width - 12px;
-                                    height: parent.height - 12px;
+                                    height: 136px;
+
+                                    VerticalLayout {
+                                        alignment: start;
+                                        spacing: 3px;
+
+                                        if root.video-source == 0 : VerticalLayout {
+                                            alignment: start;
+                                            spacing: 3px;
+
+                                            if root.monitors.length == 0 : Text {
+                                                text: "Nenhum monitor detectado.";
+                                                color: Palette.text-muted;
+                                                font-size: 12px;
+                                                height: 34px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            for monitor[index] in root.monitors : SourceRow {
+                                                name: monitor.name;
+                                                details: monitor.details;
+                                                selected: root.selected-monitor == index;
+                                                interactive: !root.recording;
+                                                clicked => { root.selected-monitor = index; root.settings-changed(); }
+                                            }
+                                        }
+
+                                        if root.video-source == 1 : VerticalLayout {
+                                            alignment: start;
+                                            spacing: 3px;
+
+                                            if root.window-items.length == 0 : Text {
+                                                text: "Nenhuma janela ativa no momento.";
+                                                color: Palette.text-muted;
+                                                font-size: 12px;
+                                                height: 34px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            for item[index] in root.window-items : SourceRow {
+                                                name: item.name;
+                                                details: item.details;
+                                                selected: root.selected-window == index;
+                                                interactive: !root.recording;
+                                                clicked => { root.selected-window = index; root.settings-changed(); }
+                                            }
+                                        }
+
+                                        if root.video-source == 2 : VerticalLayout {
+                                            alignment: start;
+                                            spacing: 3px;
+
+                                            if root.camera-items.length == 0 : Text {
+                                                text: "Nenhuma câmera encontrada.";
+                                                color: Palette.text-muted;
+                                                font-size: 12px;
+                                                height: 34px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            for item[index] in root.camera-items : SourceRow {
+                                                name: item.name;
+                                                details: item.details;
+                                                selected: root.selected-camera == index;
+                                                interactive: !root.recording;
+                                                clicked => { root.selected-camera = index; root.settings-changed(); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Card de Câmera Sobreposta (Picture-in-Picture)
+                        Card {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+
+                                HorizontalLayout {
+                                    spacing: 10px;
 
                                     VerticalLayout {
                                         spacing: 2px;
+                                        horizontal-stretch: 1;
 
-                                        if root.camera-items.length == 0 : Text {
-                                            text: "Nenhuma câmera encontrada.";
-                                            color: #7c828a;
-                                            font-size: 12px;
-                                            height: 30px;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
+                                        Text {
+                                            text: "Câmera sobreposta (PiP)";
+                                            color: Palette.text-primary;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: root.video-source == 2
+                                                ? "Disponível apenas ao gravar Tela toda ou Janela."
+                                                : "Exibe sua webcam no canto da gravação.";
+                                            color: Palette.text-muted;
+                                            font-size: 11px;
+                                        }
+                                    }
+
+                                    ToggleSwitch {
+                                        y: (parent.height - self.height) / 2;
+                                        checked <=> root.overlay-enabled;
+                                        interactive: !root.recording && root.video-source != 2;
+                                        toggled => { root.settings-changed(); }
+                                    }
+                                }
+
+                                if root.overlay-enabled && root.video-source != 2 : VerticalLayout {
+                                    spacing: 12px;
+
+                                    Rectangle {
+                                        height: 1px;
+                                        background: Palette.border-subtle;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 16px;
+
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            alignment: center;
+
+                                            Text {
+                                                text: "Canto da tela";
+                                                color: Palette.text-secondary;
+                                                font-size: 11px;
+                                                horizontal-alignment: center;
+                                            }
+
+                                            CornerPicker {
+                                                corner <=> root.overlay-corner;
+                                                interactive: !root.recording;
+                                                changed => { root.settings-changed(); }
+                                            }
                                         }
 
-                                        for item[index] in root.camera-items : SourceRow {
-                                            name: item.name;
-                                            details: item.details;
-                                            selected: root.overlay-camera == index;
-                                            interactive: !root.recording;
-                                            clicked => { root.overlay-camera = index; root.settings-changed(); }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+                                            spacing: 10px;
+
+                                            HorizontalLayout {
+                                                height: 26px;
+                                                spacing: 8px;
+
+                                                FieldLabel { text: "Tamanho"; }
+                                                Slider {
+                                                    horizontal-stretch: 1;
+                                                    minimum: 5;
+                                                    maximum: 60;
+                                                    step: 1;
+                                                    enabled: !root.recording;
+                                                    value <=> root.overlay-size;
+                                                    changed(value) => { root.settings-changed(); }
+                                                }
+                                                Text {
+                                                    text: Math.round(root.overlay-size) + "%";
+                                                    color: Palette.text-secondary;
+                                                    font-size: 11px;
+                                                    width: 36px;
+                                                    horizontal-alignment: right;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                height: 26px;
+                                                spacing: 8px;
+
+                                                FieldLabel { text: "Margem"; }
+                                                Slider {
+                                                    horizontal-stretch: 1;
+                                                    minimum: 0;
+                                                    maximum: 15;
+                                                    step: 1;
+                                                    enabled: !root.recording;
+                                                    value <=> root.overlay-margin;
+                                                    changed(value) => { root.settings-changed(); }
+                                                }
+                                                Text {
+                                                    text: Math.round(root.overlay-margin) + "%";
+                                                    color: Palette.text-secondary;
+                                                    font-size: 11px;
+                                                    width: 36px;
+                                                    horizontal-alignment: right;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    ScrollView {
+                                        height: 82px;
+
+                                        VerticalLayout {
+                                            alignment: start;
+                                            spacing: 3px;
+
+                                            if root.camera-items.length == 0 : Text {
+                                                text: "Nenhuma câmera encontrada.";
+                                                color: Palette.text-muted;
+                                                font-size: 12px;
+                                                height: 30px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+
+                                            for item[index] in root.camera-items : SourceRow {
+                                                height: 30px;
+                                                name: item.name;
+                                                details: item.details;
+                                                selected: root.overlay-camera == index;
+                                                interactive: !root.recording;
+                                                clicked => { root.overlay-camera = index; root.settings-changed(); }
+                                            }
                                         }
                                     }
                                 }
@@ -918,86 +1244,95 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // ========== ABA ÁUDIO ==========
+                    // ========== ABA 2: ÁUDIO ==========
                     if root.settings-tab == 2 : VerticalLayout {
-                        spacing: 8px;
+                        spacing: 12px;
 
-                        SectionTitle { text: "Entrada de áudio"; }
+                        Card {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 12px;
 
-                        HorizontalLayout {
-                            height: 32px;
-                            spacing: 6px;
+                                SectionTitle { text: "Captação de áudio"; }
 
-                            Chip {
-                                label: "Nenhum";
-                                width: 66px;
-                                active: root.audio-mode == 0;
-                                interactive: !root.recording;
-                                clicked => { root.audio-mode = 0; root.audio-source-changed(); }
-                            }
-                            Chip {
-                                label: "Microfone";
-                                width: 84px;
-                                active: root.audio-mode == 1;
-                                interactive: !root.recording;
-                                clicked => { root.audio-mode = 1; root.audio-source-changed(); }
-                            }
-                            Chip {
-                                label: "Sistema";
-                                width: 72px;
-                                active: root.audio-mode == 2;
-                                interactive: !root.recording;
-                                clicked => { root.audio-mode = 2; root.audio-source-changed(); }
-                            }
-                            Chip {
-                                label: "Ambos";
-                                width: 64px;
-                                active: root.audio-mode == 3;
-                                interactive: !root.recording;
-                                clicked => { root.audio-mode = 3; root.audio-source-changed(); }
-                            }
+                                HorizontalLayout {
+                                    height: 32px;
+                                    spacing: 6px;
 
-                            Rectangle { horizontal-stretch: 1; }
+                                    Chip {
+                                        label: "Sem áudio";
+                                        active: root.audio-mode == 0;
+                                        interactive: !root.recording;
+                                        clicked => { root.audio-mode = 0; root.audio-source-changed(); }
+                                    }
+                                    Chip {
+                                        label: "Microfone";
+                                        active: root.audio-mode == 1;
+                                        interactive: !root.recording;
+                                        clicked => { root.audio-mode = 1; root.audio-source-changed(); }
+                                    }
+                                    Chip {
+                                        label: "Sistema";
+                                        active: root.audio-mode == 2;
+                                        interactive: !root.recording;
+                                        clicked => { root.audio-mode = 2; root.audio-source-changed(); }
+                                    }
+                                    Chip {
+                                        label: "Ambos";
+                                        active: root.audio-mode == 3;
+                                        interactive: !root.recording;
+                                        clicked => { root.audio-mode = 3; root.audio-source-changed(); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+
+                                Rectangle {
+                                    height: 1px;
+                                    background: Palette.border-subtle;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        horizontal-stretch: 1;
+
+                                        Text {
+                                            text: "Salvar faixas de áudio separadas";
+                                            color: Palette.text-primary;
+                                            font-size: 13px;
+                                            font-weight: 500;
+                                        }
+                                        Text {
+                                            text: root.audio-separate
+                                                ? "Gera arquivos .m4a separados ao lado do vídeo (ideal para edição)."
+                                                : "Mixa todo o áudio em uma única faixa dentro do vídeo.";
+                                            color: Palette.text-muted;
+                                            font-size: 11px;
+                                        }
+                                    }
+
+                                    ToggleSwitch {
+                                        y: (parent.height - self.height) / 2;
+                                        checked <=> root.audio-separate;
+                                        interactive: !root.recording && root.audio-mode > 0;
+                                        toggled => { root.settings-changed(); }
+                                    }
+                                }
+                            }
                         }
 
-                        SectionTitle { text: "Gravação"; }
-
-                        HorizontalLayout {
-                            height: 32px;
-                            spacing: 6px;
-
-                            FieldLabel { text: "Faixas"; }
-                            Chip {
-                                label: "Separada";
-                                width: 78px;
-                                active: root.audio-separate;
-                                interactive: !root.recording && root.audio-mode > 0;
-                                clicked => { root.audio-separate = true; root.settings-changed(); }
-                            }
-                            Chip {
-                                label: "Junto";
-                                width: 62px;
-                                active: !root.audio-separate;
-                                interactive: !root.recording && root.audio-mode > 0;
-                                clicked => { root.audio-separate = false; root.settings-changed(); }
-                            }
-
-                            Rectangle { horizontal-stretch: 1; }
+                        if root.audio-mode == 0 : Card {
+                            height: 64px;
 
                             Text {
-                                text: root.audio-separate ? "Pistas .m4a ao lado do vídeo." : "Uma faixa mixada dentro do vídeo.";
-                                color: #7c828a;
-                                font-size: 11px;
+                                text: "Áudio desativado — o vídeo será gravado mudo.";
+                                color: Palette.text-muted;
+                                font-size: 12px;
+                                horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
-                        }
-
-                        if root.audio-mode == 0 : Text {
-                            text: "Nenhuma fonte de áudio selecionada. O vídeo será gravado sem som.";
-                            color: #7c828a;
-                            font-size: 12px;
-                            wrap: word-wrap;
-                            min-height: 40px;
                         }
 
                         if root.audio-mode == 1 || root.audio-mode == 3 : AudioSourceBox {
@@ -1019,132 +1354,165 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // ========== ABA CODIFICAÇÃO ==========
+                    // ========== ABA 3: CODIFICAÇÃO ==========
                     if root.settings-tab == 3 : VerticalLayout {
-                        spacing: 8px;
+                        spacing: 12px;
 
-                        SectionTitle { text: "Vídeo"; }
+                        Card {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 10px;
 
-                        HorizontalLayout {
-                            height: 32px;
-                            spacing: 8px;
+                                SectionTitle { text: "Qualidade e formato"; }
 
-                            FieldLabel {
-                                text: "FPS";
-                                width: 46px;
-                            }
-                            Chip {
-                                label: "30";
-                                active: root.fps == 30;
-                                interactive: !root.recording;
-                                clicked => { root.fps = 30; root.settings-changed(); }
-                            }
-                            Chip {
-                                label: "60";
-                                active: root.fps == 60;
-                                interactive: !root.recording;
-                                clicked => { root.fps = 60; root.settings-changed(); }
-                            }
+                                HorizontalLayout {
+                                    height: 32px;
+                                    spacing: 8px;
 
-                            Rectangle { horizontal-stretch: 1; }
+                                    FieldLabel { text: "FPS"; }
+                                    Chip {
+                                        label: "30 fps";
+                                        active: root.fps == 30;
+                                        interactive: !root.recording;
+                                        clicked => { root.fps = 30; root.settings-changed(); }
+                                    }
+                                    Chip {
+                                        label: "60 fps";
+                                        active: root.fps == 60;
+                                        interactive: !root.recording;
+                                        clicked => { root.fps = 60; root.settings-changed(); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
 
-                            Text {
-                                text: root.dropped-frames > 0 ? "descartados: " + root.dropped-frames : "";
-                                color: #8a9199;
-                                font-size: 12px;
-                                vertical-alignment: center;
-                            }
+                                HorizontalLayout {
+                                    height: 32px;
+                                    spacing: 8px;
 
-                            Chip {
-                                label: root.drop-frames ? "Descarte: ligado" : "Descarte: desligado";
-                                width: 146px;
-                                active: root.drop-frames;
-                                interactive: !root.recording;
-                                clicked => { root.drop-frames = !root.drop-frames; root.settings-changed(); }
-                            }
-                        }
+                                    FieldLabel { text: "Formato"; }
+                                    Chip {
+                                        label: "MKV";
+                                        active: root.container == 0;
+                                        interactive: !root.recording;
+                                        clicked => { root.container = 0; root.settings-changed(); }
+                                    }
+                                    Chip {
+                                        label: "MP4";
+                                        active: root.container == 1;
+                                        interactive: !root.recording;
+                                        clicked => { root.container = 1; root.settings-changed(); }
+                                    }
 
-                        HorizontalLayout {
-                            height: 32px;
-                            spacing: 8px;
+                                    Rectangle { width: 20px; }
 
-                            FieldLabel {
-                                text: "Formato";
-                                width: 64px;
-                            }
-                            Chip {
-                                label: "MKV";
-                                active: root.container == 0;
-                                interactive: !root.recording;
-                                clicked => { root.container = 0; root.settings-changed(); }
-                            }
-                            Chip {
-                                label: "MP4";
-                                active: root.container == 1;
-                                interactive: !root.recording;
-                                clicked => { root.container = 1; root.settings-changed(); }
-                            }
+                                    FieldLabel { text: "Codec"; width: 48px; }
+                                    Chip {
+                                        label: "H.264";
+                                        active: root.codec == 0;
+                                        interactive: !root.recording;
+                                        clicked => { root.codec = 0; root.settings-changed(); }
+                                    }
+                                    Chip {
+                                        label: "H.265";
+                                        active: root.codec == 1;
+                                        interactive: !root.recording;
+                                        clicked => { root.codec = 1; root.settings-changed(); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
 
-                            Rectangle { horizontal-stretch: 1; }
+                                Rectangle {
+                                    height: 1px;
+                                    background: Palette.border-subtle;
+                                }
 
-                            Text {
-                                text: "Codec";
-                                color: #9aa0a6;
-                                font-size: 12px;
-                                width: 44px;
-                                vertical-alignment: center;
-                            }
-                            Chip {
-                                label: "H.264";
-                                active: root.codec == 0;
-                                interactive: !root.recording;
-                                clicked => { root.codec = 0; root.settings-changed(); }
-                            }
-                            Chip {
-                                label: "H.265";
-                                active: root.codec == 1;
-                                interactive: !root.recording;
-                                clicked => { root.codec = 1; root.settings-changed(); }
-                            }
-                        }
+                                HorizontalLayout {
+                                    spacing: 10px;
 
-                        SectionTitle { text: "Saída (comum a todos os layouts)"; }
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        horizontal-stretch: 1;
 
-                        HorizontalLayout {
-                            height: 34px;
-                            spacing: 8px;
+                                        Text {
+                                            text: "Descartar quadros atrasados";
+                                            color: Palette.text-primary;
+                                            font-size: 13px;
+                                            font-weight: 500;
+                                        }
+                                        Text {
+                                            text: root.dropped-frames > 0
+                                                ? "Mantém o tempo sincronizado (descartados: " + root.dropped-frames + ")."
+                                                : "Evita atraso entre vídeo e áudio se o PC sobrecarregar.";
+                                            color: Palette.text-muted;
+                                            font-size: 11px;
+                                        }
+                                    }
 
-                            LineEdit {
-                                text <=> root.output-dir;
-                                placeholder-text: "Videos\\DeskRec";
-                                enabled: !root.recording;
-                                edited(text) => { root.settings-changed(); }
-                            }
-
-                            Button {
-                                text: "Escolher pasta…";
-                                enabled: !root.recording;
-                                clicked => { root.browse-clicked(); }
+                                    ToggleSwitch {
+                                        y: (parent.height - self.height) / 2;
+                                        checked <=> root.drop-frames;
+                                        interactive: !root.recording;
+                                        toggled => { root.settings-changed(); }
+                                    }
+                                }
                             }
                         }
 
-                        Text {
-                            text: "Arquivos recebem data e sequência no nome para nunca sobrescrever.";
-                            color: #7c828a;
-                            font-size: 11px;
-                            wrap: word-wrap;
+                        Card {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 10px;
+
+                                SectionTitle { text: "Pasta de saída (comum a todos os layouts)"; }
+
+                                HorizontalLayout {
+                                    height: 34px;
+                                    spacing: 8px;
+
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        text <=> root.output-dir;
+                                        placeholder-text: "Videos\\DeskRec";
+                                        enabled: !root.recording;
+                                        edited(text) => { root.settings-changed(); }
+                                    }
+
+                                    ActionButton {
+                                        text: "Escolher pasta…";
+                                        enabled: !root.recording;
+                                        clicked => { root.browse-clicked(); }
+                                    }
+                                }
+
+                                Text {
+                                    text: "Os arquivos recebem data e sequência no nome automaticamente para nunca sobrescrever.";
+                                    color: Palette.text-muted;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            Text {
-                text: root.status-text;
-                color: #8a9199;
-                font-size: 11px;
-                wrap: word-wrap;
-                height: 28px;
-                vertical-alignment: top;
+            // Rodapé discreto (status + info técnica do backend fora da tela inicial)
+            HorizontalLayout {
+                height: 18px;
+                spacing: 10px;
+
+                Text {
+                    text: root.status-text;
+                    color: Palette.text-muted;
+                    font-size: 11px;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: "backend: " + root.backend-text;
+                    color: #4b5360;
+                    font-size: 11px;
+                }
             }
         }
     }
