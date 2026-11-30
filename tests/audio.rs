@@ -6,7 +6,7 @@
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use deskrec::audio::{self, AudioSource};
+use deskrec::audio::{self, AudioRequest, AudioRole, AudioSource};
 
 fn tool_available(tool: &str) -> bool {
     Command::new(tool)
@@ -64,7 +64,7 @@ fn system_loopback_records_aac() {
         .filter_level(log::LevelFilter::Debug)
         .try_init();
 
-    let devices = audio::devices(AudioSource::System).expect("falha ao enumerar saídas");
+    let devices = audio::devices(AudioRole::System).expect("falha ao enumerar saídas");
     if devices.is_empty() {
         eprintln!("nenhum dispositivo de saída disponível: teste ignorado");
         return;
@@ -78,22 +78,38 @@ fn system_loopback_records_aac() {
 
     let dir = temp_dir("loopback");
     std::fs::create_dir_all(&dir).unwrap();
-    let output = dir.join("loopback.m4a");
+    let video = dir.join("loopback.mkv");
 
-    let handle = audio::start(AudioSource::System, &device.name, output.clone())
-        .expect("captura de áudio não iniciou");
+    let request = AudioRequest {
+        video: video.clone(),
+        source: AudioSource::System,
+        microphone: None,
+        system: Some(device.name.clone()),
+        mic_volume: 1.0,
+        system_volume: 1.0,
+    };
+
+    let session = audio::start(&request).expect("captura de áudio não iniciou");
 
     std::thread::sleep(Duration::from_millis(1_200));
 
-    let summary = handle.stop().expect("captura não finalizou");
+    let summaries = session.stop().expect("captura não finalizou");
+    assert_eq!(summaries.len(), 1, "uma fonte pedida, uma faixa esperada");
+    let summary = &summaries[0];
+    let output = summary.output.clone();
+
     eprintln!(
-        "samples: {} · {} bytes · {} blocos descartados",
-        summary.samples, summary.bytes, summary.dropped_blocks
+        "{}: samples: {} · {} bytes · {} blocos descartados",
+        summary.role.label(),
+        summary.samples,
+        summary.bytes,
+        summary.dropped_blocks
     );
 
+    assert_eq!(summary.role, AudioRole::System);
+    assert_eq!(output, audio::audio_path_for(&video, AudioRole::System));
     assert!(summary.samples > 0, "nenhuma amostra capturada");
     assert!(summary.bytes > 500, "arquivo de áudio pequeno demais");
-    assert_eq!(summary.output, output);
 
     assert_aac_file(&output);
 
@@ -125,9 +141,69 @@ fn system_loopback_records_aac() {
 }
 
 #[test]
+fn both_sources_record_separate_files() {
+    if !tool_available("ffmpeg") || !tool_available("ffprobe") {
+        eprintln!("ffmpeg/ffprobe ausentes no PATH: teste ignorado");
+        return;
+    }
+
+    let mics = audio::devices(AudioRole::Microphone).expect("falha ao enumerar entradas");
+    let outputs = audio::devices(AudioRole::System).expect("falha ao enumerar saídas");
+    if mics.is_empty() || outputs.is_empty() {
+        eprintln!("faltam dispositivos de entrada/saída: teste ignorado");
+        return;
+    }
+
+    let dir = temp_dir("both");
+    std::fs::create_dir_all(&dir).unwrap();
+    let video = dir.join("ambos.mkv");
+
+    let request = AudioRequest {
+        video: video.clone(),
+        source: AudioSource::Both,
+        microphone: Some(mics[0].name.clone()),
+        system: Some(outputs[0].name.clone()),
+        mic_volume: 0.5,
+        system_volume: 1.5,
+    };
+
+    eprintln!(
+        "microfone: {} · saída: {}",
+        mics[0].name, outputs[0].name
+    );
+
+    let session = audio::start(&request).expect("captura de áudio não iniciou");
+    std::thread::sleep(Duration::from_millis(1_200));
+
+    let summaries = session.stop().expect("captura não finalizou");
+    assert_eq!(
+        summaries.len(),
+        2,
+        "esperava microfone e sistema em arquivos separados"
+    );
+
+    let mut roles: Vec<AudioRole> = summaries.iter().map(|summary| summary.role).collect();
+    roles.sort_by_key(|role| role.suffix());
+    assert!(roles.contains(&AudioRole::Microphone));
+    assert!(roles.contains(&AudioRole::System));
+
+    for summary in &summaries {
+        assert_eq!(
+            summary.output,
+            audio::audio_path_for(&video, summary.role),
+            "cada fonte precisa do seu próprio arquivo"
+        );
+        assert!(summary.samples > 0, "sem amostras em {}", summary.role.label());
+        assert_aac_file(&summary.output);
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn microphone_devices_enumerate() {
     // Enumeração não abre stream: não pede permissão nem grava nada.
-    let devices = audio::devices(AudioSource::Microphone).expect("falha ao enumerar entradas");
+    let devices = audio::devices(AudioRole::Microphone).expect("falha ao enumerar entradas");
     eprintln!("{} dispositivo(s) de entrada", devices.len());
     for device in &devices {
         eprintln!(

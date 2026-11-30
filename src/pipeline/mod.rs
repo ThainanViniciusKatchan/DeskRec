@@ -35,6 +35,10 @@ pub struct RecordingConfig {
     pub format: PixelFormat,
     pub codec: VideoCodec,
     pub container: Container,
+    /// `true` (padrão) = descarta o frame quando a fila está cheia.
+    /// `false` = bloqueia a captura até o encoder alcançar: nada é perdido,
+    /// mas a taxa real de captura cai se a máquina não acompanhar.
+    pub drop_frames: bool,
     /// Tamanho da fila captura → encoder. Padrão: `fps/2`, entre 2 e 3 frames.
     pub queue_capacity: usize,
 }
@@ -57,6 +61,7 @@ impl RecordingConfig {
             format,
             codec: VideoCodec::H264,
             container,
+            drop_frames: true,
             queue_capacity: (fps as usize / 2).clamp(2, 3),
         }
     }
@@ -85,6 +90,8 @@ pub struct PipelineSink {
     frames: Option<Sender<Frame>>,
     recycled: Receiver<Vec<u8>>,
     buffer_len: usize,
+    /// `false` = espera a fila abrir em vez de descartar.
+    drop_when_full: bool,
     stats: Arc<PipelineStats>,
 }
 
@@ -102,6 +109,12 @@ impl PipelineSink {
         let Some(tx) = self.frames.as_ref() else {
             return false;
         };
+
+        if !self.drop_when_full {
+            // Sem descarte: a captura para até o encoder abrir espaço. Se o
+            // encoder morreu o canal devolve o frame e a captura apenas segue.
+            return tx.send(frame).is_ok();
+        }
 
         match tx.try_send(frame) {
             Ok(()) => true,
@@ -290,6 +303,7 @@ pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
             frames: Some(frame_tx),
             recycled: recycle_rx,
             buffer_len,
+            drop_when_full: config.drop_frames,
             stats,
         },
         writer: Some(handle),

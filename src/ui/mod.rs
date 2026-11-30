@@ -1,9 +1,9 @@
 //! Camada de UI: única parte do código que fala com o Slint.
 //!
 //! `Iniciar` cria o pipeline de vídeo (ffmpeg + fila limitada), opcionalmente a
-//! sessão de áudio (microfone ou loopback) e inicia o backend de captura.
-//! `Parar` encerra tudo fora da thread da UI: fecha o `.m4a`, fecha o `.mkv` e,
-//! se o modo for "Junto", junta as faixas com `-c copy`.
+//! sessão de áudio (microfone, sistema ou os dois) e inicia o backend de
+//! captura. `Parar` encerra tudo fora da thread da UI: fecha os `.m4a`, fecha o
+//! vídeo e, no modo "Junto", junta (e mixa) as faixas.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -11,8 +11,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use deskrec::audio::{self, AudioDevice, AudioHandle, AudioSource};
+use anyhow::{Context, Result, bail};
+use deskrec::audio::{self, AudioDevice, AudioRequest, AudioRole, AudioSession, AudioSource};
 use deskrec::capture::{self, DisplayInfo};
 use deskrec::config;
 use deskrec::encoder::{Container, PixelFormat, VideoCodec};
@@ -77,22 +77,32 @@ pub fn run() -> Result<()> {
     ui.set_codec(if settings.codec == VideoCodec::H265 { 1 } else { 0 });
     ui.set_container(if settings.container == Container::Mp4 { 1 } else { 0 });
     ui.set_selected_monitor(selected);
-    ui.set_audio_source(audio_source_index(settings.audio_source));
+    ui.set_audio_mode(audio_source_index(settings.audio_source));
     ui.set_audio_separate(settings.audio_separate);
+    ui.set_mic_volume(settings.audio_mic_volume as f32);
+    ui.set_sys_volume(settings.audio_system_volume as f32);
+    ui.set_drop_frames(settings.drop_frames);
 
     let capturer = Rc::new(RefCell::new(capturer));
     let displays = Rc::new(RefCell::new(displays));
-    let audio_devices: Rc<RefCell<Vec<AudioDevice>>> = Rc::new(RefCell::new(Vec::new()));
+    let mic_devices: Rc<RefCell<Vec<AudioDevice>>> = Rc::new(RefCell::new(Vec::new()));
+    let system_devices: Rc<RefCell<Vec<AudioDevice>>> = Rc::new(RefCell::new(Vec::new()));
     let session: Rc<RefCell<Option<RecordingHandle>>> = Rc::new(RefCell::new(None));
-    let audio_session: Rc<RefCell<Option<AudioHandle>>> = Rc::new(RefCell::new(None));
+    let audio_session: Rc<RefCell<Option<AudioSession>>> = Rc::new(RefCell::new(None));
     let stats: Rc<RefCell<Option<Arc<PipelineStats>>>> = Rc::new(RefCell::new(None));
     // Origem do cronômetro; `None` quando não há gravação em andamento.
     let session_start: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
     let ticker = Rc::new(Timer::default());
 
-    // Lista inicial de dispositivos de áudio, já selecionando o salvo.
+    // Listas iniciais de dispositivos, já selecionando os salvos.
     if settings.audio_source.is_enabled()
-        && let Err(err) = refresh_audio_devices(&ui, &audio_devices, settings.audio_device.as_deref())
+        && let Err(err) = refresh_audio_devices(
+            &ui,
+            &mic_devices,
+            &system_devices,
+            settings.audio_mic.as_deref(),
+            settings.audio_system.as_deref(),
+        )
     {
         log::warn!("falha ao listar dispositivos de áudio: {err}");
     }
@@ -101,7 +111,8 @@ pub fn run() -> Result<()> {
         let weak = ui.as_weak();
         let capturer = capturer.clone();
         let displays = displays.clone();
-        let audio_devices = audio_devices.clone();
+        let mic_devices = mic_devices.clone();
+        let system_devices = system_devices.clone();
         let session = session.clone();
         let audio_session = audio_session.clone();
         let stats = stats.clone();
@@ -146,6 +157,7 @@ pub fn run() -> Result<()> {
                 RecordingConfig::new(&path, display.width, display.height, fps, PixelFormat::Bgra8);
             recording.codec = codec;
             recording.container = container;
+            recording.drop_frames = ui.get_drop_frames();
 
             let handle = match pipeline::start(recording) {
                 Ok(handle) => handle,
@@ -176,33 +188,49 @@ pub fn run() -> Result<()> {
             *session.borrow_mut() = Some(handle);
             *session_start.borrow_mut() = Some(Instant::now());
 
-            // Áudio é best-effort: se o dispositivo falhar, o vídeo continua.
+            // Áudio é best-effort: se um dispositivo falhar, o vídeo (e a outra
+            // fonte) continuam.
             let mut audio_note = String::new();
-            let source = audio_source_from_index(ui.get_audio_source());
+            let source = audio_source_from_index(ui.get_audio_mode());
             if source.is_enabled() {
-                let device = {
-                    let devices = audio_devices.borrow();
-                    devices
-                        .get(ui.get_selected_audio().max(0) as usize)
+                let microphone = if source.wants_microphone() {
+                    mic_devices
+                        .borrow()
+                        .get(ui.get_mic_selected().max(0) as usize)
                         .map(|device| device.name.clone())
+                } else {
+                    None
+                };
+                let system = if source.wants_system() {
+                    system_devices
+                        .borrow()
+                        .get(ui.get_sys_selected().max(0) as usize)
+                        .map(|device| device.name.clone())
+                } else {
+                    None
                 };
 
-                match device {
-                    Some(device) => {
-                        let audio_path = audio::audio_path_for(&path);
-                        match audio::start(source, &device, audio_path) {
-                            Ok(audio) => {
-                                *audio_session.borrow_mut() = Some(audio);
-                                audio_note = format!(" · áudio: {} ({device})", source.label());
-                            }
-                            Err(err) => {
-                                log::warn!("falha ao iniciar o áudio: {err}");
-                                audio_note = format!(" · áudio indisponível: {err}");
-                            }
+                let request = AudioRequest {
+                    video: path.clone(),
+                    source,
+                    microphone,
+                    system,
+                    mic_volume: ui.get_mic_volume() / 100.0,
+                    system_volume: ui.get_sys_volume() / 100.0,
+                };
+
+                match audio::start(&request) {
+                    Ok(started) => {
+                        let mut note = format!(" · áudio: {}", source.label());
+                        for warning in &started.notes {
+                            note.push_str(&format!(" ({warning})"));
                         }
+                        audio_note = note;
+                        *audio_session.borrow_mut() = Some(started);
                     }
-                    None => {
-                        audio_note = " · áudio: nenhum dispositivo selecionado".to_string();
+                    Err(err) => {
+                        log::warn!("falha ao iniciar o áudio: {err:#}");
+                        audio_note = format!(" · áudio indisponível: {err:#}");
                     }
                 }
             }
@@ -257,7 +285,7 @@ pub fn run() -> Result<()> {
                 return;
             };
 
-            let audio_handle = audio_session.borrow_mut().take();
+            let audio_session = audio_session.borrow_mut().take();
             let separate = ui.get_audio_separate();
             let container = if ui.get_container() == 1 {
                 Container::Mp4
@@ -281,7 +309,7 @@ pub fn run() -> Result<()> {
             // fora da thread da UI, voltando pelo event loop.
             let weak_ui = ui.as_weak();
             std::thread::spawn(move || {
-                let audio_result = audio_handle.map(|handle| handle.stop());
+                let audio_result = audio_session.map(|session| session.stop());
                 let video_result = handle.finish();
 
                 let mut message = String::new();
@@ -293,11 +321,19 @@ pub fn run() -> Result<()> {
                         let mut note = String::new();
 
                         match audio_result {
-                            Some(Ok(audio)) => {
+                            Some(Ok(audios)) if !audios.is_empty() => {
+                                let paths: Vec<PathBuf> =
+                                    audios.iter().map(|audio| audio.output.clone()).collect();
+
                                 if separate {
-                                    note = format!(" · áudio em {}", audio.output.display());
+                                    let names = paths
+                                        .iter()
+                                        .map(|path| path.display().to_string())
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    note = format!(" · áudio em {names}");
                                 } else {
-                                    match audio::mux_into_video(&output, &audio.output, container) {
+                                    match audio::mux_into_video(&output, &paths, container) {
                                         Ok(_) => note = " · áudio junto ao vídeo".to_string(),
                                         Err(err) => {
                                             note = format!(" · áudio mantido separado ({err})")
@@ -305,7 +341,8 @@ pub fn run() -> Result<()> {
                                     }
                                 }
                             }
-                            Some(Err(err)) => note = format!(" · áudio com erro: {err}"),
+                            Some(Ok(_)) => {}
+                            Some(Err(err)) => note = format!(" · áudio com erro: {err:#}"),
                             None => {}
                         }
 
@@ -344,12 +381,15 @@ pub fn run() -> Result<()> {
 
     ui.on_audio_source_changed({
         let weak = ui.as_weak();
-        let audio_devices = audio_devices.clone();
+        let mic_devices = mic_devices.clone();
+        let system_devices = system_devices.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
 
-            if let Err(err) = refresh_audio_devices(&ui, &audio_devices, None) {
+            if let Err(err) =
+                refresh_audio_devices(&ui, &mic_devices, &system_devices, None, None)
+            {
                 log::warn!("falha ao listar dispositivos de áudio: {err}");
                 ui.set_status_text(format!("Falha ao listar dispositivos de áudio: {err}").into());
             }
@@ -359,18 +399,20 @@ pub fn run() -> Result<()> {
     ui.on_settings_changed({
         let weak = ui.as_weak();
         let displays = displays.clone();
-        let audio_devices = audio_devices.clone();
+        let mic_devices = mic_devices.clone();
+        let system_devices = system_devices.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
-            persist(&ui, &displays, &audio_devices);
+            persist(&ui, &displays, &mic_devices, &system_devices);
         }
     });
 
     ui.on_browse_clicked({
         let weak = ui.as_weak();
         let displays = displays.clone();
-        let audio_devices = audio_devices.clone();
+        let mic_devices = mic_devices.clone();
+        let system_devices = system_devices.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -386,7 +428,7 @@ pub fn run() -> Result<()> {
                 Some(dir) => {
                     ui.set_output_dir(dir.to_string_lossy().to_string().into());
                     ui.set_status_text(format!("Pasta de saída: {}", dir.display()).into());
-                    persist(&ui, &displays, &audio_devices);
+                    persist(&ui, &displays, &mic_devices, &system_devices);
                 }
                 None => ui.set_status_text("Seleção de pasta cancelada.".into()),
             }
@@ -396,7 +438,7 @@ pub fn run() -> Result<()> {
     let result = ui.run().context("erro no loop de eventos do Slint");
 
     // Última gravação de preferências cobre texto digitado sem `edited`.
-    persist(&ui, &displays, &audio_devices);
+    persist(&ui, &displays, &mic_devices, &system_devices);
 
     // Fechar a janela durante a gravação também precisa finalizar os arquivos.
     if let Some(capturer) = capturer.borrow_mut().as_mut() {
@@ -418,6 +460,7 @@ fn audio_source_index(source: AudioSource) -> i32 {
         AudioSource::Off => 0,
         AudioSource::Microphone => 1,
         AudioSource::System => 2,
+        AudioSource::Both => 3,
     }
 }
 
@@ -425,27 +468,67 @@ fn audio_source_from_index(index: i32) -> AudioSource {
     match index {
         1 => AudioSource::Microphone,
         2 => AudioSource::System,
+        3 => AudioSource::Both,
         _ => AudioSource::Off,
     }
 }
 
-/// Reenumera os dispositivos da fonte escolhida e atualiza o modelo do Slint.
+/// Reenumera os dispositivos das fontes ativas e atualiza o modelo do Slint.
 fn refresh_audio_devices(
     ui: &AppWindow,
-    store: &Rc<RefCell<Vec<AudioDevice>>>,
-    select_by_name: Option<&str>,
+    mic: &Rc<RefCell<Vec<AudioDevice>>>,
+    system: &Rc<RefCell<Vec<AudioDevice>>>,
+    mic_name: Option<&str>,
+    system_name: Option<&str>,
 ) -> Result<()> {
-    let source = audio_source_from_index(ui.get_audio_source());
-    let devices = if source.is_enabled() {
-        audio::devices(source)?
+    let source = audio_source_from_index(ui.get_audio_mode());
+    let mut errors: Vec<String> = Vec::new();
+
+    if source.wants_microphone() {
+        match audio::devices(AudioRole::Microphone) {
+            Ok(list) => {
+                let selected = pick_device(&list, mic_name);
+                ui.set_mic_devices(device_names(&list));
+                ui.set_mic_selected(selected);
+                *mic.borrow_mut() = list;
+            }
+            Err(err) => errors.push(format!("microfone: {err}")),
+        }
     } else {
-        Vec::new()
-    };
+        *mic.borrow_mut() = Vec::new();
+        ui.set_mic_devices(empty_strings());
+        ui.set_mic_selected(0);
+    }
 
-    let selected = select_by_name
-        .and_then(|name| devices.iter().position(|device| device.name == name))
-        .unwrap_or(0) as i32;
+    if source.wants_system() {
+        match audio::devices(AudioRole::System) {
+            Ok(list) => {
+                let selected = pick_device(&list, system_name);
+                ui.set_sys_devices(device_names(&list));
+                ui.set_sys_selected(selected);
+                *system.borrow_mut() = list;
+            }
+            Err(err) => errors.push(format!("sistema: {err}")),
+        }
+    } else {
+        *system.borrow_mut() = Vec::new();
+        ui.set_sys_devices(empty_strings());
+        ui.set_sys_selected(0);
+    }
 
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        bail!("{}", errors.join(" · "))
+    }
+}
+
+fn pick_device(devices: &[AudioDevice], name: Option<&str>) -> i32 {
+    name.and_then(|name| devices.iter().position(|device| device.name == name))
+        .unwrap_or(0) as i32
+}
+
+fn device_names(devices: &[AudioDevice]) -> ModelRc<slint::SharedString> {
     let names = devices
         .iter()
         .map(|device| {
@@ -456,11 +539,11 @@ fn refresh_audio_devices(
         })
         .collect::<Vec<_>>();
 
-    *store.borrow_mut() = devices;
-    ui.set_audio_devices(ModelRc::new(VecModel::from(names)));
-    ui.set_selected_audio(selected);
+    ModelRc::new(VecModel::from(names))
+}
 
-    Ok(())
+fn empty_strings() -> ModelRc<slint::SharedString> {
+    ModelRc::new(VecModel::from(Vec::new()))
 }
 
 /// Grava o estado atual da UI no `settings.json` (falha só registra aviso:
@@ -468,16 +551,22 @@ fn refresh_audio_devices(
 fn persist(
     ui: &AppWindow,
     displays: &Rc<RefCell<Vec<DisplayInfo>>>,
-    audio_devices: &Rc<RefCell<Vec<AudioDevice>>>,
+    mic_devices: &Rc<RefCell<Vec<AudioDevice>>>,
+    system_devices: &Rc<RefCell<Vec<AudioDevice>>>,
 ) {
     let monitor = displays
         .borrow()
         .get(ui.get_selected_monitor().max(0) as usize)
         .map(|display| display.name.clone());
 
-    let audio_device = audio_devices
+    let audio_mic = mic_devices
         .borrow()
-        .get(ui.get_selected_audio().max(0) as usize)
+        .get(ui.get_mic_selected().max(0) as usize)
+        .map(|device| device.name.clone());
+
+    let audio_system = system_devices
+        .borrow()
+        .get(ui.get_sys_selected().max(0) as usize)
         .map(|device| device.name.clone());
 
     let settings = AppSettings {
@@ -494,9 +583,13 @@ fn persist(
             Container::Mkv
         },
         monitor,
-        audio_source: audio_source_from_index(ui.get_audio_source()),
-        audio_device,
+        audio_source: audio_source_from_index(ui.get_audio_mode()),
+        audio_mic,
+        audio_system,
+        audio_mic_volume: ui.get_mic_volume().round().clamp(0.0, 400.0) as u32,
+        audio_system_volume: ui.get_sys_volume().round().clamp(0.0, 400.0) as u32,
         audio_separate: ui.get_audio_separate(),
+        drop_frames: ui.get_drop_frames(),
     };
 
     if let Err(err) = settings.save() {

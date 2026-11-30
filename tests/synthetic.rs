@@ -256,7 +256,7 @@ fn mux_combines_video_and_audio() {
         .expect("ffmpeg não executou");
     assert!(sine.success(), "falha ao gerar o áudio de teste");
 
-    let bytes = audio::mux_into_video(&video, &audio_file, Container::Mkv)
+    let bytes = audio::mux_into_video(&video, &[audio_file.clone()], Container::Mkv)
         .expect("mux falhou");
     assert!(bytes > 1_000, "arquivo final pequeno demais: {bytes} bytes");
     assert!(!audio_file.exists(), "o .m4a deveria ter sido removido após o mux");
@@ -271,6 +271,113 @@ fn mux_combines_video_and_audio() {
 
     assert!(text.contains("codec_name=h264"), "vídeo ausente:\n{text}");
     assert!(text.contains("codec_name=aac"), "áudio ausente:\n{text}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn mux_mixes_two_audio_sources_into_one_track() {
+    if !tools_present() {
+        return;
+    }
+
+    let dir = temp_dir("mux-two");
+    std::fs::create_dir_all(&dir).unwrap();
+    let video = dir.join("duas.mkv");
+
+    let handle = start(RecordingConfig::new(&video, WIDTH, HEIGHT, FPS, PixelFormat::Bgra8))
+        .expect("pipeline não iniciou");
+    for i in 0..FPS {
+        let mut data = handle.acquire();
+        paint(&mut data, i);
+        let pts = Duration::from_millis(u64::from(i) * 1000 / u64::from(FPS));
+        handle.push(Frame::new(WIDTH, HEIGHT, pts, data));
+    }
+    handle.finish().expect("pipeline não finalizou");
+
+    // Duas fontes: um tom agudo (microfone) e um grave (sistema).
+    let mut tracks = Vec::new();
+    for (tag, frequency) in [("mic", 880), ("sys", 220)] {
+        let path = audio::audio_path_for(&video, if tag == "mic" {
+            deskrec::audio::AudioRole::Microphone
+        } else {
+            deskrec::audio::AudioRole::System
+        });
+        let status = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", &format!("sine=frequency={frequency}:duration=1")])
+            .args(["-c:a", "aac", "-b:a", "128k"])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg não executou");
+        assert!(status.success(), "falha ao gerar a faixa {tag}");
+        tracks.push(path);
+    }
+
+    let bytes = audio::mux_into_video(&video, &tracks, Container::Mkv).expect("mux falhou");
+    assert!(bytes > 1_000, "arquivo final pequeno demais: {bytes} bytes");
+    for track in &tracks {
+        assert!(!track.exists(), "{} deveria ter sido removido", track.display());
+    }
+
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name",
+            "-of",
+            "default=nw=1",
+        ])
+        .arg(&video)
+        .output()
+        .expect("ffprobe não executou");
+    let text = String::from_utf8_lossy(&probe.stdout).to_string();
+    eprintln!("{text}");
+
+    assert!(text.contains("codec_name=h264"), "vídeo ausente:\n{text}");
+    assert_eq!(
+        text.matches("codec_name=aac").count(),
+        1,
+        "as duas fontes deveriam virar uma única faixa mixada:\n{text}"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn without_dropping_every_frame_is_encoded() {
+    if !tools_present() {
+        return;
+    }
+
+    let dir = temp_dir("no-drop");
+    std::fs::create_dir_all(&dir).unwrap();
+    let output = dir.join("nodrop.mkv");
+
+    let mut config = RecordingConfig::new(&output, WIDTH, HEIGHT, FPS, PixelFormat::Bgra8);
+    config.queue_capacity = 1;
+    config.drop_frames = false; // a captura espera o encoder
+
+    let handle = start(config).expect("pipeline não iniciou");
+    let total = 30u32;
+
+    for i in 0..total {
+        let mut data = handle.acquire();
+        paint(&mut data, i);
+        let pts = Duration::from_millis(u64::from(i) * 1000 / u64::from(FPS));
+        assert!(
+            handle.push(Frame::new(WIDTH, HEIGHT, pts, data)),
+            "frame {i} não deveria ser descartado"
+        );
+    }
+
+    let summary = handle.finish().expect("pipeline não finalizou");
+    assert_eq!(summary.frames_dropped, 0, "descarte desligado não perde frames");
+    assert_eq!(summary.encoder.frames_written, u64::from(total));
+
+    let probe = ffprobe_video(&output);
+    assert!(probe.contains("codec_name=h264"), "arquivo inválido:\n{probe}");
 
     std::fs::remove_dir_all(&dir).ok();
 }

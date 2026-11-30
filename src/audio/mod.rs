@@ -1,9 +1,13 @@
 //! Captura de áudio: microfone (entrada) e loopback do dispositivo de saída.
 //!
-//! O áudio vai para um arquivo próprio em AAC (`.m4a`, mesma pasta e mesmo
-//! nome-base do vídeo) — é isso que permite "gravar os dados de áudio separado
-//! do vídeo". Ao final, opcionalmente, as duas faixas são unidas com
-//! `-c copy` (sem reencode) num único arquivo.
+//! Cada fonte grava em seu próprio arquivo em AAC (`.m4a`, mesma pasta do
+//! vídeo, sufixo `.mic`/`.sys`) — é isso que permite "gravar os dados de áudio
+//! separado do vídeo". Ao final, opcionalmente, tudo é unido num único arquivo:
+//! com uma fonte um `-c copy` basta; com duas, as faixas são mixadas (`amix`)
+//! numa só, porque a maioria dos tocadores reproduz apenas a primeira faixa.
+//!
+//! O volume de cada fonte é aplicado nas amostras, na thread de escrita, antes
+//! de elas irem para o ffmpeg.
 //!
 //! O backend usa `cpal`: no Windows, um *input stream* aberto sobre um
 //! dispositivo de **saída** vira loopback WASAPI automaticamente.
@@ -23,7 +27,7 @@ use crate::encoder::ffmpeg::ffmpeg_bin;
 #[cfg(windows)]
 mod cpal_backend;
 
-/// Onde o áudio é capturado.
+/// Quais fontes são gravadas na sessão.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioSource {
@@ -33,6 +37,8 @@ pub enum AudioSource {
     Microphone,
     /// O que o computador toca (loopback do dispositivo de saída).
     System,
+    /// Microfone e sistema ao mesmo tempo, em dois arquivos.
+    Both,
 }
 
 impl AudioSource {
@@ -41,11 +47,44 @@ impl AudioSource {
             Self::Off => "Desligado",
             Self::Microphone => "Microfone",
             Self::System => "Sistema",
+            Self::Both => "Microfone + sistema",
         }
     }
 
     pub const fn is_enabled(self) -> bool {
         !matches!(self, Self::Off)
+    }
+
+    pub const fn wants_microphone(self) -> bool {
+        matches!(self, Self::Microphone | Self::Both)
+    }
+
+    pub const fn wants_system(self) -> bool {
+        matches!(self, Self::System | Self::Both)
+    }
+}
+
+/// Uma das fontes que compõem a gravação.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioRole {
+    Microphone,
+    System,
+}
+
+impl AudioRole {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Microphone => "Microfone",
+            Self::System => "Sistema",
+        }
+    }
+
+    /// Sufixo do arquivo separado (`gravacao.mic.m4a`).
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::Microphone => "mic",
+            Self::System => "sys",
+        }
     }
 }
 
@@ -60,14 +99,100 @@ pub struct AudioDevice {
 
 #[derive(Debug, Clone)]
 pub struct AudioSummary {
+    pub role: AudioRole,
     pub output: PathBuf,
     pub samples: u64,
     pub bytes: u64,
     pub dropped_blocks: u64,
 }
 
-/// Sessão de áudio em andamento.
+/// O que a UI pediu para gravar: fontes, dispositivos e volumes.
+#[derive(Debug, Clone)]
+pub struct AudioRequest {
+    /// Vídeo da sessão; os `.m4a` nascem ao lado dele.
+    pub video: PathBuf,
+    pub source: AudioSource,
+    pub microphone: Option<String>,
+    pub system: Option<String>,
+    /// 1.0 = volume original; 2.0 = o dobro.
+    pub mic_volume: f32,
+    pub system_volume: f32,
+}
+
+impl AudioRequest {
+    /// Fontes efetivamente ativas, com dispositivo e ganho de cada uma.
+    pub fn roles(&self) -> Vec<(AudioRole, Option<&str>, f32)> {
+        let mut roles = Vec::new();
+        if self.source.wants_microphone() {
+            roles.push((
+                AudioRole::Microphone,
+                self.microphone.as_deref(),
+                self.mic_volume,
+            ));
+        }
+        if self.source.wants_system() {
+            roles.push((
+                AudioRole::System,
+                self.system.as_deref(),
+                self.system_volume,
+            ));
+        }
+        roles
+    }
+}
+
+/// Sessão de áudio em andamento: uma captura por fonte ativa.
+#[derive(Default)]
+pub struct AudioSession {
+    handles: Vec<AudioHandle>,
+    /// Avisos de fontes que não puderam ser abertas (as outras continuam).
+    pub notes: Vec<String>,
+}
+
+impl AudioSession {
+    pub fn is_empty(&self) -> bool {
+        self.handles.is_empty()
+    }
+
+    /// Arquivos `.m4a` das fontes que gravaram.
+    pub fn outputs(&self) -> Vec<PathBuf> {
+        self.handles.iter().map(|handle| handle.output.clone()).collect()
+    }
+
+    /// Para todas as capturas, drena o que falta e fecha os arquivos.
+    pub fn stop(self) -> Result<Vec<AudioSummary>> {
+        let mut summaries = Vec::new();
+        let mut error: Option<anyhow::Error> = None;
+
+        for handle in self.handles {
+            match handle.stop() {
+                Ok(summary) => summaries.push(summary),
+                Err(err) => {
+                    log::warn!("falha ao finalizar uma faixa de áudio: {err:#}");
+                    if error.is_none() {
+                        error = Some(err);
+                    }
+                }
+            }
+        }
+
+        match error {
+            Some(err) => Err(err),
+            None => Ok(summaries),
+        }
+    }
+
+    /// Encerra descartando os arquivos (usado em falha de inicialização).
+    pub fn abort(self) {
+        for handle in self.handles {
+            handle.abort();
+        }
+    }
+}
+
+/// Sessão de uma única fonte.
 pub struct AudioHandle {
+    pub(crate) role: AudioRole,
     pub(crate) stop: Option<Sender<()>>,
     pub(crate) capture: Option<JoinHandle<Result<()>>>,
     pub(crate) writer: Option<JoinHandle<Result<AudioSummary>>>,
@@ -75,6 +200,10 @@ pub struct AudioHandle {
 }
 
 impl AudioHandle {
+    pub fn role(&self) -> AudioRole {
+        self.role
+    }
+
     pub fn output(&self) -> &Path {
         &self.output
     }
@@ -117,42 +246,49 @@ impl AudioHandle {
     }
 }
 
-/// Caminho do áudio pareado ao vídeo: mesmo nome-base, extensão `.m4a`.
-pub fn audio_path_for(video: &Path) -> PathBuf {
-    video.with_extension("m4a")
+/// Caminho do áudio de uma fonte: `video.mkv` → `video.mic.m4a`/`video.sys.m4a`.
+pub fn audio_path_for(video: &Path, role: AudioRole) -> PathBuf {
+    let stem = video
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "deskrec".to_string());
+    video.with_file_name(format!("{stem}.{}.m4a", role.suffix()))
 }
 
-/// Dispositivos disponíveis para a fonte escolhida.
+/// Dispositivos disponíveis para uma fonte.
 #[cfg(windows)]
-pub fn devices(source: AudioSource) -> Result<Vec<AudioDevice>> {
-    cpal_backend::devices(source)
+pub fn devices(role: AudioRole) -> Result<Vec<AudioDevice>> {
+    cpal_backend::devices(role)
 }
 
 /// Backend de áudio ainda não existe fora do Windows (depende do ALSA/PipeWire).
 #[cfg(not(windows))]
-pub fn devices(source: AudioSource) -> Result<Vec<AudioDevice>> {
-    if source.is_enabled() {
-        bail!("captura de áudio ainda não implementada nesta plataforma");
-    }
-    Ok(Vec::new())
+pub fn devices(_role: AudioRole) -> Result<Vec<AudioDevice>> {
+    bail!("captura de áudio ainda não implementada nesta plataforma")
 }
 
-/// Inicia a captura num arquivo `.m4a` (AAC).
+/// Inicia uma captura por fonte ativa (arquivos AAC separados).
 #[cfg(windows)]
-pub fn start(source: AudioSource, device: &str, output: PathBuf) -> Result<AudioHandle> {
-    cpal_backend::start(source, device, output)
+pub fn start(request: &AudioRequest) -> Result<AudioSession> {
+    cpal_backend::start(request)
 }
 
 #[cfg(not(windows))]
-pub fn start(_source: AudioSource, _device: &str, _output: PathBuf) -> Result<AudioHandle> {
+pub fn start(_request: &AudioRequest) -> Result<AudioSession> {
     bail!("captura de áudio ainda não implementada nesta plataforma")
 }
 
 /// Junta áudio e vídeo num único arquivo, substituindo o vídeo original.
 ///
-/// Usa `-c copy`: nenhuma recompressão, então é rápido; o arquivo de áudio é
-/// removido ao final. Em caso de falha o áudio separado é preservado.
-pub fn mux_into_video(video: &Path, audio: &Path, container: Container) -> Result<u64> {
+/// Com uma faixa usa `-c copy` (sem recompressão). Com duas, mixa as faixas
+/// com `amix` e reencoda apenas o áudio, porque dois streams de áudio num só
+/// contêiner costumam resultar em só o primeiro sendo ouvido. Os `.m4a` são
+/// removidos ao final; em caso de falha eles são preservados.
+pub fn mux_into_video(video: &Path, audios: &[PathBuf], container: Container) -> Result<u64> {
+    if audios.is_empty() {
+        bail!("nenhuma faixa de áudio para juntar");
+    }
+
     let stem = video
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_string())
@@ -162,10 +298,27 @@ pub fn mux_into_video(video: &Path, audio: &Path, container: Container) -> Resul
     let mut cmd = Command::new(ffmpeg_bin());
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
         .arg("-i")
-        .arg(video)
-        .arg("-i")
-        .arg(audio)
-        .args(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"]);
+        .arg(video);
+    for audio in audios {
+        cmd.arg("-i").arg(audio);
+    }
+
+    if audios.len() == 1 {
+        cmd.args(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"]);
+    } else {
+        // `normalize=0` mantém o volume regulado pelo usuário em cada fonte
+        // (o padrão do amix divide pelo número de entradas, atenuando tudo).
+        let inputs: String = (1..=audios.len())
+            .map(|index| format!("[{index}:a:0]"))
+            .collect();
+        let filter = format!(
+            "{inputs}amix=inputs={}:duration=longest:normalize=0[aout]",
+            audios.len()
+        );
+        cmd.args(["-filter_complex", &filter])
+            .args(["-map", "0:v:0", "-map", "[aout]"])
+            .args(["-c:v", "copy", "-c:a", "aac", "-b:a", "192k"]);
+    }
 
     if container == Container::Mp4 {
         cmd.args(["-movflags", "+faststart"]);
@@ -191,7 +344,9 @@ pub fn mux_into_video(video: &Path, audio: &Path, container: Container) -> Resul
 
     std::fs::rename(&temp, video)
         .with_context(|| format!("não foi possível substituir {}", video.display()))?;
-    std::fs::remove_file(audio).ok();
+    for audio in audios {
+        let _ = std::fs::remove_file(audio);
+    }
 
     Ok(std::fs::metadata(video).map(|meta| meta.len()).unwrap_or(0))
 }

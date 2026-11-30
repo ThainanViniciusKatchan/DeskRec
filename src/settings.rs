@@ -29,14 +29,35 @@ pub struct AppSettings {
     pub monitor: Option<String>,
     #[serde(default)]
     pub audio_source: AudioSource,
+    /// Nome do dispositivo de microfone (índice muda entre execuções).
     #[serde(default)]
-    pub audio_device: Option<String>,
+    pub audio_mic: Option<String>,
+    /// Nome do dispositivo de saída usado no loopback.
+    #[serde(default)]
+    pub audio_system: Option<String>,
+    /// Volume do microfone em porcentagem (0–400).
+    #[serde(default = "default_volume")]
+    pub audio_mic_volume: u32,
+    /// Volume do sistema em porcentagem (0–400).
+    #[serde(default = "default_volume")]
+    pub audio_system_volume: u32,
     /// `true` = arquivo de áudio separado; `false` = juntar no vídeo ao parar.
     #[serde(default = "default_audio_separate")]
     pub audio_separate: bool,
+    /// `true` = descarta frames quando o encoder não acompanha a captura.
+    #[serde(default = "default_drop_frames")]
+    pub drop_frames: bool,
 }
 
 fn default_audio_separate() -> bool {
+    true
+}
+
+fn default_volume() -> u32 {
+    100
+}
+
+fn default_drop_frames() -> bool {
     true
 }
 
@@ -49,8 +70,12 @@ impl Default for AppSettings {
             container: Container::Mkv,
             monitor: None,
             audio_source: AudioSource::Off,
-            audio_device: None,
+            audio_mic: None,
+            audio_system: None,
+            audio_mic_volume: 100,
+            audio_system_volume: 100,
             audio_separate: true,
+            drop_frames: true,
         }
     }
 }
@@ -61,6 +86,9 @@ impl AppSettings {
         if self.fps != 60 {
             self.fps = 30;
         }
+
+        self.audio_mic_volume = self.audio_mic_volume.min(400);
+        self.audio_system_volume = self.audio_system_volume.min(400);
 
         self
     }
@@ -135,9 +163,13 @@ mod tests {
             codec: VideoCodec::H265,
             container: Container::Mp4,
             monitor: Some("G27FC A".to_string()),
-            audio_source: AudioSource::System,
-            audio_device: Some("Alto-falantes".to_string()),
+            audio_source: AudioSource::Both,
+            audio_mic: Some("Micrófone".to_string()),
+            audio_system: Some("Alto-falantes".to_string()),
+            audio_mic_volume: 75,
+            audio_system_volume: 130,
             audio_separate: false,
+            drop_frames: false,
         };
 
         settings.save_to(&path).expect("salvar");
@@ -162,6 +194,12 @@ mod tests {
         let partial = AppSettings::load_from(&path);
         assert_eq!(partial.fps, 30, "fps não suportado precisa normalizar para 30");
         assert_eq!(partial.container, Container::Mkv);
+        assert_eq!(partial.audio_mic_volume, 100, "volume padrão");
+        assert!(partial.drop_frames, "descarte ligado por padrão");
+
+        // Volumes fora da faixa são limitados a 400%.
+        std::fs::write(&path, br#"{"audio_mic_volume": 9999}"#).unwrap();
+        assert_eq!(AppSettings::load_from(&path).audio_mic_volume, 400);
 
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }

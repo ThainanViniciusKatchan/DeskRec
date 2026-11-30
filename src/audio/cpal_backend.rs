@@ -8,7 +8,10 @@
 //! Fluxo: callback de áudio (tempo real) → canal limitado de blocos `f32` →
 //! thread de escrita → `stdin` de um ffmpeg que gera AAC em `.m4a`.
 //! Se a escrita atrasar, o bloco é descartado e contabilizado (nunca bloqueia
-//! o callback).
+//! o callback). A thread de escrita aplica o volume da fonte nas amostras.
+//!
+//! Cada fonte ativa tem seu próprio par captura/escritor, então microfone e
+//! sistema podem gravar em paralelo, em arquivos distintos.
 
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,7 +26,10 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
 
-use super::{AudioDevice, AudioHandle, AudioSource, AudioSummary, wait_timeout};
+use super::{
+    AudioDevice, AudioHandle, AudioRequest, AudioRole, AudioSession, AudioSource, AudioSummary,
+    audio_path_for, wait_timeout,
+};
 use crate::encoder::ffmpeg::ffmpeg_bin;
 
 const QUEUE_BLOCKS: usize = 8;
@@ -31,6 +37,8 @@ const QUEUE_BLOCKS: usize = 8;
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Limite de ganho aceito pelo backend (0% a 400% na UI).
+const MAX_GAIN: f32 = 4.0;
 
 #[derive(Debug, Clone, Copy)]
 struct Spec {
@@ -51,12 +59,12 @@ struct Stats {
 /// entregar pacotes, completamos com silêncio em blocos deste tamanho.
 const PAD_TICK: Duration = Duration::from_millis(50);
 
-pub fn devices(source: AudioSource) -> Result<Vec<AudioDevice>> {
+pub fn devices(role: AudioRole) -> Result<Vec<AudioDevice>> {
     let host = cpal::default_host();
     let mut found = Vec::new();
 
-    match source {
-        AudioSource::Microphone => {
+    match role {
+        AudioRole::Microphone => {
             let list = host
                 .input_devices()
                 .context("falha ao listar dispositivos de entrada")?;
@@ -66,7 +74,7 @@ pub fn devices(source: AudioSource) -> Result<Vec<AudioDevice>> {
                 }
             }
         }
-        AudioSource::System => {
+        AudioRole::System => {
             let list = host
                 .output_devices()
                 .context("falha ao listar dispositivos de saída")?;
@@ -76,7 +84,6 @@ pub fn devices(source: AudioSource) -> Result<Vec<AudioDevice>> {
                 }
             }
         }
-        AudioSource::Off => {}
     }
 
     Ok(found)
@@ -100,17 +107,64 @@ fn describe(device: &cpal::Device, loopback: bool) -> Option<AudioDevice> {
     })
 }
 
-pub fn start(source: AudioSource, device_name: &str, output: PathBuf) -> Result<AudioHandle> {
-    if !source.is_enabled() {
+/// Abre todas as fontes pedidas. Uma fonte que falha vira um aviso em
+/// `AudioSession::notes` e não derruba as outras.
+pub fn start(request: &AudioRequest) -> Result<AudioSession> {
+    if !request.source.is_enabled() {
         bail!("fonte de áudio desligada");
     }
+
+    let mut session = AudioSession::default();
+
+    for (role, device, gain) in request.roles() {
+        let output = audio_path_for(&request.video, role);
+
+        let Some(device) = device else {
+            session.notes.push(format!(
+                "{}: nenhum dispositivo selecionado",
+                role.label()
+            ));
+            continue;
+        };
+
+        match start_one(role, device, output, gain) {
+            Ok(handle) => session.handles.push(handle),
+            Err(err) => {
+                log::warn!("áudio {} indisponível: {err:#}", role.label());
+                session.notes.push(format!("{} indisponível: {err:#}", role.label()));
+            }
+        }
+    }
+
+    if session.is_empty() {
+        let detail = if session.notes.is_empty() {
+            "nenhuma fonte de áudio configurada".to_string()
+        } else {
+            session.notes.join(" · ")
+        };
+        bail!("{detail}");
+    }
+
+    Ok(session)
+}
+
+fn start_one(
+    role: AudioRole,
+    device_name: &str,
+    output: PathBuf,
+    gain: f32,
+) -> Result<AudioHandle> {
+    let source = match role {
+        AudioRole::Microphone => AudioSource::Microphone,
+        AudioRole::System => AudioSource::System,
+    };
 
     let host = cpal::default_host();
     let device = find_device(&host, source, device_name)?;
 
-    let supported = match source {
-        AudioSource::Microphone => device.default_input_config(),
-        _ => device.default_output_config(),
+    let supported = match role {
+        AudioRole::Microphone => device.default_input_config(),
+        AudioRole::System => device.default_output_config(),
     }
     .context("dispositivo de áudio sem configuração padrão disponível")?;
 
@@ -120,6 +174,7 @@ pub fn start(source: AudioSource, device_name: &str, output: PathBuf) -> Result<
     };
     let sample_format = supported.sample_format();
     let config = supported.config();
+    let gain = gain.clamp(0.0, MAX_GAIN);
 
     let stats = Arc::new(Stats::default());
     let (samples_tx, samples_rx) = bounded::<Vec<f32>>(QUEUE_BLOCKS);
@@ -133,8 +188,18 @@ pub fn start(source: AudioSource, device_name: &str, output: PathBuf) -> Result<
     let writer_output = output.clone();
     let writer_stats = stats.clone();
     let writer = thread::Builder::new()
-        .name("deskrec-audio-writer".into())
-        .spawn(move || write_aac(spec, &writer_output, samples_rx, started_rx, writer_stats))
+        .name(format!("deskrec-audio-{}-writer", role.suffix()))
+        .spawn(move || {
+            write_aac(
+                role,
+                spec,
+                &writer_output,
+                samples_rx,
+                started_rx,
+                writer_stats,
+                gain,
+            )
+        })
         .context("falha ao criar a thread de escrita de áudio")?;
 
     // 2) captura: o Stream do cpal não é Send, então ele nasce e morre aqui.
@@ -142,7 +207,7 @@ pub fn start(source: AudioSource, device_name: &str, output: PathBuf) -> Result<
     let device_name = device_name.to_string();
     let capture_name = device_name.clone();
     let capture = thread::Builder::new()
-        .name("deskrec-audio-capture".into())
+        .name(format!("deskrec-audio-{}-capture", role.suffix()))
         .spawn(move || -> Result<()> {
             let host = cpal::default_host();
             let device = find_device(&host, source, &capture_name)?;
@@ -169,9 +234,10 @@ pub fn start(source: AudioSource, device_name: &str, output: PathBuf) -> Result<
             let _ = started_tx.send(());
             let _ = ready_tx.send(Ok(()));
             log::info!(
-                "captura de áudio iniciada: {capture_name} ({} Hz, {} canais)",
+                "captura de áudio iniciada: {capture_name} ({} Hz, {} canais, {:+.0}%)",
                 spec.sample_rate,
-                spec.channels
+                spec.channels,
+                (gain - 1.0) * 100.0
             );
 
             // Fica aqui até o `stop` (ou até o canal fechar).
@@ -206,6 +272,7 @@ pub fn start(source: AudioSource, device_name: &str, output: PathBuf) -> Result<
     }
 
     Ok(AudioHandle {
+        role,
         stop: Some(stop_tx),
         capture: Some(capture),
         writer: Some(writer),
@@ -223,7 +290,7 @@ fn find_device(host: &cpal::Host, source: AudioSource, name: &str) -> Result<cpa
             .output_devices()
             .context("falha ao listar dispositivos de saída")?
             .collect(),
-        AudioSource::Off => bail!("fonte de áudio desligada"),
+        AudioSource::Off | AudioSource::Both => bail!("fonte de áudio desligada"),
     };
 
     devices
@@ -288,12 +355,15 @@ where
         .map_err(|err| anyhow::anyhow!("falha ao abrir o stream de áudio: {err}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_aac(
+    role: AudioRole,
     spec: Spec,
     output: &Path,
     blocks: Receiver<Vec<f32>>,
     started_rx: Receiver<()>,
     stats: Arc<Stats>,
+    gain: f32,
 ) -> Result<AudioSummary> {
     let mut child = Command::new(ffmpeg_bin())
         .args(["-hide_banner", "-loglevel", "error", "-y"])
@@ -350,7 +420,10 @@ fn write_aac(
             bytes.clear();
             bytes.reserve(block.len() * 4);
             for sample in &block {
-                bytes.extend_from_slice(&sample.to_le_bytes());
+                // Ganho por fonte, com corte em ±1.0 para não mandar amostras
+                // fora da faixa ao encoder.
+                let value = (sample * gain).clamp(-1.0, 1.0);
+                bytes.extend_from_slice(&value.to_le_bytes());
             }
             stdin
                 .write_all(&bytes)
@@ -386,10 +459,12 @@ fn write_aac(
     let captured = stats.captured.load(Ordering::Relaxed);
     let written = stats.written.load(Ordering::Relaxed);
     log::info!(
-        "áudio finalizado: {captured} amostras do dispositivo, {written} gravadas (com silêncio)"
+        "áudio {} finalizado: {captured} amostras do dispositivo, {written} gravadas (com silêncio)",
+        role.label()
     );
 
     Ok(AudioSummary {
+        role,
         output: output.to_path_buf(),
         samples: written,
         bytes,
