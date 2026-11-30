@@ -60,7 +60,11 @@ fn short_capture_produces_valid_mkv() {
     .expect("pipeline não iniciou");
 
     capturer
-        .start(target.id, 30, Box::new(handle.sink()))
+        .start(
+            capture::CaptureTarget::Display(target.id),
+            30,
+            Box::new(handle.sink()),
+        )
         .expect("captura não iniciou");
     assert!(capturer.is_capturing());
 

@@ -32,6 +32,46 @@ component Chip inherits Rectangle {
     }
 }
 
+// Linha selecionável de uma fonte de vídeo (monitor, janela ou câmera).
+component SourceRow inherits Rectangle {
+    in property <string> name: "";
+    in property <string> details: "";
+    in property <bool> selected: false;
+    in property <bool> interactive: true;
+    callback clicked();
+
+    height: 34px;
+    border-radius: 5px;
+    background: root.selected ? #26384a : #00000000;
+    border-width: 1px;
+    border-color: root.selected ? #3f6f9e : #00000000;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        Text {
+            text: root.name;
+            color: #e4e7ea;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        Text {
+            text: root.details;
+            color: #8a9199;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+
+    TouchArea {
+        enabled: root.interactive;
+        clicked => { root.clicked(); }
+    }
+}
+
 // Painel de uma fonte de áudio: volume e lista de dispositivos.
 component AudioSourceBox inherits Rectangle {
     in property <string> title: "";
@@ -134,13 +174,22 @@ component AudioSourceBox inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: "DeskRec — Gravador de tela";
-    width: 660px;
-    height: 780px;
+    width: 680px;
+    height: 940px;
     background: #17181a;
     default-font-size: 14px;
 
+    // 0 = tela toda (monitor), 1 = janela, 2 = câmera
+    in-out property <int> video-source: 0;
     in-out property <[MonitorItem]> monitors: [];
     in-out property <int> selected-monitor: 0;
+    in-out property <[MonitorItem]> window-items: [];
+    in-out property <int> selected-window: 0;
+    in-out property <[MonitorItem]> camera-items: [];
+    in-out property <int> selected-camera: 0;
+    in-out property <image> preview-image;
+    in-out property <bool> preview-active: false;
+    in-out property <string> preview-label: "Nenhuma fonte selecionada";
     in-out property <int> fps: 30;
     in-out property <int> codec: 0;      // 0 = H.264, 1 = H.265
     in-out property <int> container: 0;  // 0 = MKV, 1 = MP4
@@ -165,10 +214,11 @@ export component AppWindow inherits Window {
     callback browse-clicked();
     callback settings-changed();
     callback audio-source-changed();
+    callback refresh-targets-clicked();
 
     VerticalLayout {
         padding: 18px;
-        spacing: 12px;
+        spacing: 10px;
 
         // ---------- cabeçalho ----------
         HorizontalLayout {
@@ -189,16 +239,117 @@ export component AppWindow inherits Window {
             }
         }
 
-        // ---------- monitor ----------
-        Text {
-            text: "Monitor";
-            color: #9aa0a6;
-            font-size: 12px;
-            height: 16px;
+        // ---------- pré-visualização da fonte ----------
+        Rectangle {
+            height: 168px;
+            border-radius: 6px;
+            background: #0e0f11;
+            border-width: 1px;
+            border-color: #2c2f34;
+            clip: true;
+
+            Image {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 30px;
+                source: root.preview-image;
+                image-fit: contain;
+                visible: root.preview-active;
+            }
+
+            Text {
+                visible: !root.preview-active;
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height - 30px;
+                text: "Sem pré-visualização";
+                color: #6b7178;
+                font-size: 12px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                x: 1px;
+                y: parent.height - 29px;
+                width: parent.width - 2px;
+                height: 28px;
+                background: #17181a;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 10px;
+
+                    Text {
+                        text: root.preview-label;
+                        color: #8a9199;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: root.preview-active ? "AO VIVO" : "PARADO";
+                        color: root.preview-active ? #5fd08a : #55595e;
+                        font-size: 10px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+            }
         }
 
+        // ---------- fonte de vídeo ----------
+        HorizontalLayout {
+            height: 32px;
+            spacing: 6px;
+
+            Text {
+                text: "Fonte";
+                color: #9aa0a6;
+                font-size: 12px;
+                width: 44px;
+                vertical-alignment: center;
+            }
+
+            Chip {
+                label: "Tela toda";
+                width: 92px;
+                active: root.video-source == 0;
+                interactive: !root.recording;
+                clicked => { root.video-source = 0; root.settings-changed(); }
+            }
+            Chip {
+                label: "Janela";
+                width: 72px;
+                active: root.video-source == 1;
+                interactive: !root.recording;
+                clicked => { root.video-source = 1; root.settings-changed(); }
+            }
+            Chip {
+                label: "Câmera";
+                width: 80px;
+                active: root.video-source == 2;
+                interactive: !root.recording;
+                clicked => { root.video-source = 2; root.settings-changed(); }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            Chip {
+                label: "Atualizar";
+                width: 86px;
+                interactive: !root.recording;
+                clicked => { root.refresh-targets-clicked(); }
+            }
+        }
+
+        // ---------- lista de fontes disponíveis ----------
         Rectangle {
-            min-height: 60px;
+            min-height: 104px;
             vertical-stretch: 1;
             border-radius: 6px;
             background: #1f2124;
@@ -206,46 +357,76 @@ export component AppWindow inherits Window {
             border-color: #2c2f34;
             clip: true;
 
-            VerticalLayout {
-                padding: 6px;
-                spacing: 4px;
+            ScrollView {
+                x: 6px;
+                y: 6px;
+                width: parent.width - 12px;
+                height: parent.height - 12px;
 
-                if root.monitors.length == 0 : Text {
-                    text: "Nenhum monitor detectado.";
-                    color: #7c828a;
-                    font-size: 12px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
+                VerticalLayout {
+                    spacing: 2px;
 
-                for monitor[index] in root.monitors : Rectangle {
-                    height: 42px;
-                    border-radius: 5px;
-                    background: root.selected-monitor == index ? #26384a : #00000000;
-                    border-width: 1px;
-                    border-color: root.selected-monitor == index ? #3f6f9e : #00000000;
+                    if root.video-source == 0 : VerticalLayout {
+                        spacing: 2px;
 
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
-
-                        Text {
-                            text: monitor.name;
-                            color: #e4e7ea;
-                            horizontal-stretch: 1;
+                        if root.monitors.length == 0 : Text {
+                            text: "Nenhum monitor detectado.";
+                            color: #7c828a;
+                            font-size: 12px;
+                            height: 32px;
+                            horizontal-alignment: center;
                             vertical-alignment: center;
                         }
-                        Text {
-                            text: monitor.details;
-                            color: #8a9199;
-                            font-size: 12px;
-                            vertical-alignment: center;
+
+                        for monitor[index] in root.monitors : SourceRow {
+                            name: monitor.name;
+                            details: monitor.details;
+                            selected: root.selected-monitor == index;
+                            interactive: !root.recording;
+                            clicked => { root.selected-monitor = index; root.settings-changed(); }
                         }
                     }
 
-                    TouchArea {
-                        enabled: !root.recording;
-                        clicked => { root.selected-monitor = index; root.settings-changed(); }
+                    if root.video-source == 1 : VerticalLayout {
+                        spacing: 2px;
+
+                        if root.window-items.length == 0 : Text {
+                            text: "Nenhuma janela disponível.";
+                            color: #7c828a;
+                            font-size: 12px;
+                            height: 32px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        for item[index] in root.window-items : SourceRow {
+                            name: item.name;
+                            details: item.details;
+                            selected: root.selected-window == index;
+                            interactive: !root.recording;
+                            clicked => { root.selected-window = index; root.settings-changed(); }
+                        }
+                    }
+
+                    if root.video-source == 2 : VerticalLayout {
+                        spacing: 2px;
+
+                        if root.camera-items.length == 0 : Text {
+                            text: "Nenhuma câmera encontrada.";
+                            color: #7c828a;
+                            font-size: 12px;
+                            height: 32px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        for item[index] in root.camera-items : SourceRow {
+                            name: item.name;
+                            details: item.details;
+                            selected: root.selected-camera == index;
+                            interactive: !root.recording;
+                            clicked => { root.selected-camera = index; root.settings-changed(); }
+                        }
                     }
                 }
             }
@@ -451,7 +632,7 @@ export component AppWindow inherits Window {
 
         // ---------- cronômetro / estado ----------
         Rectangle {
-            height: 96px;
+            height: 92px;
             border-radius: 6px;
             background: #1f2124;
             border-width: 1px;
@@ -473,7 +654,7 @@ export component AppWindow inherits Window {
                 Rectangle { horizontal-stretch: 1; }
 
                 VerticalLayout {
-                    width: 260px;
+                    width: 280px;
                     alignment: center;
                     spacing: 4px;
 

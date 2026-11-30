@@ -3,8 +3,10 @@
 //! A UI (`src/ui`) consome `capture` + `pipeline`; nada aqui depende do Slint.
 
 pub mod audio;
+pub mod camera;
 pub mod capture;
 pub mod config;
 pub mod encoder;
 pub mod pipeline;
+pub mod preview;
 pub mod settings;

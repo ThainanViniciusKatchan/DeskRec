@@ -2,25 +2,41 @@
 //!
 //! `Iniciar` cria o pipeline de vídeo (ffmpeg + fila limitada), opcionalmente a
 //! sessão de áudio (microfone, sistema ou os dois) e inicia o backend de
-//! captura. `Parar` encerra tudo fora da thread da UI: fecha os `.m4a`, fecha o
-//! vídeo e, no modo "Junto", junta (e mixa) as faixas.
+//! captura — monitor inteiro, janela ou câmera.
+//!
+//! A pré-visualização tem vida própria: uma sessão curta a poucos fps alimenta
+//! um `PreviewBuffer`; durante a gravação o mesmo `PreviewTap` embrulha o sink
+//! do pipeline, então o preview continua ao vivo com os frames reais.
+//!
+//! `Parar` encerra tudo fora da thread da UI: fecha os `.m4a`, fecha o vídeo e,
+//! no modo "Junto", junta (e mixa) as faixas.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use deskrec::audio::{self, AudioDevice, AudioRequest, AudioRole, AudioSession, AudioSource};
-use deskrec::capture::{self, DisplayInfo};
+use deskrec::camera::{self, CameraInfo, CameraSession};
+use deskrec::capture::{self, CaptureTarget, DisplayInfo, FrameSink, ScreenCapturer, WindowInfo};
 use deskrec::config;
 use deskrec::encoder::{Container, PixelFormat, VideoCodec};
 use deskrec::pipeline::{self, PipelineStats, RecordingConfig, RecordingHandle};
-use deskrec::settings::AppSettings;
-use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
+use deskrec::preview::{self, PreviewBuffer, PreviewTap};
+use deskrec::settings::{AppSettings, CaptureSource};
+use slint::{
+    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel,
+};
 
 use crate::{AppWindow, MonitorItem};
+
+/// Frames por segundo da sessão de preview (a gravação usa o fps escolhido).
+const PREVIEW_FPS: u32 = 10;
+/// Cadência do timer que copia o preview para a interface.
+const PREVIEW_TICK: Duration = Duration::from_millis(120);
 
 pub fn run() -> Result<()> {
     let ui = AppWindow::new().context("falha ao criar a janela do Slint")?;
@@ -28,55 +44,68 @@ pub fn run() -> Result<()> {
     // Backend nativo da plataforma (Windows: Windows.Graphics.Capture).
     let mut capturer = capture::create().ok();
     let mut displays: Vec<DisplayInfo> = Vec::new();
+    let mut windows: Vec<WindowInfo> = Vec::new();
+    let mut backend = "indisponível".to_string();
+    let mut status = "Backend de captura indisponível nesta plataforma.".to_string();
 
-    let (monitors, backend, status) = match capturer.as_mut() {
-        Some(capturer) => {
-            let backend = capturer.backend_name().to_string();
-            match capturer.displays() {
-                Ok(list) if !list.is_empty() => {
-                    let count = list.len();
-                    displays = list;
-                    (
-                        monitor_model(&displays),
-                        backend,
-                        format!("Pronto. {count} monitor(es) detectado(s)."),
-                    )
-                }
-                Ok(_) => (
-                    empty_monitors(),
-                    backend,
-                    "Nenhum monitor detectado.".to_string(),
-                ),
-                Err(err) => (
-                    empty_monitors(),
-                    backend,
-                    format!("Falha ao enumerar monitores: {err}"),
-                ),
+    if let Some(capturer) = capturer.as_mut() {
+        backend = capturer.backend_name().to_string();
+
+        match capturer.displays() {
+            Ok(list) if !list.is_empty() => {
+                status = format!("Pronto. {} monitor(es) detectado(s).", list.len());
+                displays = list;
             }
+            Ok(_) => status = "Nenhum monitor detectado.".to_string(),
+            Err(err) => status = format!("Falha ao enumerar monitores: {err}"),
         }
-        None => (
-            empty_monitors(),
-            "indisponível".to_string(),
-            "Backend de captura indisponível nesta plataforma.".to_string(),
-        ),
-    };
+
+        match capturer.windows() {
+            Ok(list) => windows = list,
+            Err(err) => log::warn!("falha ao enumerar janelas: {err}"),
+        }
+    }
 
     // Preferências salvas entre execuções (ou padrões, se o JSON não existir).
     let settings = AppSettings::load();
-    let selected = settings
+
+    // Câmeras só são abertas/enumeradas quando a fonte salva é a câmera.
+    let mut cameras: Vec<CameraInfo> = Vec::new();
+    if settings.source == CaptureSource::Camera
+        && let Err(err) = camera::devices().map(|list| cameras = list)
+    {
+        log::warn!("falha ao enumerar câmeras: {err:#}");
+    }
+
+    let selected_monitor = settings
         .monitor
         .as_deref()
         .and_then(|name| displays.iter().position(|display| display.name == name))
         .unwrap_or(0) as i32;
+    let selected_window = settings
+        .window
+        .as_deref()
+        .and_then(|title| windows.iter().position(|window| window.title == *title))
+        .unwrap_or(0) as i32;
+    let selected_camera = settings
+        .camera
+        .as_deref()
+        .and_then(|name| cameras.iter().position(|camera| camera.name == *name))
+        .unwrap_or(0) as i32;
 
-    ui.set_monitors(monitors);
+    ui.set_monitors(monitor_model(&displays));
+    ui.set_window_items(window_model(&windows));
+    ui.set_camera_items(camera_model(&cameras));
+    ui.set_video_source(source_index(settings.source));
+    ui.set_selected_monitor(selected_monitor);
+    ui.set_selected_window(selected_window);
+    ui.set_selected_camera(selected_camera);
     ui.set_backend_text(backend.into());
     ui.set_status_text(status.into());
     ui.set_output_dir(settings.output_dir.to_string_lossy().to_string().into());
     ui.set_fps(settings.fps as i32);
     ui.set_codec(if settings.codec == VideoCodec::H265 { 1 } else { 0 });
     ui.set_container(if settings.container == Container::Mp4 { 1 } else { 0 });
-    ui.set_selected_monitor(selected);
     ui.set_audio_mode(audio_source_index(settings.audio_source));
     ui.set_audio_separate(settings.audio_separate);
     ui.set_mic_volume(settings.audio_mic_volume as f32);
@@ -85,14 +114,20 @@ pub fn run() -> Result<()> {
 
     let capturer = Rc::new(RefCell::new(capturer));
     let displays = Rc::new(RefCell::new(displays));
+    let windows = Rc::new(RefCell::new(windows));
+    let cameras = Rc::new(RefCell::new(cameras));
     let mic_devices: Rc<RefCell<Vec<AudioDevice>>> = Rc::new(RefCell::new(Vec::new()));
     let system_devices: Rc<RefCell<Vec<AudioDevice>>> = Rc::new(RefCell::new(Vec::new()));
     let session: Rc<RefCell<Option<RecordingHandle>>> = Rc::new(RefCell::new(None));
+    let camera_session: Rc<RefCell<Option<CameraSession>>> = Rc::new(RefCell::new(None));
     let audio_session: Rc<RefCell<Option<AudioSession>>> = Rc::new(RefCell::new(None));
     let stats: Rc<RefCell<Option<Arc<PipelineStats>>>> = Rc::new(RefCell::new(None));
     // Origem do cronômetro; `None` quando não há gravação em andamento.
     let session_start: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
     let ticker = Rc::new(Timer::default());
+    let preview_state = Rc::new(RefCell::new(Preview::new()));
+    // Pede ao timer do preview que (re)inicie a sessão ao vivo.
+    let preview_dirty = Arc::new(AtomicBool::new(true));
 
     // Listas iniciais de dispositivos, já selecionando os salvos.
     if settings.audio_source.is_enabled()
@@ -107,16 +142,69 @@ pub fn run() -> Result<()> {
         log::warn!("falha ao listar dispositivos de áudio: {err}");
     }
 
+    // Timer da pré-visualização: inicia/reinicia a sessão quando preciso e copia
+    // o último frame para a interface. Roda sempre, mesmo sem gravação.
+    let preview_tick = Timer::default();
+    preview_tick.start(TimerMode::Repeated, PREVIEW_TICK, {
+        let weak = ui.as_weak();
+        let preview_state = preview_state.clone();
+        let displays = displays.clone();
+        let windows = windows.clone();
+        let cameras = cameras.clone();
+        let camera_session = camera_session.clone();
+        let preview_dirty = preview_dirty.clone();
+
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+
+            // Não consome o pedido enquanto a gravação não terminar: o preview
+            // volta assim que os arquivos forem fechados.
+            if preview_dirty.load(Ordering::Relaxed)
+                && !ui.get_recording()
+                && camera_session.borrow().is_none()
+            {
+                preview_dirty.store(false, Ordering::Relaxed);
+                refresh_preview(&ui, &preview_state, &displays, &windows, &cameras);
+            }
+
+            let image = {
+                let mut state = preview_state.borrow_mut();
+                let sequence = state.buffer.sequence();
+                if sequence != 0 && sequence != state.shown {
+                    state.shown = sequence;
+                    state.buffer.snapshot().map(|frame| to_slint_image(&frame))
+                } else {
+                    None
+                }
+            };
+
+            if let Some(image) = image {
+                ui.set_preview_image(image);
+            }
+
+            // Fonte fechada (janela/janela minimizada, câmera removida): o
+            // preview morre sem gravação em andamento.
+            if !ui.get_recording() && ui.get_preview_active() && !preview_state.borrow().is_live() {
+                ui.set_preview_active(false);
+            }
+        }
+    });
+
     ui.on_start_clicked({
         let weak = ui.as_weak();
         let capturer = capturer.clone();
         let displays = displays.clone();
+        let windows = windows.clone();
+        let cameras = cameras.clone();
+        let camera_session = camera_session.clone();
         let mic_devices = mic_devices.clone();
         let system_devices = system_devices.clone();
         let session = session.clone();
         let audio_session = audio_session.clone();
         let stats = stats.clone();
         let session_start = session_start.clone();
+        let preview_state = preview_state.clone();
+        let preview_dirty = preview_dirty.clone();
         let ticker = ticker.clone();
 
         move || {
@@ -125,22 +213,24 @@ pub fn run() -> Result<()> {
                 return;
             }
 
+            let preview_dirty = preview_dirty.clone();
+
             let dir = PathBuf::from(ui.get_output_dir().to_string());
             if let Err(err) = config::ensure_output_dir(&dir) {
                 ui.set_status_text(format!("Pasta de saída inválida: {err}").into());
                 return;
             }
 
-            let index = ui.get_selected_monitor().max(0) as usize;
-            let (display, fps) = {
-                let list = displays.borrow();
-                let Some(display) = list.get(index) else {
-                    ui.set_status_text("Nenhum monitor disponível para gravar.".into());
+            let requested_fps = ui.get_fps().clamp(1, 240) as u32;
+            let target = match recording_target(&ui, &displays, &windows, &cameras, requested_fps) {
+                Ok(target) => target,
+                Err(err) => {
+                    ui.set_status_text(err.to_string().into());
                     return;
-                };
-                (display.clone(), ui.get_fps().clamp(1, 240) as u32)
+                }
             };
 
+            let fps = target.fps();
             let codec = if ui.get_codec() == 1 {
                 VideoCodec::H265
             } else {
@@ -153,8 +243,13 @@ pub fn run() -> Result<()> {
             };
 
             let path = config::unique_output_path(&dir, container);
-            let mut recording =
-                RecordingConfig::new(&path, display.width, display.height, fps, PixelFormat::Bgra8);
+            let mut recording = RecordingConfig::new(
+                &path,
+                target.width(),
+                target.height(),
+                fps,
+                PixelFormat::Bgra8,
+            );
             recording.codec = codec;
             recording.container = container;
             recording.drop_frames = ui.get_drop_frames();
@@ -167,26 +262,40 @@ pub fn run() -> Result<()> {
                 }
             };
 
-            // A captura de vídeo recebe apenas o lado de envio; o handle fica
-            // com o encerramento do ffmpeg.
-            {
-                let mut guard = capturer.borrow_mut();
-                let Some(capturer) = guard.as_mut() else {
-                    let _ = handle.abort();
-                    ui.set_status_text("Backend de captura indisponível.".into());
-                    return;
-                };
+            // A pré-visualização é alimentada pelos frames da própria gravação.
+            let buffer = {
+                let mut state = preview_state.borrow_mut();
+                state.stop();
+                let buffer = state.buffer.clone();
+                state.reset(&buffer);
+                buffer
+            };
 
-                if let Err(err) = capturer.start(display.id, fps, Box::new(handle.sink())) {
-                    let _ = handle.abort();
-                    ui.set_status_text(format!("Falha ao iniciar a captura: {err}").into());
-                    return;
-                }
+            let sink: Box<dyn FrameSink> =
+                Box::new(PreviewTap::new(Some(Box::new(handle.sink())), buffer));
+            let started = start_capture(&target, &capturer, &camera_session, fps, sink);
+
+            if let Err(err) = started {
+                let _ = handle.abort();
+                ui.set_status_text(format!("Falha ao iniciar a captura: {err}").into());
+                ui.set_preview_active(false);
+                preview_dirty.store(true, Ordering::Relaxed);
+                return;
             }
 
             *stats.borrow_mut() = Some(handle.stats());
             *session.borrow_mut() = Some(handle);
             *session_start.borrow_mut() = Some(Instant::now());
+            ui.set_preview_active(true);
+            ui.set_preview_label(
+                format!(
+                    "{} · {}×{} · {fps} fps",
+                    target.label(),
+                    target.width(),
+                    target.height()
+                )
+                .into(),
+            );
 
             // Áudio é best-effort: se um dispositivo falhar, o vídeo (e a outra
             // fonte) continuam.
@@ -240,8 +349,10 @@ pub fn run() -> Result<()> {
             ui.set_elapsed_text("00:00:00".into());
             ui.set_status_text(
                 format!(
-                    "Gravando · {} · {fps} fps · {} · {}{audio_note} · {}",
-                    display.name,
+                    "Gravando · {} · {}×{} · {fps} fps · {} · {}{audio_note} · {}",
+                    target.label(),
+                    target.width(),
+                    target.height(),
                     container.label(),
                     codec.label(),
                     path.display()
@@ -273,10 +384,12 @@ pub fn run() -> Result<()> {
     ui.on_stop_clicked({
         let weak = ui.as_weak();
         let capturer = capturer.clone();
+        let camera_session = camera_session.clone();
         let session = session.clone();
         let audio_session = audio_session.clone();
         let stats = stats.clone();
         let session_start = session_start.clone();
+        let preview_dirty = preview_dirty.clone();
         let ticker = ticker.clone();
 
         move || {
@@ -285,6 +398,8 @@ pub fn run() -> Result<()> {
                 return;
             };
 
+            let preview_dirty = preview_dirty.clone();
+            let camera_session = camera_session.borrow_mut().take();
             let audio_session = audio_session.borrow_mut().take();
             let separate = ui.get_audio_separate();
             let container = if ui.get_container() == 1 {
@@ -309,6 +424,12 @@ pub fn run() -> Result<()> {
             // fora da thread da UI, voltando pelo event loop.
             let weak_ui = ui.as_weak();
             std::thread::spawn(move || {
+                if let Some(camera_session) = camera_session
+                    && let Err(err) = camera_session.stop()
+                {
+                    log::warn!("falha ao encerrar a câmera: {err:#}");
+                }
+
                 let audio_result = audio_session.map(|session| session.stop());
                 let video_result = handle.finish();
 
@@ -375,6 +496,9 @@ pub fn run() -> Result<()> {
 
                     ui.set_status_text(message.into());
                 });
+
+                // Depois de fechar os arquivos o preview volta a rodar sozinho.
+                preview_dirty.store(true, Ordering::Relaxed);
             });
         }
     });
@@ -396,21 +520,82 @@ pub fn run() -> Result<()> {
         }
     });
 
-    ui.on_settings_changed({
+    ui.on_refresh_targets_clicked({
         let weak = ui.as_weak();
+        let capturer = capturer.clone();
         let displays = displays.clone();
-        let mic_devices = mic_devices.clone();
-        let system_devices = system_devices.clone();
+        let windows = windows.clone();
+        let cameras = cameras.clone();
+        let preview_state = preview_state.clone();
+        let preview_dirty = preview_dirty.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
-            persist(&ui, &displays, &mic_devices, &system_devices);
+
+            // Enumerar câmeras abre os dispositivos: solta o preview antes para
+            // não disputar a câmera com a sessão ao vivo; o timer reinicia.
+            preview_state.borrow_mut().stop();
+            ui.set_preview_active(false);
+            preview_dirty.store(true, Ordering::Relaxed);
+
+            match ui.get_video_source() {
+                1 => refresh_windows(&ui, &capturer, &windows),
+                2 => refresh_cameras(&ui, &cameras),
+                _ => {
+                    if let Some(capturer) = capturer.borrow_mut().as_mut() {
+                        match capturer.displays() {
+                            Ok(list) => {
+                                let selected = displays_index(&ui, &list);
+                                ui.set_monitors(monitor_model(&list));
+                                ui.set_selected_monitor(selected);
+                                *displays.borrow_mut() = list;
+                            }
+                            Err(err) => ui
+                                .set_status_text(format!("Falha ao listar monitores: {err}").into()),
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    ui.on_settings_changed({
+        let weak = ui.as_weak();
+        let capturer = capturer.clone();
+        let displays = displays.clone();
+        let windows = windows.clone();
+        let cameras = cameras.clone();
+        let mic_devices = mic_devices.clone();
+        let system_devices = system_devices.clone();
+        let preview_dirty = preview_dirty.clone();
+
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+
+            // A lista de fontes é preguiçosa: só enumera quando precisa.
+            match ui.get_video_source() {
+                1 if windows.borrow().is_empty() => refresh_windows(&ui, &capturer, &windows),
+                2 if cameras.borrow().is_empty() => refresh_cameras(&ui, &cameras),
+                _ => {}
+            }
+
+            persist(
+                &ui,
+                &displays,
+                &windows,
+                &cameras,
+                &mic_devices,
+                &system_devices,
+            );
+            preview_dirty.store(true, Ordering::Relaxed);
         }
     });
 
     ui.on_browse_clicked({
         let weak = ui.as_weak();
         let displays = displays.clone();
+        let windows = windows.clone();
+        let cameras = cameras.clone();
         let mic_devices = mic_devices.clone();
         let system_devices = system_devices.clone();
 
@@ -428,7 +613,14 @@ pub fn run() -> Result<()> {
                 Some(dir) => {
                     ui.set_output_dir(dir.to_string_lossy().to_string().into());
                     ui.set_status_text(format!("Pasta de saída: {}", dir.display()).into());
-                    persist(&ui, &displays, &mic_devices, &system_devices);
+                    persist(
+                        &ui,
+                        &displays,
+                        &windows,
+                        &cameras,
+                        &mic_devices,
+                        &system_devices,
+                    );
                 }
                 None => ui.set_status_text("Seleção de pasta cancelada.".into()),
             }
@@ -438,12 +630,23 @@ pub fn run() -> Result<()> {
     let result = ui.run().context("erro no loop de eventos do Slint");
 
     // Última gravação de preferências cobre texto digitado sem `edited`.
-    persist(&ui, &displays, &mic_devices, &system_devices);
+    persist(
+        &ui,
+        &displays,
+        &windows,
+        &cameras,
+        &mic_devices,
+        &system_devices,
+    );
 
     // Fechar a janela durante a gravação também precisa finalizar os arquivos.
     if let Some(capturer) = capturer.borrow_mut().as_mut() {
         let _ = capturer.stop();
     }
+    if let Some(camera) = camera_session.borrow_mut().take() {
+        let _ = camera.stop();
+    }
+    preview_state.borrow_mut().stop();
     if let Some(audio) = audio_session.borrow_mut().take() {
         let _ = audio.stop();
     }
@@ -451,8 +654,411 @@ pub fn run() -> Result<()> {
         let _ = handle.finish();
     }
     ticker.stop();
+    preview_tick.stop();
 
     result
+}
+
+/// Fonte escolhida para a gravação.
+enum RecordingTarget {
+    Screen {
+        target: CaptureTarget,
+        width: u32,
+        height: u32,
+        fps: u32,
+        label: String,
+    },
+    Camera {
+        camera: CameraInfo,
+        fps: u32,
+    },
+}
+
+impl RecordingTarget {
+    fn width(&self) -> u32 {
+        match self {
+            Self::Screen { width, .. } => *width,
+            Self::Camera { camera, .. } => camera.width,
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            Self::Screen { height, .. } => *height,
+            Self::Camera { camera, .. } => camera.height,
+        }
+    }
+
+    fn fps(&self) -> u32 {
+        match self {
+            Self::Screen { fps, .. } | Self::Camera { fps, .. } => *fps,
+        }
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            Self::Screen { label, .. } => label,
+            Self::Camera { camera, .. } => &camera.name,
+        }
+    }
+}
+
+/// Resolve a fonte selecionada na UI, validando a lista correspondente.
+fn recording_target(
+    ui: &AppWindow,
+    displays: &Rc<RefCell<Vec<DisplayInfo>>>,
+    windows: &Rc<RefCell<Vec<WindowInfo>>>,
+    cameras: &Rc<RefCell<Vec<CameraInfo>>>,
+    requested_fps: u32,
+) -> Result<RecordingTarget> {
+    match ui.get_video_source() {
+        1 => {
+            let list = windows.borrow();
+            let window = list
+                .get(ui.get_selected_window().max(0) as usize)
+                .ok_or_else(|| anyhow::anyhow!("Nenhuma janela selecionada."))?;
+
+            Ok(RecordingTarget::Screen {
+                target: CaptureTarget::Window(window.id),
+                width: window.width,
+                height: window.height,
+                fps: requested_fps,
+                label: window.title.clone(),
+            })
+        }
+        2 => {
+            let list = cameras.borrow();
+            let camera = list
+                .get(ui.get_selected_camera().max(0) as usize)
+                .ok_or_else(|| anyhow::anyhow!("Nenhuma câmera selecionada."))?;
+
+            Ok(RecordingTarget::Camera {
+                camera: camera.clone(),
+                fps: requested_fps.min(camera.fps.max(1)),
+            })
+        }
+        _ => {
+            let list = displays.borrow();
+            let display = list
+                .get(ui.get_selected_monitor().max(0) as usize)
+                .ok_or_else(|| anyhow::anyhow!("Nenhum monitor disponível para gravar."))?;
+
+            Ok(RecordingTarget::Screen {
+                target: CaptureTarget::Display(display.id),
+                width: display.width,
+                height: display.height,
+                fps: requested_fps,
+                label: display.name.clone(),
+            })
+        }
+    }
+}
+
+fn start_capture(
+    target: &RecordingTarget,
+    capturer: &Rc<RefCell<Option<Box<dyn ScreenCapturer>>>>,
+    camera_session: &Rc<RefCell<Option<CameraSession>>>,
+    fps: u32,
+    sink: Box<dyn FrameSink>,
+) -> Result<()> {
+    match target {
+        RecordingTarget::Screen { target, .. } => {
+            let mut guard = capturer.borrow_mut();
+            let capturer = guard
+                .as_mut()
+                .context("backend de captura indisponível")?;
+            capturer.start(*target, fps, sink)
+        }
+        RecordingTarget::Camera { camera, .. } => {
+            let session = camera::start(camera, fps, sink)?;
+            *camera_session.borrow_mut() = Some(session);
+            Ok(())
+        }
+    }
+}
+
+/// Sessão de pré-visualização — em andamento ou parada.
+enum PreviewSession {
+    Idle,
+    Screen(Box<dyn ScreenCapturer>),
+    Camera(CameraSession),
+}
+
+/// Fonte do preview resolvida a partir da seleção da UI.
+enum PreviewSource {
+    Screen(CaptureTarget),
+    Camera(CameraInfo),
+}
+
+struct Preview {
+    buffer: Arc<PreviewBuffer>,
+    session: PreviewSession,
+    /// Identifica a fonte atual ("camera:XYZ", "window:123") para evitar
+    /// reiniciar a captura quando outra configuração mudou.
+    key: String,
+    /// Último `sequence` já desenhado na interface.
+    shown: u64,
+}
+
+impl Preview {
+    fn new() -> Self {
+        Self {
+            buffer: PreviewBuffer::new(),
+            session: PreviewSession::Idle,
+            key: String::new(),
+            shown: 0,
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        match &self.session {
+            PreviewSession::Idle => false,
+            PreviewSession::Screen(capturer) => capturer.is_capturing(),
+            PreviewSession::Camera(session) => session.is_running(),
+        }
+    }
+
+    fn stop(&mut self) {
+        match std::mem::replace(&mut self.session, PreviewSession::Idle) {
+            PreviewSession::Idle => {}
+            PreviewSession::Screen(mut capturer) => {
+                if let Err(err) = capturer.stop() {
+                    log::warn!("falha ao encerrar o preview: {err}");
+                }
+            }
+            PreviewSession::Camera(session) => {
+                if let Err(err) = session.stop() {
+                    log::warn!("falha ao encerrar o preview da câmera: {err:#}");
+                }
+            }
+        }
+
+        self.key.clear();
+    }
+
+    /// Descarta o frame atual e volta a contar do zero (troca de sessão).
+    fn reset(&mut self, buffer: &Arc<PreviewBuffer>) {
+        buffer.clear();
+        self.buffer = buffer.clone();
+        self.shown = 0;
+    }
+}
+
+/// (Re)inicia o preview da fonte selecionada, se ela já não estiver ao vivo.
+fn refresh_preview(
+    ui: &AppWindow,
+    preview: &Rc<RefCell<Preview>>,
+    displays: &Rc<RefCell<Vec<DisplayInfo>>>,
+    windows: &Rc<RefCell<Vec<WindowInfo>>>,
+    cameras: &Rc<RefCell<Vec<CameraInfo>>>,
+) {
+    let source = {
+        let displays = displays.borrow();
+        let windows = windows.borrow();
+        let cameras = cameras.borrow();
+        preview_source(ui, &displays, &windows, &cameras)
+    };
+
+    let Some((key, source, label)) = source else {
+        preview.borrow_mut().stop();
+        ui.set_preview_active(false);
+        ui.set_preview_label("Nenhuma fonte selecionada".into());
+        return;
+    };
+
+    ui.set_preview_label(label.into());
+
+    let mut state = preview.borrow_mut();
+    if state.key == key && state.is_live() {
+        ui.set_preview_active(true);
+        return;
+    }
+
+    state.stop();
+    let buffer = state.buffer.clone();
+    state.reset(&buffer);
+    state.key = key;
+
+    match start_preview(source, &state.buffer) {
+        Ok(session) => {
+            state.session = session;
+            ui.set_preview_active(true);
+        }
+        Err(err) => {
+            log::warn!("falha ao iniciar a pré-visualização: {err:#}");
+            state.session = PreviewSession::Idle;
+            ui.set_preview_active(false);
+            ui.set_preview_label(format!("Pré-visualização indisponível: {err}").into());
+        }
+    }
+}
+
+fn preview_source(
+    ui: &AppWindow,
+    displays: &[DisplayInfo],
+    windows: &[WindowInfo],
+    cameras: &[CameraInfo],
+) -> Option<(String, PreviewSource, String)> {
+    match ui.get_video_source() {
+        1 => {
+            let window = windows.get(ui.get_selected_window().max(0) as usize)?;
+            let label = if window.app.is_empty() {
+                format!("Janela — {}", window.title)
+            } else {
+                format!("Janela — {} · {}", window.title, window.app)
+            };
+
+            Some((
+                format!("window:{}", window.id.0),
+                PreviewSource::Screen(CaptureTarget::Window(window.id)),
+                format!("{label} · {}×{}", window.width, window.height),
+            ))
+        }
+        2 => {
+            let camera = cameras.get(ui.get_selected_camera().max(0) as usize)?;
+            Some((
+                format!("camera:{}", camera.name),
+                PreviewSource::Camera(camera.clone()),
+                format!("Câmera — {} · {}", camera.name, camera.details()),
+            ))
+        }
+        _ => {
+            let display = displays.get(ui.get_selected_monitor().max(0) as usize)?;
+            let mut label = format!("Monitor — {}", display.name);
+            if display.primary {
+                label.push_str(" (principal)");
+            }
+
+            Some((
+                format!("display:{}", display.id.0),
+                PreviewSource::Screen(CaptureTarget::Display(display.id)),
+                format!("{label} · {}×{}", display.width, display.height),
+            ))
+        }
+    }
+}
+
+fn start_preview(source: PreviewSource, buffer: &Arc<PreviewBuffer>) -> Result<PreviewSession> {
+    match source {
+        PreviewSource::Screen(target) => {
+            let mut capturer = capture::create().context("backend de captura indisponível")?;
+            capturer.start(target, PREVIEW_FPS, Box::new(PreviewTap::new(None, buffer.clone())))?;
+            Ok(PreviewSession::Screen(capturer))
+        }
+        PreviewSource::Camera(camera) => {
+            let fps = PREVIEW_FPS.min(camera.fps.max(1));
+            let session =
+                camera::start(&camera, fps, Box::new(PreviewTap::new(None, buffer.clone())))?;
+            Ok(PreviewSession::Camera(session))
+        }
+    }
+}
+
+fn refresh_windows(
+    ui: &AppWindow,
+    capturer: &Rc<RefCell<Option<Box<dyn ScreenCapturer>>>>,
+    windows: &Rc<RefCell<Vec<WindowInfo>>>,
+) {
+    let current = {
+        let list = windows.borrow();
+        list.get(ui.get_selected_window().max(0) as usize)
+            .map(|window| window.title.clone())
+    };
+
+    let result = match capturer.borrow_mut().as_mut() {
+        Some(capturer) => capturer.windows(),
+        None => Err(anyhow::anyhow!("backend de captura indisponível")),
+    };
+
+    match result {
+        Ok(list) => {
+            let selected = current
+                .and_then(|title| list.iter().position(|window| window.title == title))
+                .unwrap_or(0) as i32;
+
+            ui.set_window_items(window_model(&list));
+            ui.set_selected_window(selected);
+            ui.set_status_text(
+                if list.is_empty() {
+                    "Nenhuma janela ativa no momento.".to_string()
+                } else {
+                    format!("{} janela(s) ativa(s) no momento.", list.len())
+                }
+                .into(),
+            );
+            *windows.borrow_mut() = list;
+        }
+        Err(err) => {
+            log::warn!("falha ao listar janelas: {err:#}");
+            ui.set_status_text(format!("Falha ao listar janelas: {err}").into());
+        }
+    }
+}
+
+fn refresh_cameras(ui: &AppWindow, cameras: &Rc<RefCell<Vec<CameraInfo>>>) {
+    let current = {
+        let list = cameras.borrow();
+        list.get(ui.get_selected_camera().max(0) as usize)
+            .map(|camera| camera.name.clone())
+    };
+
+    match camera::devices() {
+        Ok(list) => {
+            let selected = current
+                .and_then(|name| list.iter().position(|camera| camera.name == name))
+                .unwrap_or(0) as i32;
+
+            ui.set_camera_items(camera_model(&list));
+            ui.set_selected_camera(selected);
+            ui.set_status_text(
+                if list.is_empty() {
+                    "Nenhuma câmera encontrada.".to_string()
+                } else {
+                    format!("{} câmera(s) detectada(s).", list.len())
+                }
+                .into(),
+            );
+            *cameras.borrow_mut() = list;
+        }
+        Err(err) => {
+            log::warn!("falha ao listar câmeras: {err:#}");
+            ui.set_status_text(format!("Falha ao listar câmeras: {err:#}").into());
+        }
+    }
+}
+
+fn displays_index(ui: &AppWindow, displays: &[DisplayInfo]) -> i32 {
+    let current = ui.get_selected_monitor().max(0) as usize;
+    if current < displays.len() {
+        current as i32
+    } else {
+        0
+    }
+}
+
+fn to_slint_image(frame: &preview::PreviewImage) -> Image {
+    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(frame.width, frame.height);
+    let bytes = buffer.make_mut_bytes();
+    let len = bytes.len().min(frame.rgba.len());
+    bytes[..len].copy_from_slice(&frame.rgba[..len]);
+
+    Image::from_rgba8(buffer)
+}
+
+fn source_index(source: CaptureSource) -> i32 {
+    match source {
+        CaptureSource::Screen => 0,
+        CaptureSource::Window => 1,
+        CaptureSource::Camera => 2,
+    }
+}
+
+fn source_from_index(index: i32) -> CaptureSource {
+    match index {
+        1 => CaptureSource::Window,
+        2 => CaptureSource::Camera,
+        _ => CaptureSource::Screen,
+    }
 }
 
 fn audio_source_index(source: AudioSource) -> i32 {
@@ -551,6 +1157,8 @@ fn empty_strings() -> ModelRc<slint::SharedString> {
 fn persist(
     ui: &AppWindow,
     displays: &Rc<RefCell<Vec<DisplayInfo>>>,
+    windows: &Rc<RefCell<Vec<WindowInfo>>>,
+    cameras: &Rc<RefCell<Vec<CameraInfo>>>,
     mic_devices: &Rc<RefCell<Vec<AudioDevice>>>,
     system_devices: &Rc<RefCell<Vec<AudioDevice>>>,
 ) {
@@ -558,6 +1166,16 @@ fn persist(
         .borrow()
         .get(ui.get_selected_monitor().max(0) as usize)
         .map(|display| display.name.clone());
+
+    let window = windows
+        .borrow()
+        .get(ui.get_selected_window().max(0) as usize)
+        .map(|window| window.title.clone());
+
+    let camera = cameras
+        .borrow()
+        .get(ui.get_selected_camera().max(0) as usize)
+        .map(|camera| camera.name.clone());
 
     let audio_mic = mic_devices
         .borrow()
@@ -583,6 +1201,9 @@ fn persist(
             Container::Mkv
         },
         monitor,
+        source: source_from_index(ui.get_video_source()),
+        window,
+        camera,
         audio_source: audio_source_from_index(ui.get_audio_mode()),
         audio_mic,
         audio_system,
@@ -595,10 +1216,6 @@ fn persist(
     if let Err(err) = settings.save() {
         log::warn!("falha ao salvar as configurações: {err}");
     }
-}
-
-fn empty_monitors() -> ModelRc<MonitorItem> {
-    ModelRc::new(VecModel::from(Vec::new()))
 }
 
 fn monitor_model(displays: &[DisplayInfo]) -> ModelRc<MonitorItem> {
@@ -620,6 +1237,34 @@ fn monitor_model(displays: &[DisplayInfo]) -> ModelRc<MonitorItem> {
                 name: name.into(),
                 details: details.into(),
             }
+        })
+        .collect::<Vec<_>>();
+
+    ModelRc::new(VecModel::from(items))
+}
+
+fn window_model(windows: &[WindowInfo]) -> ModelRc<MonitorItem> {
+    let items = windows
+        .iter()
+        .map(|window| MonitorItem {
+            name: window.title.clone().into(),
+            details: if window.app.is_empty() {
+                format!("{}×{}", window.width, window.height).into()
+            } else {
+                format!("{}×{} · {}", window.width, window.height, window.app).into()
+            },
+        })
+        .collect::<Vec<_>>();
+
+    ModelRc::new(VecModel::from(items))
+}
+
+fn camera_model(cameras: &[CameraInfo]) -> ModelRc<MonitorItem> {
+    let items = cameras
+        .iter()
+        .map(|camera| MonitorItem {
+            name: camera.name.clone().into(),
+            details: camera.details().into(),
         })
         .collect::<Vec<_>>();
 

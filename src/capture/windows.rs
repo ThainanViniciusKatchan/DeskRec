@@ -2,10 +2,21 @@
 //!
 //! O `windows-capture` entrega frames BGRA com padding por linha (Pitch do
 //! D3D11) e mantém o loop de mensagens dele numa thread própria
-//! (`start_free_threaded`). Aqui só fazemos três coisas: converter para o
-//! formato empacotado do pipeline, alinhar a cadência pedida e repassar o
-//! controle da sessão para `stop()`.
+//! (`start_free_threaded`). Aqui só fazemos cinco coisas: converter para o
+//! formato empacotado do pipeline, reamostrar quando a fonte muda de tamanho
+//! (janela redimensionada), manter a cadência pedida — inclusive duplicando o
+//! último frame quando a fonte fica parada — e repassar o controle da sessão
+//! para `stop()`.
+//!
+//! O WGC só entrega um frame quando o item muda. Como o encoder grava a uma
+//! taxa fixa, uma janela estática renderia pouquíssimos frames (um vídeo de
+//! décimos de segundo); por isso um `Pacer` chama `WindowsHandler::tick` a
+//! cada intervalo e duplica o último frame quando nada chegou.
 
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -17,8 +28,12 @@ use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
     MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
+use windows_capture::window::Window;
 
-use super::{DisplayId, DisplayInfo, Frame, FrameSink, ScreenCapturer};
+use super::{
+    CaptureTarget, DisplayId, DisplayInfo, Frame, FrameSink, ScreenCapturer, WindowId, WindowInfo,
+    resample_bgra,
+};
 
 /// Quantos frames duplicamos, no máximo, para cobrir um intervalo sem updates
 /// da tela (tela estática). Evita tanto vídeo curto quanto uma rajada de cópias.
@@ -26,7 +41,7 @@ const MAX_CATCHUP_FRAMES: u64 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WindowsCaptureError {
-    #[error("frame {actual_w}x{actual_h} não bate com a sessão {expected_w}x{expected_h}")]
+    #[error("frame {actual_w}x{actual_h} inválido para a sessão {expected_w}x{expected_h}")]
     Geometry {
         expected_w: u32,
         expected_h: u32,
@@ -35,6 +50,85 @@ pub enum WindowsCaptureError {
     },
     #[error("falha ao ler o frame do Windows.Graphics.Capture: {0}")]
     Frame(String),
+}
+
+/// Declarações Win32 usadas só para decidir se uma janela está ativa agora.
+///
+/// Evita puxar o crate `windows` inteiro para três checagens.
+mod win32 {
+    use std::ffi::c_void;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn IsIconic(hwnd: *mut c_void) -> i32;
+        fn GetWindowLongW(hwnd: *mut c_void, index: i32) -> i32;
+    }
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: *mut c_void,
+            attribute: u32,
+            value: *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    const GWL_EXSTYLE: i32 = -20;
+    pub const WS_EX_TOOLWINDOW: i32 = 0x0000_0080;
+    const DWMWA_CLOAKED: u32 = 14;
+
+    pub fn is_visible(hwnd: *mut c_void) -> bool {
+        // SAFETY: `hwnd` veio da enumeração do `windows-capture`.
+        unsafe { IsWindowVisible(hwnd) != 0 }
+    }
+
+    pub fn is_minimized(hwnd: *mut c_void) -> bool {
+        // SAFETY: `hwnd` veio da enumeração do `windows-capture`.
+        unsafe { IsIconic(hwnd) != 0 }
+    }
+
+    pub fn ex_style(hwnd: *mut c_void) -> i32 {
+        // SAFETY: `hwnd` veio da enumeração do `windows-capture`.
+        unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) }
+    }
+
+    /// Janelas "cloaked" estão vivas para o Win32 mas escondidas pelo DWM
+    /// (outra área de trabalho virtual, app UWP suspenso, etc.).
+    pub fn is_cloaked(hwnd: *mut c_void) -> bool {
+        let mut cloaked: u32 = 0;
+        // SAFETY: `hwnd` veio da enumeração do `windows-capture` e o ponteiro
+        // de saída aponta para um `u32` válido.
+        let hresult = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+
+        // Se o DWM não responder (composição desligada), não escondemos a janela.
+        hresult >= 0 && cloaked != 0
+    }
+}
+
+/// A janela está na tela agora?
+///
+/// O `Window::enumerate` devolve todas as janelas de nível superior, inclusive
+/// de processos em segundo plano: minimizadas, ocultas, de outra área de
+/// trabalho virtual e janelas-ferramenta. Só interessam as que o usuário vê.
+fn is_active_window(hwnd: *mut c_void) -> bool {
+    if !win32::is_visible(hwnd) || win32::is_minimized(hwnd) {
+        return false;
+    }
+
+    if win32::ex_style(hwnd) & win32::WS_EX_TOOLWINDOW != 0 {
+        return false;
+    }
+
+    !win32::is_cloaked(hwnd)
 }
 
 struct HandlerFlags {
@@ -53,6 +147,10 @@ struct WindowsHandler {
     emitted: u64,
     /// Buffer reaproveitado para remover o padding das linhas.
     scratch: Vec<u8>,
+    /// Último frame na geometria da sessão, base das duplicações.
+    last: Vec<u8>,
+    /// Quando o último frame foi de fato enviado ao sink.
+    last_push: Instant,
 }
 
 impl GraphicsCaptureApiHandler for WindowsHandler {
@@ -70,6 +168,8 @@ impl GraphicsCaptureApiHandler for WindowsHandler {
             started: Instant::now(),
             emitted: 0,
             scratch: Vec::new(),
+            last: Vec::new(),
+            last_push: Instant::now(),
         })
     }
 
@@ -78,17 +178,17 @@ impl GraphicsCaptureApiHandler for WindowsHandler {
         frame: &mut WgcFrame<'_>,
         _control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
-        let (width, height) = (frame.width(), frame.height());
-        if width != self.width || height != self.height {
+        let (src_w, src_h) = (frame.width(), frame.height());
+        if src_w == 0 || src_h == 0 {
             return Err(WindowsCaptureError::Geometry {
                 expected_w: self.width,
                 expected_h: self.height,
-                actual_w: width,
-                actual_h: height,
+                actual_w: src_w,
+                actual_h: src_h,
             });
         }
 
-        let tight = Frame::frame_bytes(width, height);
+        let src_bytes = Frame::frame_bytes(src_w, src_h);
         let buffer = frame
             .buffer()
             .map_err(|err| WindowsCaptureError::Frame(err.to_string()))?;
@@ -98,21 +198,17 @@ impl GraphicsCaptureApiHandler for WindowsHandler {
         let mut scratch = std::mem::take(&mut self.scratch);
         let result = {
             let data = buffer.as_nopadding_buffer(&mut scratch);
-            if data.len() < tight {
+            if data.len() < src_bytes {
                 Err(WindowsCaptureError::Frame(format!(
-                    "buffer curto: {} bytes, esperado {tight}",
+                    "buffer curto: {} bytes, esperado {src_bytes}",
                     data.len()
                 )))
             } else {
+                self.store(&data[..src_bytes], src_w, src_h);
+
                 let emit = self.frames_to_emit();
                 for _ in 0..emit {
-                    let mut buf = self.sink.acquire();
-                    buf.resize(tight, 0);
-                    buf.copy_from_slice(&data[..tight]);
-
-                    let pts = self.interval.mul_f64(self.emitted as f64);
-                    self.emitted += 1;
-                    self.sink.push(Frame::new(width, height, pts, buf));
+                    self.emit_last();
                 }
                 Ok(())
             }
@@ -124,6 +220,52 @@ impl GraphicsCaptureApiHandler for WindowsHandler {
 }
 
 impl WindowsHandler {
+    /// Guarda o frame na geometria fixa da sessão (reamostrando se a janela
+    /// mudou de tamanho).
+    fn store(&mut self, data: &[u8], src_w: u32, src_h: u32) {
+        let dst_bytes = Frame::frame_bytes(self.width, self.height);
+        if self.last.len() < dst_bytes {
+            self.last.resize(dst_bytes, 0);
+        }
+
+        if src_w == self.width && src_h == self.height {
+            self.last[..dst_bytes].copy_from_slice(&data[..dst_bytes]);
+        } else {
+            // Janela redimensionada: o pipeline tem geometria fixa.
+            resample_bgra(src_w, src_h, data, self.width, self.height, &mut self.last[..dst_bytes]);
+        }
+    }
+
+    /// Envia o último frame guardado, avançando a linha do tempo.
+    fn emit_last(&mut self) {
+        let bytes = Frame::frame_bytes(self.width, self.height);
+        if self.last.len() < bytes {
+            return;
+        }
+
+        let mut buf = self.sink.acquire();
+        buf.resize(bytes, 0);
+        buf.copy_from_slice(&self.last[..bytes]);
+
+        let pts = self.interval.mul_f64(self.emitted as f64);
+        self.emitted += 1;
+        self.last_push = Instant::now();
+        self.sink.push(Frame::new(self.width, self.height, pts, buf));
+    }
+
+    /// Chamado pelo `Pacer`: se a fonte não entregou nada no último intervalo,
+    /// repete o frame atual para o vídeo continuar em tempo real.
+    fn tick(&mut self) {
+        if self.emitted == 0 || self.last.is_empty() {
+            return;
+        }
+        if self.last_push.elapsed() < self.interval.mul_f64(0.9) {
+            return;
+        }
+
+        self.emit_last();
+    }
+
     /// Quantos frames emitir nesta chegada: 1 normalmente; até
     /// `MAX_CATCHUP_FRAMES` quando a tela ficou parada e o WGC só entregou um
     /// frame novo depois de um intervalo maior.
@@ -143,15 +285,112 @@ impl WindowsHandler {
     }
 }
 
+/// Cria o `Pacer` ligado ao handler da sessão.
+fn spawn_pacer(
+    control: &CaptureControl<WindowsHandler, WindowsCaptureError>,
+    fps: u32,
+) -> Pacer {
+    let callback = control.callback();
+    Pacer::spawn(
+        move || {
+            let mut handler = callback.lock();
+            handler.tick();
+        },
+        fps,
+    )
+}
+
+/// Thread que garante cadência constante mesmo com a fonte parada.
+struct Pacer {
+    halt: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Pacer {
+    /// `tick` roda a cada intervalo enquanto a sessão estiver ativa.
+    fn spawn(mut tick: impl FnMut() + Send + 'static, fps: u32) -> Self {
+        let halt = Arc::new(AtomicBool::new(false));
+        let flag = halt.clone();
+        let interval = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
+
+        let thread = std::thread::Builder::new()
+            .name("deskrec-pacer".into())
+            .spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    std::thread::sleep(interval);
+                    if flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+
+                    tick();
+                }
+            })
+            .ok();
+
+        Self { halt, thread }
+    }
+
+    fn stop(mut self) {
+        self.halt.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 pub struct WindowsCapturer {
     control: Option<CaptureControl<WindowsHandler, WindowsCaptureError>>,
+    pacer: Option<Pacer>,
 }
 
 impl WindowsCapturer {
     pub fn new() -> Result<Self> {
         // Falha cedo se o ambiente não tiver WGC disponível.
         Monitor::enumerate().context("Windows.Graphics.Capture indisponível")?;
-        Ok(Self { control: None })
+        Ok(Self {
+            control: None,
+            pacer: None,
+        })
+    }
+
+    fn begin<T>(
+        &mut self,
+        item: T,
+        width: u32,
+        height: u32,
+        fps: u32,
+        sink: Box<dyn FrameSink>,
+    ) -> Result<()>
+    where
+        T: TryInto<windows_capture::settings::GraphicsCaptureItemType> + Send + 'static,
+    {
+        anyhow::ensure!(width > 0 && height > 0, "geometria inválida: {width}x{height}");
+
+        let settings = Settings::new(
+            item,
+            CursorCaptureSettings::Default,
+            DrawBorderSettings::Default,
+            SecondaryWindowSettings::Default,
+            MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(1.0 / fps as f64)),
+            DirtyRegionSettings::Default,
+            ColorFormat::Bgra8,
+            HandlerFlags { width, height, fps, sink },
+        );
+
+        let control = WindowsHandler::start_free_threaded(settings)
+            .map_err(|err| anyhow!("falha ao iniciar a captura: {err}"))?;
+
+        self.pacer = Some(spawn_pacer(&control, fps));
+        self.control = Some(control);
+        log::info!("captura iniciada ({width}x{height} @ {fps} fps)");
+
+        Ok(())
+    }
+
+    fn halt(&mut self) {
+        if let Some(pacer) = self.pacer.take() {
+            pacer.stop();
+        }
     }
 }
 
@@ -189,46 +428,111 @@ impl ScreenCapturer for WindowsCapturer {
         Ok(displays)
     }
 
-    fn start(&mut self, target: DisplayId, fps: u32, sink: Box<dyn FrameSink>) -> Result<()> {
+    fn windows(&mut self) -> Result<Vec<WindowInfo>> {
+        let windows = Window::enumerate().context("falha ao enumerar janelas")?;
+        let mut list = Vec::with_capacity(windows.len());
+
+        for window in windows {
+            if !window.is_valid() {
+                continue;
+            }
+
+            // Fora do palco (oculta, minimizada, outra área de trabalho): o
+            // processo está em segundo plano e não entra na lista.
+            if !is_active_window(window.as_raw_hwnd()) {
+                continue;
+            }
+
+            let title = window.title().unwrap_or_default();
+            if title.trim().is_empty() {
+                continue;
+            }
+
+            let (Ok(width), Ok(height)) = (window.width(), window.height()) else {
+                continue;
+            };
+            if width <= 0 || height <= 0 {
+                continue;
+            }
+
+            list.push(WindowInfo {
+                id: WindowId(window.as_raw_hwnd() as usize as u64),
+                title,
+                app: window.process_name().unwrap_or_default(),
+                width: width as u32,
+                height: height as u32,
+            });
+        }
+
+        list.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+
+        Ok(list)
+    }
+
+    fn start(&mut self, target: CaptureTarget, fps: u32, sink: Box<dyn FrameSink>) -> Result<()> {
         anyhow::ensure!(self.control.is_none(), "já existe uma captura em andamento");
         anyhow::ensure!(fps > 0, "fps inválido: 0");
 
-        let index = target.0 as usize;
-        let monitors = Monitor::enumerate().context("falha ao enumerar monitores")?;
-        let monitor = monitors
-            .into_iter()
-            .nth(index)
-            .ok_or_else(|| anyhow!("monitor {index} não existe mais"))?;
+        match target {
+            CaptureTarget::Display(target) => {
+                let index = target.0 as usize;
+                let monitors = Monitor::enumerate().context("falha ao enumerar monitores")?;
+                let monitor = monitors
+                    .into_iter()
+                    .nth(index)
+                    .ok_or_else(|| anyhow!("monitor {index} não existe mais"))?;
 
-        let width = monitor.width().context("largura do monitor")?;
-        let height = monitor.height().context("altura do monitor")?;
-        anyhow::ensure!(
-            width > 0 && height > 0,
-            "monitor {index} com geometria inválida: {width}x{height}"
-        );
+                let width = monitor.width().context("largura do monitor")?;
+                let height = monitor.height().context("altura do monitor")?;
 
-        // BGRA é o formato nativo do WGC/D3D11; o encoder já o aceita direto.
-        let settings = Settings::new(
-            monitor,
-            CursorCaptureSettings::Default,
-            DrawBorderSettings::Default,
-            SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(1.0 / fps as f64)),
-            DirtyRegionSettings::Default,
-            ColorFormat::Bgra8,
-            HandlerFlags { width, height, fps, sink },
-        );
+                // BGRA é o formato nativo do WGC/D3D11; o encoder já o aceita direto.
+                self.begin(monitor, width, height, fps, sink)
+                    .with_context(|| format!("monitor {index}"))?;
+            }
 
-        let control = WindowsHandler::start_free_threaded(settings)
-            .map_err(|err| anyhow!("falha ao iniciar a captura: {err}"))?;
+            CaptureTarget::Window(target) => {
+                let window = Window::from_raw_hwnd(target.0 as usize as *mut c_void);
+                anyhow::ensure!(
+                    window.is_valid(),
+                    "a janela selecionada não está mais disponível"
+                );
 
-        self.control = Some(control);
-        log::info!("captura iniciada no monitor {index} ({width}x{height} @ {fps} fps)");
+                let width = window.width().unwrap_or(0).max(0) as u32;
+                let height = window.height().unwrap_or(0).max(0) as u32;
+                let title = window.title().unwrap_or_else(|_| "janela".to_string());
+
+                // Janelas são capturadas sem a borda amarela do sistema.
+                anyhow::ensure!(
+                    width > 0 && height > 0,
+                    "a janela selecionada está minimizada ou sem área visível"
+                );
+
+                let settings = Settings::new(
+                    window,
+                    CursorCaptureSettings::Default,
+                    DrawBorderSettings::WithoutBorder,
+                    SecondaryWindowSettings::Default,
+                    MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(1.0 / fps as f64)),
+                    DirtyRegionSettings::Default,
+                    ColorFormat::Bgra8,
+                    HandlerFlags { width, height, fps, sink },
+                );
+
+                let control = WindowsHandler::start_free_threaded(settings)
+                    .map_err(|err| anyhow!("falha ao iniciar a captura: {err}"))?;
+
+                self.pacer = Some(spawn_pacer(&control, fps));
+                self.control = Some(control);
+                log::info!("captura iniciada na janela \"{title}\" ({width}x{height} @ {fps} fps)");
+            }
+        }
 
         Ok(())
     }
 
     fn stop(&mut self) -> Result<()> {
+        self.halt();
+
         let Some(control) = self.control.take() else {
             return Ok(());
         };
@@ -248,6 +552,7 @@ impl ScreenCapturer for WindowsCapturer {
 
 impl Drop for WindowsCapturer {
     fn drop(&mut self) {
+        self.halt();
         if let Some(control) = self.control.take() {
             let _ = control.stop();
         }

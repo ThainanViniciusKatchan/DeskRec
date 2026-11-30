@@ -16,6 +16,19 @@ use crate::audio::AudioSource;
 use crate::config;
 use crate::encoder::{Container, VideoCodec};
 
+/// O que a fonte de vídeo da gravação grava.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureSource {
+    /// Um monitor inteiro ("tela toda").
+    #[default]
+    Screen,
+    /// Uma janela específica.
+    Window,
+    /// Uma câmera (webcam).
+    Camera,
+}
+
 /// Preferências que sobrevivem entre execuções.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -27,6 +40,15 @@ pub struct AppSettings {
     /// Nome do monitor usado por último (índice muda quando um monitor é
     /// desconectado, o nome não).
     pub monitor: Option<String>,
+    /// Tipo de fonte de vídeo usado por último.
+    #[serde(default)]
+    pub source: CaptureSource,
+    /// Título da janela usada por último.
+    #[serde(default)]
+    pub window: Option<String>,
+    /// Nome da câmera usada por último.
+    #[serde(default)]
+    pub camera: Option<String>,
     #[serde(default)]
     pub audio_source: AudioSource,
     /// Nome do dispositivo de microfone (índice muda entre execuções).
@@ -69,6 +91,9 @@ impl Default for AppSettings {
             codec: VideoCodec::H264,
             container: Container::Mkv,
             monitor: None,
+            source: CaptureSource::Screen,
+            window: None,
+            camera: None,
             audio_source: AudioSource::Off,
             audio_mic: None,
             audio_system: None,
@@ -163,6 +188,9 @@ mod tests {
             codec: VideoCodec::H265,
             container: Container::Mp4,
             monitor: Some("G27FC A".to_string()),
+            source: CaptureSource::Window,
+            window: Some("Documento — Bloco de Notas".to_string()),
+            camera: Some("ACER HD User Facing".to_string()),
             audio_source: AudioSource::Both,
             audio_mic: Some("Micrófone".to_string()),
             audio_system: Some("Alto-falantes".to_string()),
