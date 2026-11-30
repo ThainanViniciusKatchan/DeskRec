@@ -23,7 +23,7 @@ const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const STDIN_BUFFER: usize = 1 << 20; // 1 MiB
 
 /// Permite apontar para um binário específico sem depender do PATH.
-fn ffmpeg_bin() -> String {
+pub fn ffmpeg_bin() -> String {
     std::env::var("DESKREC_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string())
 }
 

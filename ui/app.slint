@@ -34,8 +34,8 @@ component Chip inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: "DeskRec — Gravador de tela";
-    width: 640px;
-    height: 620px;
+    width: 660px;
+    height: 780px;
     background: #17181a;
     default-font-size: 14px;
 
@@ -44,6 +44,10 @@ export component AppWindow inherits Window {
     in-out property <int> fps: 30;
     in-out property <int> codec: 0;      // 0 = H.264, 1 = H.265
     in-out property <int> container: 0;  // 0 = MKV, 1 = MP4
+    in-out property <int> audio-source: 0; // 0 = desligado, 1 = microfone, 2 = sistema
+    in-out property <[string]> audio-devices: [];
+    in-out property <int> selected-audio: 0;
+    in-out property <bool> audio-separate: true;
     in-out property <string> output-dir: "";
     in-out property <string> elapsed-text: "00:00:00";
     in-out property <bool> recording: false;
@@ -55,6 +59,7 @@ export component AppWindow inherits Window {
     callback stop-clicked();
     callback browse-clicked();
     callback settings-changed();
+    callback audio-source-changed();
 
     VerticalLayout {
         padding: 18px;
@@ -136,6 +141,109 @@ export component AppWindow inherits Window {
                     TouchArea {
                         enabled: !root.recording;
                         clicked => { root.selected-monitor = index; root.settings-changed(); }
+                    }
+                }
+            }
+        }
+
+        // ---------- áudio ----------
+        HorizontalLayout {
+            height: 32px;
+            spacing: 8px;
+
+            Text {
+                text: "Áudio";
+                color: #9aa0a6;
+                font-size: 12px;
+                width: 64px;
+                vertical-alignment: center;
+            }
+
+            Chip {
+                label: "Nenhum";
+                width: 72px;
+                active: root.audio-source == 0;
+                interactive: !root.recording;
+                clicked => { root.audio-source = 0; root.audio-source-changed(); }
+            }
+            Chip {
+                label: "Microfone";
+                width: 90px;
+                active: root.audio-source == 1;
+                interactive: !root.recording;
+                clicked => { root.audio-source = 1; root.audio-source-changed(); }
+            }
+            Chip {
+                label: "Sistema";
+                width: 78px;
+                active: root.audio-source == 2;
+                interactive: !root.recording;
+                clicked => { root.audio-source = 2; root.audio-source-changed(); }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            Chip {
+                label: "Separada";
+                width: 84px;
+                active: root.audio-separate;
+                interactive: !root.recording && root.audio-source > 0;
+                clicked => { root.audio-separate = true; root.settings-changed(); }
+            }
+            Chip {
+                label: "Junto";
+                width: 66px;
+                active: !root.audio-separate;
+                interactive: !root.recording && root.audio-source > 0;
+                clicked => { root.audio-separate = false; root.settings-changed(); }
+            }
+        }
+
+        if root.audio-source > 0 : Rectangle {
+            min-height: 40px;
+            vertical-stretch: 1;
+            border-radius: 6px;
+            background: #1f2124;
+            border-width: 1px;
+            border-color: #2c2f34;
+            clip: true;
+
+            VerticalLayout {
+                padding: 6px;
+                spacing: 4px;
+
+                if root.audio-devices.length == 0 : Text {
+                    text: "Nenhum dispositivo de áudio encontrado.";
+                    color: #7c828a;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                for device[index] in root.audio-devices : Rectangle {
+                    height: 32px;
+                    border-radius: 5px;
+                    background: root.selected-audio == index ? #26384a : #00000000;
+                    border-width: 1px;
+                    border-color: root.selected-audio == index ? #3f6f9e : #00000000;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+
+                        Text {
+                            text: device;
+                            color: #e4e7ea;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                    }
+
+                    TouchArea {
+                        enabled: !root.recording;
+                        clicked => { root.selected-audio = index; root.settings-changed(); }
                     }
                 }
             }

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::audio::AudioSource;
 use crate::config;
 use crate::encoder::{Container, VideoCodec};
 
@@ -26,6 +27,17 @@ pub struct AppSettings {
     /// Nome do monitor usado por último (índice muda quando um monitor é
     /// desconectado, o nome não).
     pub monitor: Option<String>,
+    #[serde(default)]
+    pub audio_source: AudioSource,
+    #[serde(default)]
+    pub audio_device: Option<String>,
+    /// `true` = arquivo de áudio separado; `false` = juntar no vídeo ao parar.
+    #[serde(default = "default_audio_separate")]
+    pub audio_separate: bool,
+}
+
+fn default_audio_separate() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -36,6 +48,9 @@ impl Default for AppSettings {
             codec: VideoCodec::H264,
             container: Container::Mkv,
             monitor: None,
+            audio_source: AudioSource::Off,
+            audio_device: None,
+            audio_separate: true,
         }
     }
 }
@@ -120,6 +135,9 @@ mod tests {
             codec: VideoCodec::H265,
             container: Container::Mp4,
             monitor: Some("G27FC A".to_string()),
+            audio_source: AudioSource::System,
+            audio_device: Some("Alto-falantes".to_string()),
+            audio_separate: false,
         };
 
         settings.save_to(&path).expect("salvar");

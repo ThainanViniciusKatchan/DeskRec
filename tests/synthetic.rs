@@ -7,6 +7,7 @@
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use deskrec::audio;
 use deskrec::encoder::{Container, PixelFormat, VideoCodec};
 use deskrec::pipeline::{Frame, RecordingConfig, start};
 
@@ -219,6 +220,57 @@ fn mp4_with_h265_produces_hevc_file() {
     assert!(probe.contains("codec_name=hevc"), "codec inesperado:\n{probe}");
     assert!(probe.contains("width=320"), "arquivo inválido:\n{probe}");
     assert!(probe.contains("height=240"), "arquivo inválido:\n{probe}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn mux_combines_video_and_audio() {
+    if !tools_present() {
+        return;
+    }
+
+    let dir = temp_dir("mux");
+    std::fs::create_dir_all(&dir).unwrap();
+    let video = dir.join("mux.mkv");
+    let audio_file = dir.join("mux.m4a");
+
+    // Vídeo sintético curto.
+    let handle = start(RecordingConfig::new(&video, WIDTH, HEIGHT, FPS, PixelFormat::Bgra8))
+        .expect("pipeline não iniciou");
+    for i in 0..FPS {
+        let mut data = handle.acquire();
+        paint(&mut data, i);
+        let pts = Duration::from_millis(u64::from(i) * 1000 / u64::from(FPS));
+        handle.push(Frame::new(WIDTH, HEIGHT, pts, data));
+    }
+    handle.finish().expect("pipeline não finalizou");
+
+    // Áudio sintético (senoide de 1 s), sem depender de dispositivo de som.
+    let sine = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+        .args(["-c:a", "aac", "-b:a", "128k"])
+        .arg(&audio_file)
+        .status()
+        .expect("ffmpeg não executou");
+    assert!(sine.success(), "falha ao gerar o áudio de teste");
+
+    let bytes = audio::mux_into_video(&video, &audio_file, Container::Mkv)
+        .expect("mux falhou");
+    assert!(bytes > 1_000, "arquivo final pequeno demais: {bytes} bytes");
+    assert!(!audio_file.exists(), "o .m4a deveria ter sido removido após o mux");
+
+    let probe = Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "default=nw=1"])
+        .arg(&video)
+        .output()
+        .expect("ffprobe não executou");
+    let text = String::from_utf8_lossy(&probe.stdout).to_string();
+    eprintln!("{text}");
+
+    assert!(text.contains("codec_name=h264"), "vídeo ausente:\n{text}");
+    assert!(text.contains("codec_name=aac"), "áudio ausente:\n{text}");
 
     std::fs::remove_dir_all(&dir).ok();
 }
