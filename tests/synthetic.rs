@@ -3,13 +3,16 @@
 //! Estes testes exigem `ffmpeg` e `ffprobe` no PATH; se faltarem, são ignorados
 //! (com aviso) em vez de falhar, porque o FFmpeg é dependência de runtime.
 //! Os arquivos são criados na pasta temporária do sistema e apagados no fim.
+//!
+//! O contrato medido aqui é o do arquivo final: a **duração** precisa bater com
+//! o relógio da sessão, não com a quantidade de frames que chegaram ao encoder.
 
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use deskrec::audio;
 use deskrec::encoder::{Container, PixelFormat, VideoCodec};
-use deskrec::pipeline::{Frame, RecordingConfig, start};
+use deskrec::pipeline::{Frame, RecordingConfig, RecordingHandle, start};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 240;
@@ -41,7 +44,7 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
 fn paint(data: &mut [u8], frame_index: u32) {
     let bar_start = (frame_index * 4) % WIDTH;
 
-    for (index, px) in data.chunks_exact_mut(4).enumerate() {
+    for (index, px) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let x = (index % WIDTH as usize) as u32;
         let y = (index / WIDTH as usize) as u32;
 
@@ -49,6 +52,26 @@ fn paint(data: &mut [u8], frame_index: u32) {
         px[1] = (y * 255 / HEIGHT) as u8; // G
         px[2] = if x >= bar_start { 220 } else { 24 }; // R
         px[3] = 255; // A
+    }
+}
+
+/// Espera o instante `index / FPS` desde `begin` (cadência real de captura).
+fn wait_until(begin: Instant, index: u32) {
+    let due = Duration::from_millis(u64::from(index) * 1000 / u64::from(FPS));
+    while begin.elapsed() < due {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Empurra `count` frames na cadência de `FPS`, como a captura real entrega.
+fn push_paced(handle: &RecordingHandle, count: u32) {
+    let begin = Instant::now();
+
+    for i in 0..count {
+        let mut data = handle.acquire();
+        paint(&mut data, i);
+        wait_until(begin, i);
+        handle.push(Frame::new(WIDTH, HEIGHT, Duration::ZERO, data));
     }
 }
 
@@ -86,6 +109,33 @@ fn ffprobe_video(path: &std::path::Path) -> String {
     String::from_utf8_lossy(&output.stdout).to_string()
 }
 
+/// Duração do arquivo em segundos (`format=duration`).
+fn ffprobe_duration(path: &std::path::Path) -> f64 {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(path)
+        .output()
+        .expect("ffprobe não executou");
+
+    assert!(
+        output.status.success(),
+        "ffprobe falhou: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("duração inválida")
+}
+
 #[test]
 fn synthetic_frames_produce_valid_mkv() {
     if !tools_present() {
@@ -102,32 +152,42 @@ fn synthetic_frames_produce_valid_mkv() {
     config.queue_capacity = FPS as usize;
 
     let handle = start(config).expect("pipeline não iniciou");
-    let begin = std::time::Instant::now();
+    let begin = Instant::now();
 
     for i in 0..frames {
         let mut data = handle.acquire();
         paint(&mut data, i);
-        let pts = Duration::from_millis(u64::from(i) * 1000 / u64::from(FPS));
+        wait_until(begin, i);
 
-        // Cadência real de captura: 30 fps, não uma rajada.
-        let due = Duration::from_millis(u64::from(i) * 1000 / u64::from(FPS));
-        while begin.elapsed() < due {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-
-        assert!(handle.push(Frame::new(WIDTH, HEIGHT, pts, data)), "frame {i} recusado");
+        assert!(
+            handle.push(Frame::new(WIDTH, HEIGHT, Duration::ZERO, data)),
+            "frame {i} recusado"
+        );
     }
 
     let summary = handle.finish().expect("pipeline não finalizou");
 
-    assert_eq!(summary.encoder.frames_written, u64::from(frames));
+    // A linha do tempo é o relógio: pequenas variações de agendamento podem
+    // acrescentar (ou omitir) um frame, nunca segundos.
+    assert!(
+        summary.encoder.frames_written.abs_diff(u64::from(frames)) <= 2,
+        "frames escritos divergentes: {} para {frames} capturados",
+        summary.encoder.frames_written
+    );
     assert_eq!(summary.frames_dropped, 0);
-    assert!(summary.encoder.bytes > 1_000, "arquivo pequeno demais: {} bytes", summary.encoder.bytes);
+    assert!(
+        summary.encoder.bytes > 1_000,
+        "arquivo pequeno demais: {} bytes",
+        summary.encoder.bytes
+    );
     assert_eq!(summary.encoder.output, output);
 
     let probe = ffprobe_video(&output);
     for expected in ["codec_name=h264", "width=320", "height=240"] {
-        assert!(probe.contains(expected), "esperado `{expected}` em:\n{probe}");
+        assert!(
+            probe.contains(expected),
+            "esperado `{expected}` em:\n{probe}"
+        );
     }
 
     let count: u64 = probe
@@ -137,13 +197,22 @@ fn synthetic_frames_produce_valid_mkv() {
         .trim()
         .parse()
         .expect("nb_read_frames inválido");
-    assert_eq!(count, u64::from(frames), "contagem de frames divergente");
+    assert!(
+        count.abs_diff(u64::from(frames)) <= 2,
+        "contagem de frames divergente: {count}"
+    );
+
+    let duration = ffprobe_duration(&output);
+    assert!(
+        (duration - 2.0).abs() < 0.15,
+        "duração {duration}s não corresponde aos 2 s gravados"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn backpressure_accounts_for_every_frame() {
+fn backpressure_keeps_the_file_in_real_time() {
     if !tools_present() {
         return;
     }
@@ -156,30 +225,64 @@ fn backpressure_accounts_for_every_frame() {
     config.queue_capacity = 1; // força o caminho de descarte
 
     let handle = start(config).expect("pipeline não iniciou");
-    let total = 90u32;
-
-    for i in 0..total {
-        let mut data = handle.acquire();
-        paint(&mut data, i);
-        let pts = Duration::from_millis(u64::from(i) * 1000 / u64::from(FPS));
-        handle.push(Frame::new(WIDTH, HEIGHT, pts, data));
-    }
-
     let stats = handle.stats();
+    let total = FPS * 2;
+
+    push_paced(&handle, total);
+
     let summary = handle.finish().expect("pipeline não finalizou");
 
-    assert_eq!(
-        summary.encoder.frames_written + summary.frames_dropped,
-        u64::from(total),
-        "todo frame precisa ser escrito ou contabilizado como descarte"
+    // Mesmo perdendo frames na fila, o arquivo dura o tempo real da sessão —
+    // é isso que impede o vídeo acelerado.
+    let duration = ffprobe_duration(&output);
+    assert!(
+        (duration - summary.duration.as_secs_f64()).abs() < 0.2,
+        "duração {duration}s não bate com {:?} de sessão",
+        summary.duration
     );
     assert_eq!(stats.written(), summary.encoder.frames_written);
     assert_eq!(stats.dropped(), summary.frames_dropped);
 
     // Mesmo com descarte, o .mkv precisa continuar válido.
     let probe = ffprobe_video(&output);
-    assert!(probe.contains("codec_name=h264"), "arquivo inválido:\n{probe}");
+    assert!(
+        probe.contains("codec_name=h264"),
+        "arquivo inválido:\n{probe}"
+    );
     assert!(probe.contains("width=320"), "arquivo inválido:\n{probe}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn static_tail_does_not_shorten_the_file() {
+    if !tools_present() {
+        return;
+    }
+
+    let dir = temp_dir("static-tail");
+    std::fs::create_dir_all(&dir).unwrap();
+    let output = dir.join("tail.mkv");
+
+    let mut config = RecordingConfig::new(&output, WIDTH, HEIGHT, FPS, PixelFormat::Bgra8);
+    config.queue_capacity = FPS as usize;
+
+    let handle = start(config).expect("pipeline não iniciou");
+
+    // 1 s de movimento...
+    push_paced(&handle, FPS);
+
+    // ...e 1 s com a tela parada, sem a captura entregar nada.
+    std::thread::sleep(Duration::from_secs(1));
+
+    let summary = handle.finish().expect("pipeline não finalizou");
+    assert_eq!(summary.frames_dropped, 0);
+
+    let duration = ffprobe_duration(&output);
+    assert!(
+        (duration - 2.0).abs() < 0.2,
+        "a cauda parada precisa entrar no arquivo (duração {duration}s)"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -199,25 +302,27 @@ fn mp4_with_h265_produces_hevc_file() {
     let output = dir.join("hevc.mp4");
 
     let mut config = RecordingConfig::new(&output, WIDTH, HEIGHT, FPS, PixelFormat::Bgra8);
-    assert_eq!(config.container, Container::Mp4, "contêiner deveria seguir a extensão");
+    assert_eq!(
+        config.container,
+        Container::Mp4,
+        "contêiner deveria seguir a extensão"
+    );
     config.codec = VideoCodec::H265;
+    config.queue_capacity = FPS as usize;
 
     let handle = start(config).expect("pipeline não iniciou");
     let total = FPS;
 
-    for i in 0..total {
-        let mut data = handle.acquire();
-        paint(&mut data, i);
-        let pts = Duration::from_millis(u64::from(i) * 1000 / u64::from(FPS));
-        handle.push(Frame::new(WIDTH, HEIGHT, pts, data));
-    }
+    push_paced(&handle, total);
 
     let summary = handle.finish().expect("pipeline não finalizou");
-    assert_eq!(summary.encoder.frames_written + summary.frames_dropped, u64::from(total));
     assert!(summary.encoder.frames_written >= 1);
 
     let probe = ffprobe_video(&output);
-    assert!(probe.contains("codec_name=hevc"), "codec inesperado:\n{probe}");
+    assert!(
+        probe.contains("codec_name=hevc"),
+        "codec inesperado:\n{probe}"
+    );
     assert!(probe.contains("width=320"), "arquivo inválido:\n{probe}");
     assert!(probe.contains("height=240"), "arquivo inválido:\n{probe}");
 
@@ -236,14 +341,15 @@ fn mux_combines_video_and_audio() {
     let audio_file = dir.join("mux.m4a");
 
     // Vídeo sintético curto.
-    let handle = start(RecordingConfig::new(&video, WIDTH, HEIGHT, FPS, PixelFormat::Bgra8))
-        .expect("pipeline não iniciou");
-    for i in 0..FPS {
-        let mut data = handle.acquire();
-        paint(&mut data, i);
-        let pts = Duration::from_millis(u64::from(i) * 1000 / u64::from(FPS));
-        handle.push(Frame::new(WIDTH, HEIGHT, pts, data));
-    }
+    let handle = start(RecordingConfig::new(
+        &video,
+        WIDTH,
+        HEIGHT,
+        FPS,
+        PixelFormat::Bgra8,
+    ))
+    .expect("pipeline não iniciou");
+    push_paced(&handle, FPS);
     handle.finish().expect("pipeline não finalizou");
 
     // Áudio sintético (senoide de 1 s), sem depender de dispositivo de som.
@@ -256,13 +362,23 @@ fn mux_combines_video_and_audio() {
         .expect("ffmpeg não executou");
     assert!(sine.success(), "falha ao gerar o áudio de teste");
 
-    let bytes = audio::mux_into_video(&video, &[audio_file.clone()], Container::Mkv)
+    let bytes = audio::mux_into_video(&video, std::slice::from_ref(&audio_file), Container::Mkv)
         .expect("mux falhou");
     assert!(bytes > 1_000, "arquivo final pequeno demais: {bytes} bytes");
-    assert!(!audio_file.exists(), "o .m4a deveria ter sido removido após o mux");
+    assert!(
+        !audio_file.exists(),
+        "o .m4a deveria ter sido removido após o mux"
+    );
 
     let probe = Command::new("ffprobe")
-        .args(["-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "default=nw=1"])
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name",
+            "-of",
+            "default=nw=1",
+        ])
         .arg(&video)
         .output()
         .expect("ffprobe não executou");
@@ -285,27 +401,36 @@ fn mux_mixes_two_audio_sources_into_one_track() {
     std::fs::create_dir_all(&dir).unwrap();
     let video = dir.join("duas.mkv");
 
-    let handle = start(RecordingConfig::new(&video, WIDTH, HEIGHT, FPS, PixelFormat::Bgra8))
-        .expect("pipeline não iniciou");
-    for i in 0..FPS {
-        let mut data = handle.acquire();
-        paint(&mut data, i);
-        let pts = Duration::from_millis(u64::from(i) * 1000 / u64::from(FPS));
-        handle.push(Frame::new(WIDTH, HEIGHT, pts, data));
-    }
+    let handle = start(RecordingConfig::new(
+        &video,
+        WIDTH,
+        HEIGHT,
+        FPS,
+        PixelFormat::Bgra8,
+    ))
+    .expect("pipeline não iniciou");
+    push_paced(&handle, FPS);
     handle.finish().expect("pipeline não finalizou");
 
     // Duas fontes: um tom agudo (microfone) e um grave (sistema).
     let mut tracks = Vec::new();
     for (tag, frequency) in [("mic", 880), ("sys", 220)] {
-        let path = audio::audio_path_for(&video, if tag == "mic" {
-            deskrec::audio::AudioRole::Microphone
-        } else {
-            deskrec::audio::AudioRole::System
-        });
+        let path = audio::audio_path_for(
+            &video,
+            if tag == "mic" {
+                deskrec::audio::AudioRole::Microphone
+            } else {
+                deskrec::audio::AudioRole::System
+            },
+        );
         let status = Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-y"])
-            .args(["-f", "lavfi", "-i", &format!("sine=frequency={frequency}:duration=1")])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency={frequency}:duration=1"),
+            ])
             .args(["-c:a", "aac", "-b:a", "128k"])
             .arg(&path)
             .status()
@@ -317,7 +442,11 @@ fn mux_mixes_two_audio_sources_into_one_track() {
     let bytes = audio::mux_into_video(&video, &tracks, Container::Mkv).expect("mux falhou");
     assert!(bytes > 1_000, "arquivo final pequeno demais: {bytes} bytes");
     for track in &tracks {
-        assert!(!track.exists(), "{} deveria ter sido removido", track.display());
+        assert!(
+            !track.exists(),
+            "{} deveria ter sido removido",
+            track.display()
+        );
     }
 
     let probe = Command::new("ffprobe")
@@ -360,24 +489,36 @@ fn without_dropping_every_frame_is_encoded() {
     config.drop_frames = false; // a captura espera o encoder
 
     let handle = start(config).expect("pipeline não iniciou");
-    let total = 30u32;
+    let total = FPS;
+    let begin = Instant::now();
 
     for i in 0..total {
         let mut data = handle.acquire();
         paint(&mut data, i);
-        let pts = Duration::from_millis(u64::from(i) * 1000 / u64::from(FPS));
+        wait_until(begin, i);
+
         assert!(
-            handle.push(Frame::new(WIDTH, HEIGHT, pts, data)),
+            handle.push(Frame::new(WIDTH, HEIGHT, Duration::ZERO, data)),
             "frame {i} não deveria ser descartado"
         );
     }
 
     let summary = handle.finish().expect("pipeline não finalizou");
-    assert_eq!(summary.frames_dropped, 0, "descarte desligado não perde frames");
-    assert_eq!(summary.encoder.frames_written, u64::from(total));
+    assert_eq!(
+        summary.frames_dropped, 0,
+        "descarte desligado não perde frames"
+    );
+    assert!(
+        summary.encoder.frames_written.abs_diff(u64::from(total)) <= 2,
+        "frames escritos divergentes: {}",
+        summary.encoder.frames_written
+    );
 
     let probe = ffprobe_video(&output);
-    assert!(probe.contains("codec_name=h264"), "arquivo inválido:\n{probe}");
+    assert!(
+        probe.contains("codec_name=h264"),
+        "arquivo inválido:\n{probe}"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -387,11 +528,17 @@ fn container_must_match_extension() {
     let dir = temp_dir("mismatch");
     std::fs::create_dir_all(&dir).unwrap();
 
-    let mut config = RecordingConfig::new(dir.join("sala.mkv"), WIDTH, HEIGHT, FPS, PixelFormat::Bgra8);
+    let mut config =
+        RecordingConfig::new(dir.join("sala.mkv"), WIDTH, HEIGHT, FPS, PixelFormat::Bgra8);
     config.container = Container::Mp4;
 
-    let error = start(config).err().expect("extensão .mkv com MP4 deveria falhar");
-    assert!(error.to_string().contains("não corresponde"), "erro inesperado: {error}");
+    let error = start(config)
+        .err()
+        .expect("extensão .mkv com MP4 deveria falhar");
+    assert!(
+        error.to_string().contains("não corresponde"),
+        "erro inesperado: {error}"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }

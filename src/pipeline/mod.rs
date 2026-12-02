@@ -5,12 +5,15 @@
 //!   contabilizado quando a fila está cheia (proteção de RAM);
 //! - os buffers dos frames voltam para a captura por um canal de reciclagem,
 //!   evitando alocar `w*h*4` bytes por frame;
+//! - a linha do tempo do arquivo segue o **relógio da sessão**, não a contagem
+//!   de frames: frames descartados viram repetição do último frame e frames
+//!   extras são ignorados, então o vídeo sai na duração real (sem acelerar);
 //! - `finish` fecha o canal, drena a fila, fecha o `stdin` do ffmpeg e espera o
 //!   processo terminar o `.mkv`;
 //! - se o handle for descartado sem `finish` (erro na UI, pânico), o `Drop`
 //!   fecha o canal e junta a thread mesmo assim.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
@@ -19,8 +22,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 
-use crate::capture::FrameSink;
 pub use crate::capture::Frame;
+use crate::capture::FrameSink;
 use crate::encoder::{
     Container, EncoderSummary, FfmpegWriter, FrameView, PixelFormat, VideoCodec, VideoSpec,
 };
@@ -44,7 +47,13 @@ pub struct RecordingConfig {
 }
 
 impl RecordingConfig {
-    pub fn new(output: impl Into<PathBuf>, width: u32, height: u32, fps: u32, format: PixelFormat) -> Self {
+    pub fn new(
+        output: impl Into<PathBuf>,
+        width: u32,
+        height: u32,
+        fps: u32,
+        format: PixelFormat,
+    ) -> Self {
         let output = output.into();
         // Contêiner segue a extensão do arquivo; H.264 como codec padrão.
         let container = output
@@ -92,6 +101,8 @@ pub struct PipelineSink {
     buffer_len: usize,
     /// `false` = espera a fila abrir em vez de descartar.
     drop_when_full: bool,
+    /// Origem da linha do tempo do arquivo (a mesma do `RecordingHandle`).
+    started: Instant,
     stats: Arc<PipelineStats>,
 }
 
@@ -105,10 +116,15 @@ impl PipelineSink {
         self.stats.clone()
     }
 
-    pub fn push_frame(&self, frame: Frame) -> bool {
+    pub fn push_frame(&self, mut frame: Frame) -> bool {
         let Some(tx) = self.frames.as_ref() else {
             return false;
         };
+
+        // A linha do tempo do arquivo é a da sessão, não a de cada backend: a
+        // fonte pode ser trocada no meio da gravação e cada captura reinicia o
+        // próprio `pts` em zero.
+        frame.pts = self.started.elapsed();
 
         if !self.drop_when_full {
             // Sem descarte: a captura para até o encoder abrir espaço. Se o
@@ -154,6 +170,9 @@ pub struct RecordingHandle {
     writer: Option<JoinHandle<Result<EncoderSummary>>>,
     output: PathBuf,
     started: Instant,
+    /// Duração da sessão (ms) no instante do fechamento. O encoder lê isso para
+    /// preencher a cauda com o último frame até o ponto em que o usuário parou.
+    end_ms: Arc<AtomicU64>,
 }
 
 impl RecordingHandle {
@@ -183,7 +202,7 @@ impl RecordingHandle {
     /// Drena a fila, encerra o encoder e devolve o resumo do arquivo.
     pub fn finish(mut self) -> Result<RecordingSummary> {
         let duration = self.started.elapsed();
-        self.sink.close();
+        self.close();
         self.join().map(|summary| RecordingSummary {
             encoder: summary,
             frames_dropped: self.sink.stats.dropped(),
@@ -194,12 +213,19 @@ impl RecordingHandle {
     /// Encerra a sessão descartando o arquivo (usado quando a captura não
     /// conseguiu começar, para não deixar um `.mkv` vazio na pasta).
     pub fn abort(mut self) -> Result<()> {
-        self.sink.close();
+        self.close();
         let result = self.join();
         if let Err(err) = std::fs::remove_file(&self.output) {
             log::warn!("não foi possível remover {}: {err}", self.output.display());
         }
         result.map(|_| ())
+    }
+
+    /// Marca o fim da sessão e fecha o canal de frames.
+    fn close(&mut self) {
+        self.end_ms
+            .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        self.sink.close();
     }
 
     fn join(&mut self) -> Result<EncoderSummary> {
@@ -216,7 +242,7 @@ impl RecordingHandle {
 
 impl Drop for RecordingHandle {
     fn drop(&mut self) {
-        self.sink.close();
+        self.close();
         if let Some(writer) = self.writer.take() {
             // Fecha o canal e garante que o ffmpeg finalize o arquivo.
             let _ = writer.join();
@@ -263,17 +289,41 @@ pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
     let (frame_tx, frame_rx) = bounded::<Frame>(capacity);
     let (recycle_tx, recycle_rx) = bounded::<Vec<u8>>(capacity);
 
+    let started = Instant::now();
     let stats = Arc::new(PipelineStats::default());
+    let end_ms = Arc::new(AtomicU64::new(0));
+
     let thread_stats = stats.clone();
+    let thread_end_ms = end_ms.clone();
     let buffer_len = Frame::frame_bytes(config.width, config.height);
+    let fps = config.fps;
 
     let handle = thread::Builder::new()
         .name("deskrec-encoder".into())
         .spawn(move || -> Result<EncoderSummary> {
+            let mut written: u64 = 0;
+            // Teto por iteração (2 s de frames): um salto grande de `pts` vira
+            // preenchimento aos poucos, não uma rajada de milhares de cópias.
+            let max_fill = u64::from(fps) * 2;
+            let mut last: Vec<u8> = Vec::new();
+
             while let Ok(frame) = frame_rx.recv() {
                 if frame.data.len() < buffer_len {
                     // Frame inválido do backend: contabilizado como descarte.
                     thread_stats.dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+
+                let fill = due_frames(frame.pts, fps)
+                    .saturating_sub(written)
+                    .min(max_fill);
+
+                if fill == 0 {
+                    // Chegou para um instante que já está no arquivo: a captura
+                    // do Windows emite pelo Pacer e pela chegada do frame no
+                    // mesmo intervalo, e o encoder pode estar à frente do
+                    // relógio. Duplicata não entra no vídeo.
+                    let _ = recycle_tx.try_send(frame.data);
                     continue;
                 }
 
@@ -285,13 +335,71 @@ pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
                     data: &frame.data,
                 };
 
-                writer.write_frame(&view).with_context(|| {
-                    format!("falha ao escrever o frame em {}", output_for_thread.display())
-                })?;
+                // O intervalo sem frames novos (tela parada, descarte da fila
+                // ou troca de fonte) vira repetição do último frame conhecido;
+                // o frame atual fecha o intervalo. Sem isso o tempo perdido
+                // desaparece do arquivo e o vídeo sai acelerado.
+                if fill > 1 && last.len() >= buffer_len {
+                    let previous = FrameView {
+                        width: spec.width,
+                        height: spec.height,
+                        stride: spec.row_bytes(),
+                        format: spec.format,
+                        data: &last,
+                    };
 
-                thread_stats.written.fetch_add(1, Ordering::Relaxed);
+                    write_repeated(
+                        &mut writer,
+                        &previous,
+                        fill - 1,
+                        &mut written,
+                        &thread_stats,
+                        &output_for_thread,
+                    )?;
+                }
+
+                write_repeated(
+                    &mut writer,
+                    &view,
+                    1,
+                    &mut written,
+                    &thread_stats,
+                    &output_for_thread,
+                )?;
+
+                if last.len() < buffer_len {
+                    last.resize(buffer_len, 0);
+                }
+                last.copy_from_slice(&frame.data[..buffer_len]);
+
                 // Devolve o buffer para a captura reaproveitar (ignora se cheio).
                 let _ = recycle_tx.try_send(frame.data);
+            }
+
+            // Cauda: do último frame até o instante em que a sessão foi
+            // encerrada, senão uma tela parada no fim encurta o arquivo.
+            if last.len() >= buffer_len {
+                let session = Duration::from_millis(thread_end_ms.load(Ordering::Relaxed));
+                let tail = due_frames(session, fps).saturating_sub(written);
+
+                if tail > 0 {
+                    let previous = FrameView {
+                        width: spec.width,
+                        height: spec.height,
+                        stride: spec.row_bytes(),
+                        format: spec.format,
+                        data: &last,
+                    };
+
+                    write_repeated(
+                        &mut writer,
+                        &previous,
+                        tail,
+                        &mut written,
+                        &thread_stats,
+                        &output_for_thread,
+                    )?;
+                }
             }
 
             writer.finish()
@@ -304,10 +412,80 @@ pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
             recycled: recycle_rx,
             buffer_len,
             drop_when_full: config.drop_frames,
+            started,
             stats,
         },
         writer: Some(handle),
         output,
-        started: Instant::now(),
+        started,
+        end_ms,
     })
+}
+
+/// Quantos frames o arquivo deve ter quando a sessão completa `pts`.
+///
+/// O ffmpeg recebe `rawvideo` por um pipe, que não carrega timestamp: a única
+/// forma de a duração bater com o relógio é entregar exatamente `fps` frames
+/// por segundo de sessão.
+fn due_frames(pts: Duration, fps: u32) -> u64 {
+    let fps = f64::from(fps.max(1));
+    (pts.as_secs_f64() * fps).round().max(0.0) as u64 + 1
+}
+
+/// Escreve o mesmo frame `copies` vezes, mantendo os contadores em dia.
+fn write_repeated(
+    writer: &mut FfmpegWriter,
+    view: &FrameView<'_>,
+    copies: u64,
+    written: &mut u64,
+    stats: &PipelineStats,
+    output: &Path,
+) -> Result<()> {
+    for _ in 0..copies {
+        writer
+            .write_frame(view)
+            .with_context(|| format!("falha ao escrever o frame em {}", output.display()))?;
+
+        *written += 1;
+        stats.written.fetch_add(1, Ordering::Relaxed);
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::due_frames;
+    use std::time::Duration;
+
+    #[test]
+    fn first_frame_starts_the_timeline() {
+        assert_eq!(due_frames(Duration::ZERO, 30), 1);
+    }
+
+    #[test]
+    fn one_second_matches_fps_worth_of_frames() {
+        assert_eq!(due_frames(Duration::from_secs(1), 30), 31);
+        assert_eq!(due_frames(Duration::from_millis(500), 30), 16);
+        assert_eq!(due_frames(Duration::from_millis(500), 60), 31);
+    }
+
+    #[test]
+    fn a_gap_fills_the_frames_that_were_lost() {
+        // Duas atualizações: a primeira no instante 0 e a seguinte em 100 ms
+        // (três frames de 30 fps). O intervalo precisa ser preenchido.
+        assert_eq!(due_frames(Duration::ZERO, 30), 1);
+        assert_eq!(
+            due_frames(Duration::from_millis(100), 30).saturating_sub(1),
+            3
+        );
+    }
+
+    #[test]
+    fn duplicate_frames_do_not_advance_the_timeline() {
+        // Pacer + chegada no mesmo intervalo: os dois caem no mesmo instante.
+        let pts = Duration::from_millis(100);
+        assert_eq!(due_frames(pts, 30), due_frames(pts, 30));
+        assert_eq!(due_frames(pts, 30).saturating_sub(4), 0);
+    }
 }
