@@ -42,7 +42,8 @@ pub struct RecordingConfig {
     /// `false` = bloqueia a captura até o encoder alcançar: nada é perdido,
     /// mas a taxa real de captura cai se a máquina não acompanhar.
     pub drop_frames: bool,
-    /// Tamanho da fila captura → encoder. Padrão: `fps/2`, entre 2 e 3 frames.
+    /// Tamanho da fila captura → encoder. Padrão: dimensionado pela memória
+    /// (~128 MiB), entre 3 e 12 frames, para absorver o jitter do encoder.
     pub queue_capacity: usize,
 }
 
@@ -62,6 +63,9 @@ impl RecordingConfig {
             .and_then(Container::from_extension)
             .unwrap_or(Container::Mkv);
 
+        let frame_bytes = Frame::frame_bytes(width, height).max(1);
+        let queue_capacity = (128 * 1024 * 1024 / frame_bytes).clamp(3, 12);
+
         Self {
             output,
             width,
@@ -71,7 +75,7 @@ impl RecordingConfig {
             codec: VideoCodec::H264,
             container,
             drop_frames: true,
-            queue_capacity: (fps as usize / 2).clamp(2, 3),
+            queue_capacity,
         }
     }
 }
@@ -98,6 +102,8 @@ impl PipelineStats {
 pub struct PipelineSink {
     frames: Option<Sender<Frame>>,
     recycled: Receiver<Vec<u8>>,
+    /// Devolve ao encoder os buffers de frames que não entraram na fila.
+    recycle_tx: Sender<Vec<u8>>,
     buffer_len: usize,
     /// `false` = espera a fila abrir em vez de descartar.
     drop_when_full: bool,
@@ -129,12 +135,19 @@ impl PipelineSink {
         if !self.drop_when_full {
             // Sem descarte: a captura para até o encoder abrir espaço. Se o
             // encoder morreu o canal devolve o frame e a captura apenas segue.
-            return tx.send(frame).is_ok();
+            return match tx.send(frame) {
+                Ok(()) => true,
+                Err(err) => {
+                    let _ = self.recycle_tx.try_send(err.0.data);
+                    false
+                }
+            };
         }
 
         match tx.try_send(frame) {
             Ok(()) => true,
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+            Err(TrySendError::Full(frame)) | Err(TrySendError::Disconnected(frame)) => {
+                let _ = self.recycle_tx.try_send(frame.data);
                 self.stats.dropped.fetch_add(1, Ordering::Relaxed);
                 false
             }
@@ -288,6 +301,7 @@ pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
     let capacity = config.queue_capacity.max(1);
     let (frame_tx, frame_rx) = bounded::<Frame>(capacity);
     let (recycle_tx, recycle_rx) = bounded::<Vec<u8>>(capacity);
+    let thread_recycle_tx = recycle_tx.clone();
 
     let started = Instant::now();
     let stats = Arc::new(PipelineStats::default());
@@ -319,11 +333,11 @@ pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
                     .min(max_fill);
 
                 if fill == 0 {
-                    // Chegou para um instante que já está no arquivo: a captura
-                    // do Windows emite pelo Pacer e pela chegada do frame no
-                    // mesmo intervalo, e o encoder pode estar à frente do
-                    // relógio. Duplicata não entra no vídeo.
-                    let _ = recycle_tx.try_send(frame.data);
+                    // Chegou para um instante que já está no arquivo: o primeiro
+                    // frame e um tick do Pacer podem cair no mesmo intervalo, e
+                    // o encoder pode estar à frente do relógio. Duplicata não
+                    // entra no vídeo.
+                    let _ = thread_recycle_tx.try_send(frame.data);
                     continue;
                 }
 
@@ -373,7 +387,7 @@ pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
                 last.copy_from_slice(&frame.data[..buffer_len]);
 
                 // Devolve o buffer para a captura reaproveitar (ignora se cheio).
-                let _ = recycle_tx.try_send(frame.data);
+                let _ = thread_recycle_tx.try_send(frame.data);
             }
 
             // Cauda: do último frame até o instante em que a sessão foi
@@ -410,6 +424,7 @@ pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
         sink: PipelineSink {
             frames: Some(frame_tx),
             recycled: recycle_rx,
+            recycle_tx,
             buffer_len,
             drop_when_full: config.drop_frames,
             started,
@@ -455,8 +470,11 @@ fn write_repeated(
 
 #[cfg(test)]
 mod tests {
-    use super::due_frames;
-    use std::time::Duration;
+    use super::{Frame, PipelineSink, PipelineStats, RecordingConfig, due_frames};
+    use crate::encoder::PixelFormat;
+    use crossbeam_channel::bounded;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn first_frame_starts_the_timeline() {
@@ -487,5 +505,44 @@ mod tests {
         let pts = Duration::from_millis(100);
         assert_eq!(due_frames(pts, 30), due_frames(pts, 30));
         assert_eq!(due_frames(pts, 30).saturating_sub(4), 0);
+    }
+
+    #[test]
+    fn queue_capacity_scales_with_the_frame_size() {
+        let small = RecordingConfig::new("small.mkv", 320, 240, 30, PixelFormat::Bgra8);
+        assert_eq!(small.queue_capacity, 12);
+
+        let hd = RecordingConfig::new("hd.mkv", 1920, 1080, 60, PixelFormat::Bgra8);
+        assert_eq!(hd.queue_capacity, 12);
+
+        let uhd = RecordingConfig::new("uhd.mkv", 3840, 2160, 60, PixelFormat::Bgra8);
+        assert_eq!(uhd.queue_capacity, 4);
+    }
+
+    #[test]
+    fn a_full_queue_returns_the_dropped_buffer_to_the_pool() {
+        let (frames_tx, frames_rx) = bounded(1);
+        let (recycle_tx, recycle_rx) = bounded(1);
+        let sink = PipelineSink {
+            frames: Some(frames_tx),
+            recycled: recycle_rx.clone(),
+            recycle_tx,
+            buffer_len: 4,
+            drop_when_full: true,
+            started: Instant::now(),
+            stats: Arc::new(PipelineStats::default()),
+        };
+
+        assert!(sink.push_frame(Frame::new(1, 1, Duration::ZERO, vec![1u8; 4])));
+        assert!(!sink.push_frame(Frame::new(1, 1, Duration::ZERO, vec![2u8; 4])));
+        assert_eq!(sink.stats.dropped(), 1);
+        assert_eq!(
+            recycle_rx.try_recv().expect("buffer reciclado"),
+            vec![2u8; 4]
+        );
+        assert_eq!(
+            frames_rx.try_recv().expect("frame na fila").data,
+            vec![1u8; 4]
+        );
     }
 }

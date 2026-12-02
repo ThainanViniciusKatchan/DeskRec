@@ -125,6 +125,9 @@ pub struct SwitchSink {
     inner: Mutex<Box<dyn FrameSink>>,
     width: u32,
     height: u32,
+    /// Buffers de origem devolvidos pela reamostragem (geometria diferente da
+    /// gravação), para não alocar um frame novo a cada troca de fonte.
+    pool: Mutex<Vec<Vec<u8>>>,
 }
 
 impl SwitchSink {
@@ -133,6 +136,7 @@ impl SwitchSink {
             inner: Mutex::new(inner),
             width,
             height,
+            pool: Mutex::new(Vec::new()),
         })
     }
 
@@ -144,9 +148,18 @@ impl SwitchSink {
 
 impl FrameSink for Arc<SwitchSink> {
     fn acquire(&self) -> Vec<u8> {
-        // A fonte pode ter resolução diferente da sessão; um buffer reciclado do
-        // encoder seria pequeno demais para ela. O ajuste acontece no `push`.
-        Vec::new()
+        // Delega ao pipeline para reaproveitar os buffers: se a fonte tiver uma
+        // geometria diferente da sessão, o `push` cresce/reamostra depois.
+        if let Ok(mut pool) = self.pool.lock()
+            && let Some(buffer) = pool.pop()
+        {
+            return buffer;
+        }
+
+        match self.inner.lock() {
+            Ok(sink) => sink.acquire(),
+            Err(_) => Vec::new(),
+        }
     }
 
     fn push(&self, frame: Frame) -> bool {
@@ -154,7 +167,13 @@ impl FrameSink for Arc<SwitchSink> {
             frame
         } else {
             // A gravação tem geometria fixa: reamostra em vez de recusar o frame.
-            let mut data = vec![0u8; Frame::frame_bytes(self.width, self.height)];
+            // O destino vem do pool do pipeline e o buffer de origem volta ao
+            // pool local para ser reutilizado na próxima captura.
+            let mut data = match self.inner.lock() {
+                Ok(sink) => sink.acquire(),
+                Err(_) => return false,
+            };
+            data.resize(Frame::frame_bytes(self.width, self.height), 0);
             resample_bgra(
                 frame.width,
                 frame.height,
@@ -163,7 +182,21 @@ impl FrameSink for Arc<SwitchSink> {
                 self.height,
                 &mut data,
             );
-            Frame::new(self.width, self.height, frame.pts, data)
+
+            let source = frame.data;
+            let result = Frame::new(self.width, self.height, frame.pts, data);
+            let pushed = match self.inner.lock() {
+                Ok(sink) => sink.push(result),
+                Err(_) => false,
+            };
+
+            if let Ok(mut pool) = self.pool.lock()
+                && pool.len() < 2
+            {
+                pool.push(source);
+            }
+
+            return pushed;
         };
 
         match self.inner.lock() {
@@ -274,6 +307,34 @@ mod tests {
 
         let sizes = sizes.0.lock().expect("lista");
         assert_eq!(*sizes, vec![(8, 6), (8, 6)]);
+    }
+
+    struct Pooled;
+
+    impl FrameSink for Arc<Pooled> {
+        fn acquire(&self) -> Vec<u8> {
+            vec![7u8; 16]
+        }
+
+        fn push(&self, _frame: Frame) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn switch_sink_reuses_the_inner_buffer() {
+        let sink = SwitchSink::new(Box::new(Arc::new(Pooled)), 2, 2);
+        assert_eq!(sink.acquire(), vec![7u8; 16]);
+    }
+
+    #[test]
+    fn switch_sink_reuses_the_resampled_source_buffer() {
+        let sizes = Arc::new(Sizes::default());
+        let sink = SwitchSink::new(Box::new(sizes), 8, 6);
+
+        let source = vec![9u8; 4 * 4 * 4];
+        assert!(sink.push(Frame::new(4, 4, Duration::ZERO, source.clone())));
+        assert_eq!(sink.acquire(), source, "origem volta ao pool local");
     }
 
     #[test]

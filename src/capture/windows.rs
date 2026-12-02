@@ -10,14 +10,15 @@
 //!
 //! O WGC só entrega um frame quando o item muda. Como o encoder grava a uma
 //! taxa fixa, uma janela estática renderia pouquíssimos frames (um vídeo de
-//! décimos de segundo); por isso um `Pacer` chama `WindowsHandler::tick` a
-//! cada intervalo e duplica o último frame quando nada chegou.
+//! décimos de segundo); por isso o `Pacer` é o único emissor: ele chama
+//! `WindowsHandler::tick` a cada intervalo e repete o último frame quando nada
+//! chegou. A chegada de um frame novo só atualiza esse último frame.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use windows_capture::capture::{CaptureControl, Context as CaptureContext, GraphicsCaptureApiHandler};
@@ -34,10 +35,6 @@ use super::{
     CaptureTarget, DisplayId, DisplayInfo, Frame, FrameSink, ScreenCapturer, WindowId, WindowInfo,
     resample_bgra,
 };
-
-/// Quantos frames duplicamos, no máximo, para cobrir um intervalo sem updates
-/// da tela (tela estática). Evita tanto vídeo curto quanto uma rajada de cópias.
-const MAX_CATCHUP_FRAMES: u64 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WindowsCaptureError {
@@ -143,14 +140,11 @@ struct WindowsHandler {
     width: u32,
     height: u32,
     interval: Duration,
-    started: Instant,
     emitted: u64,
     /// Buffer reaproveitado para remover o padding das linhas.
     scratch: Vec<u8>,
     /// Último frame na geometria da sessão, base das duplicações.
     last: Vec<u8>,
-    /// Quando o último frame foi de fato enviado ao sink.
-    last_push: Instant,
 }
 
 impl GraphicsCaptureApiHandler for WindowsHandler {
@@ -165,11 +159,9 @@ impl GraphicsCaptureApiHandler for WindowsHandler {
             width: flags.width,
             height: flags.height,
             interval: Duration::from_secs_f64(1.0 / flags.fps as f64),
-            started: Instant::now(),
             emitted: 0,
             scratch: Vec::new(),
             last: Vec::new(),
-            last_push: Instant::now(),
         })
     }
 
@@ -206,8 +198,9 @@ impl GraphicsCaptureApiHandler for WindowsHandler {
             } else {
                 self.store(&data[..src_bytes], src_w, src_h);
 
-                let emit = self.frames_to_emit();
-                for _ in 0..emit {
+                // O primeiro frame sai imediatamente; os próximos são emitidos
+                // pelo `Pacer`, que mantém a cadência mesmo com a fonte parada.
+                if self.emitted == 0 {
                     self.emit_last();
                 }
                 Ok(())
@@ -249,39 +242,17 @@ impl WindowsHandler {
 
         let pts = self.interval.mul_f64(self.emitted as f64);
         self.emitted += 1;
-        self.last_push = Instant::now();
         self.sink.push(Frame::new(self.width, self.height, pts, buf));
     }
 
-    /// Chamado pelo `Pacer`: se a fonte não entregou nada no último intervalo,
-    /// repete o frame atual para o vídeo continuar em tempo real.
+    /// Chamado pelo `Pacer`: repete o último frame para o vídeo continuar em
+    /// tempo real mesmo quando a fonte não entregou nada no intervalo.
     fn tick(&mut self) {
-        if self.emitted == 0 || self.last.is_empty() {
-            return;
-        }
-        if self.last_push.elapsed() < self.interval.mul_f64(0.9) {
+        if self.last.len() < Frame::frame_bytes(self.width, self.height) {
             return;
         }
 
         self.emit_last();
-    }
-
-    /// Quantos frames emitir nesta chegada: 1 normalmente; até
-    /// `MAX_CATCHUP_FRAMES` quando a tela ficou parada e o WGC só entregou um
-    /// frame novo depois de um intervalo maior.
-    fn frames_to_emit(&self) -> u64 {
-        if self.emitted == 0 {
-            return 1;
-        }
-
-        let expected = self.interval.mul_f64(self.emitted as f64);
-        let now = self.started.elapsed();
-        if now <= expected + self.interval {
-            return 1;
-        }
-
-        let gap = ((now - expected).as_secs_f64() / self.interval.as_secs_f64()).floor() as u64;
-        gap.clamp(1, MAX_CATCHUP_FRAMES)
     }
 }
 
