@@ -24,6 +24,11 @@ windows-capture = "2.0"        # 2.0.1; WGC + DXGI, frames BGRA
 cpal = "0.16"                  # microfone (WASAPI) + loopback do dispositivo de saída
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

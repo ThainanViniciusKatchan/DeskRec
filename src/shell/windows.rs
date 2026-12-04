@@ -12,29 +12,45 @@
 //! remove essa camada (gerando uma tela preta no Windows 11, especialmente em
 //! 24H2+, e quebrando o menu de contexto).
 //!
-//! Para ocultar **somente os ícones**:
-//! 1. Localiza-se `Progman` (e eventuais filhos `WorkerW`) com `FindWindowW` e
-//!    `FindWindowExW`, com fallback via `EnumWindows` restrito a `WorkerW` /
-//!    `Progman`, até encontrar o par `SHELLDLL_DefView` + `SysListView32`.
-//! 2. Garante-se que a `SHELLDLL_DefView` permaneça visível (autocorreção se
-//!    tiver sido ocultada antes).
-//! 3. Verifica-se a visibilidade atual da `SysListView32` com `IsWindowVisible`
-//!    para tornar a operação idempotente.
-//! 4. Envia-se o comando nativo do Explorer (`WM_COMMAND` com `wParam = 0x7402`)
-//!    para a `SHELLDLL_DefView` via `SendMessageTimeoutW` (evitando travar a
-//!    chamada se o shell estiver ocupado), com fallback seguro em
-//!    `ShowWindow(list_view, SW_HIDE / SW_SHOWNOACTIVATE)` estritamente sobre a
-//!    `SysListView32` caso o comando seja ignorado.
+//! Este backend suporta dois modos de ocultação:
+//! 1. **Ocultar todos**: garante `SHELLDLL_DefView` visível, limpa qualquer
+//!    região de recorte e envia `WM_COMMAND (0x7402)` via `SendMessageTimeoutW`
+//!    (com fallback seguro em `ShowWindow(list_view, SW_HIDE)`).
+//! 2. **Manter ícones selecionados visíveis**: lê os textos e retângulos da
+//!    `SysListView32` no processo do `explorer.exe` (`VirtualAllocEx` +
+//!    `LVM_GETITEMCOUNT` / `LVM_GETITEMTEXTW` / `LVM_GETITEMRECT`), monta uma
+//!    região composta (`CreateRectRgn` + `CombineRgn(RGN_OR)`) apenas com os
+//!    ícones escolhidos e aplica em `SysListView32` via `SetWindowRgn`,
+//!    mantendo o papel de parede e demais camadas intactos.
 
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::mem::{offset_of, size_of};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use windows_sys::Win32::Foundation::{ERROR_TIMEOUT, GetLastError, HWND, LPARAM, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_TIMEOUT, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, GetWindowRgnBox, HRGN,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RGN_OR, RedrawWindow, SetWindowRgn,
+};
+use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+};
+use windows_sys::Win32::UI::Controls::{
+    LVIR_BOUNDS, LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMTEXTW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GA_PARENT, GetAncestor, GetClassNameW, IsWindow,
-    IsWindowVisible, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_HIDE, SW_SHOWNOACTIVATE,
-    SendMessageTimeoutW, ShowWindow, WM_COMMAND,
+    EnumWindows, FindWindowExW, FindWindowW, GA_PARENT, GetAncestor, GetClassNameW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_HIDE,
+    SW_SHOWNOACTIVATE, SendMessageTimeoutW, ShowWindow, WM_COMMAND,
 };
 use windows_sys::core::BOOL;
 use windows_sys::w;
@@ -56,7 +72,10 @@ const SEND_TIMEOUT_MS: u32 = 2_000;
 const VERIFY_TIMEOUT: Duration = Duration::from_millis(80);
 const VERIFY_POLL: Duration = Duration::from_millis(10);
 
-/// Serializa leituras+toggles entre o watcher e chamadas diretas da UI,
+const MAX_ICON_NAME_CHARS: usize = 260;
+const MAX_DESKTOP_ICONS: usize = 4096;
+
+/// Serializa leituras+alterações entre o watcher e chamadas diretas da UI,
 /// impedindo que dois `WM_COMMAND 0x7402` simultâneos se anulem.
 static TOGGLE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -83,10 +102,169 @@ impl DesktopHandles {
     }
 }
 
+/// Retângulo em coordenadas da janela `SysListView32` para um ícone visível.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IconRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl IconRect {
+    fn is_non_empty(self) -> bool {
+        self.right > self.left && self.bottom > self.top
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DesktopIconEntry {
+    name: String,
+    rect: IconRect,
+}
+
+/// Buffer único alocado no espaço de endereçamento do `explorer.exe` para
+/// consultar `LVM_GETITEMTEXTW` e `LVM_GETITEMRECT` sem múltiplas alocações.
+#[repr(C)]
+struct RemoteItemScratch {
+    item: LVITEMW,
+    rect: RECT,
+    text: [u16; MAX_ICON_NAME_CHARS],
+}
+
+/// Alocação remota com liberação garantida via RAII (`VirtualFreeEx` + `CloseHandle`).
+struct ExplorerMemory {
+    process: HANDLE,
+    ptr: *mut c_void,
+}
+
+impl ExplorerMemory {
+    fn open(list_view: HWND) -> Result<Self> {
+        let mut pid: u32 = 0;
+        // SAFETY: `list_view` é um `HWND` validado e `&mut pid` é um ponteiro válido.
+        unsafe {
+            GetWindowThreadProcessId(list_view, &mut pid);
+        }
+        if pid == 0 {
+            bail!("não foi possível identificar o PID do Explorer");
+        }
+
+        // SAFETY: solicita apenas leitura/escrita de memória virtual no processo alvo.
+        let process = unsafe {
+            OpenProcess(
+                PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE,
+                0,
+                pid,
+            )
+        };
+        if process.is_null() {
+            // SAFETY: lê o erro Win32 da thread corrente.
+            let err = unsafe { GetLastError() };
+            bail!("falha ao abrir o processo do Explorer (PID {pid}, erro Win32 {err})");
+        }
+
+        // SAFETY: `process` foi aberto com `PROCESS_VM_OPERATION` e o tamanho é positivo.
+        let ptr = unsafe {
+            VirtualAllocEx(
+                process,
+                std::ptr::null(),
+                size_of::<RemoteItemScratch>(),
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        if ptr.is_null() {
+            // SAFETY: lê o erro Win32 e fecha `process` antes de retornar.
+            let err = unsafe { GetLastError() };
+            unsafe {
+                CloseHandle(process);
+            }
+            bail!("falha ao alocar memória no Explorer (erro Win32 {err})");
+        }
+
+        Ok(Self { process, ptr })
+    }
+
+    fn remote_ptr(&self, offset: usize) -> *mut c_void {
+        // SAFETY: `offset` aponta sempre para campos dentro de `RemoteItemScratch`.
+        unsafe { (self.ptr as *mut u8).add(offset) as *mut c_void }
+    }
+
+    fn write<T>(&self, offset: usize, value: &T) -> Result<()> {
+        let mut written = 0usize;
+        // SAFETY: `self.process` é válido, o ponteiro remoto pertence ao bloco
+        // alocado e `value` possui `size_of::<T>()` bytes legíveis.
+        let ok = unsafe {
+            WriteProcessMemory(
+                self.process,
+                self.remote_ptr(offset),
+                (value as *const T).cast::<c_void>(),
+                size_of::<T>(),
+                &mut written,
+            )
+        };
+        if ok == 0 || written != size_of::<T>() {
+            // SAFETY: lê o erro Win32 da thread corrente.
+            let err = unsafe { GetLastError() };
+            bail!("falha ao escrever dados no Explorer (erro Win32 {err})");
+        }
+        Ok(())
+    }
+
+    fn read<T>(&self, offset: usize, out: &mut T) -> Result<()> {
+        let mut read = 0usize;
+        // SAFETY: `self.process` é válido, o ponteiro remoto pertence ao bloco
+        // alocado e `out` possui `size_of::<T>()` bytes graváveis.
+        let ok = unsafe {
+            ReadProcessMemory(
+                self.process,
+                self.remote_ptr(offset),
+                (out as *mut T).cast::<c_void>(),
+                size_of::<T>(),
+                &mut read,
+            )
+        };
+        if ok == 0 || read != size_of::<T>() {
+            // SAFETY: lê o erro Win32 da thread corrente.
+            let err = unsafe { GetLastError() };
+            bail!("falha ao ler dados do Explorer (erro Win32 {err})");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ExplorerMemory {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` foi alocado com `VirtualAllocEx` em `self.process`.
+            unsafe {
+                VirtualFreeEx(self.process, self.ptr, 0, MEM_RELEASE);
+            }
+        }
+        if !self.process.is_null() {
+            // SAFETY: `self.process` foi aberto com `OpenProcess`.
+            unsafe {
+                CloseHandle(self.process);
+            }
+        }
+    }
+}
+
 /// Compara o nome de classe retornado por `GetClassNameW` (sem NUL) com o
 /// esperado, sem alocar memória.
 fn class_matches(buffer: &[u16], expected: &str) -> bool {
     buffer.len() == expected.len() && buffer.iter().copied().eq(expected.encode_utf16())
+}
+
+/// Decodifica um buffer UTF-16 terminado em NUL respeitando o tamanho devolvido
+/// por `LVM_GETITEMTEXTW`.
+fn decode_wide_cstr(buf: &[u16], len: usize) -> String {
+    let bounded = &buf[..len.min(buf.len())];
+    let end = bounded
+        .iter()
+        .position(|&ch| ch == 0)
+        .unwrap_or(bounded.len());
+    String::from_utf16_lossy(&bounded[..end])
 }
 
 /// Verifica se `hwnd` é uma janela existente cuja classe é exatamente `expected`.
@@ -206,10 +384,55 @@ fn is_window_visible(hwnd: HWND) -> bool {
     !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) != 0 }
 }
 
+fn has_window_region(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+
+    let mut box_rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `hwnd` é válida e `&mut box_rect` recebe o bounding box da região.
+    unsafe { GetWindowRgnBox(hwnd, &mut box_rect) != 0 }
+}
+
 fn missing_shell_view() -> anyhow::Error {
     anyhow::anyhow!(
         "janela dos ícones (SHELLDLL_DefView/SysListView32) não encontrada; o Explorer está rodando?"
     )
+}
+
+/// Envia uma mensagem Win32 com timeout para evitar bloqueio se o Explorer
+/// estiver ocupado ou travado.
+fn send_msg_timeout(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Result<usize> {
+    let mut result: usize = 0;
+    // SAFETY: `hwnd` é uma janela válida do desktop e `SMTO_ABORTIFHUNG`
+    // interrompe a espera se o processo dono não estiver respondendo.
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            SEND_TIMEOUT_MS,
+            &mut result,
+        )
+    };
+
+    if ok == 0 {
+        // SAFETY: `GetLastError` lê o código de erro da thread corrente.
+        let err = unsafe { GetLastError() };
+        if err == ERROR_TIMEOUT {
+            bail!("Explorer não respondeu à mensagem 0x{msg:04X} dentro de {SEND_TIMEOUT_MS} ms");
+        }
+        bail!("falha ao enviar mensagem 0x{msg:04X} para o Explorer (erro Win32 {err})");
+    }
+
+    Ok(result)
 }
 
 /// Garante que a `SHELLDLL_DefView` nunca fique oculta (evita a tela preta sobre
@@ -244,38 +467,16 @@ fn wait_visibility(hwnd: HWND, expected: bool) -> bool {
     false
 }
 
-/// Aplica `show` (`true` = visível, `false` = oculto) de forma idempotente.
-/// Deve ser chamada com `TOGGLE_LOCK` adquirido.
-fn apply_visibility(handles: DesktopHandles, show: bool) -> Result<()> {
+/// Aplica `show` (`true` = visível, `false` = oculto) globalmente na área de
+/// trabalho de forma idempotente. Deve ser chamada com `TOGGLE_LOCK` adquirido.
+fn apply_global_visibility(handles: DesktopHandles, show: bool) -> Result<()> {
     ensure_def_view_visible(handles.def_view);
 
     if is_window_visible(handles.list_view) == show {
         return Ok(());
     }
 
-    let mut result: usize = 0;
-    // SAFETY: `handles.def_view` é uma `SHELLDLL_DefView` válida e `SMTO_ABORTIFHUNG`
-    // protege contra bloqueio indefinido se o shell estiver congelado.
-    let sent = unsafe {
-        SendMessageTimeoutW(
-            handles.def_view,
-            WM_COMMAND,
-            TOGGLE_DESKTOP_ICONS_CMD,
-            0,
-            SMTO_ABORTIFHUNG | SMTO_NORMAL,
-            SEND_TIMEOUT_MS,
-            &mut result,
-        )
-    };
-
-    if sent == 0 {
-        // SAFETY: `GetLastError` lê o código de erro da thread corrente.
-        let err = unsafe { GetLastError() };
-        if err == ERROR_TIMEOUT {
-            bail!("Explorer não respondeu ao comando de ícones dentro de {SEND_TIMEOUT_MS} ms");
-        }
-        bail!("falha ao enviar WM_COMMAND (0x7402) para SHELLDLL_DefView (erro Win32 {err})");
-    }
+    send_msg_timeout(handles.def_view, WM_COMMAND, TOGGLE_DESKTOP_ICONS_CMD, 0)?;
 
     if wait_visibility(handles.list_view, show) {
         return Ok(());
@@ -302,28 +503,314 @@ fn apply_visibility(handles: DesktopHandles, show: bool) -> Result<()> {
     Ok(())
 }
 
-/// Estado real dos ícones da área de trabalho (`true` somente se a view e a
-/// lista de ícones estiverem visíveis).
+/// Diferença entre a origem da área cliente (onde `LVM_GETITEMRECT` é medido)
+/// e o retângulo da janela (coordenadas esperadas por `SetWindowRgn`).
+fn client_to_window_offset(hwnd: HWND) -> (i32, i32) {
+    let mut win_rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let mut origin = POINT { x: 0, y: 0 };
+
+    // SAFETY: `hwnd` é uma janela válida e ambos os ponteiros estão na pilha.
+    let got_win = unsafe { GetWindowRect(hwnd, &mut win_rect) } != 0;
+    // SAFETY: `hwnd` é uma janela válida e `&mut origin` está na pilha.
+    let got_client = unsafe { ClientToScreen(hwnd, &mut origin) } != 0;
+
+    if got_win && got_client {
+        (
+            origin.x.saturating_sub(win_rect.left),
+            origin.y.saturating_sub(win_rect.top),
+        )
+    } else {
+        (0, 0)
+    }
+}
+
+/// Lê os nomes e retângulos dos ícones atualmente desenhados na `SysListView32`.
+fn read_desktop_icons(list_view: HWND) -> Result<Vec<DesktopIconEntry>> {
+    let raw_count = send_msg_timeout(list_view, LVM_GETITEMCOUNT, 0, 0)?;
+    let count = usize::try_from(raw_count as isize)
+        .unwrap_or(0)
+        .min(MAX_DESKTOP_ICONS);
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mem = ExplorerMemory::open(list_view)?;
+    let (dx, dy) = client_to_window_offset(list_view);
+    let item_off = offset_of!(RemoteItemScratch, item);
+    let rect_off = offset_of!(RemoteItemScratch, rect);
+    let text_off = offset_of!(RemoteItemScratch, text);
+    let remote_text = mem.remote_ptr(text_off).cast::<u16>();
+
+    let mut entries = Vec::with_capacity(count);
+    for index in 0..count {
+        mem.write(text_off, &0u16)?;
+        let item = LVITEMW {
+            iSubItem: 0,
+            pszText: remote_text,
+            cchTextMax: MAX_ICON_NAME_CHARS as i32,
+            ..Default::default()
+        };
+        mem.write(item_off, &item)?;
+
+        let copied = send_msg_timeout(
+            list_view,
+            LVM_GETITEMTEXTW,
+            index,
+            mem.remote_ptr(item_off) as LPARAM,
+        )?;
+        let mut text_buf = [0u16; MAX_ICON_NAME_CHARS];
+        mem.read(text_off, &mut text_buf)?;
+        let name = decode_wide_cstr(&text_buf, copied);
+
+        let query_rect = RECT {
+            left: LVIR_BOUNDS as i32,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        mem.write(rect_off, &query_rect)?;
+        let got_rect = send_msg_timeout(
+            list_view,
+            LVM_GETITEMRECT,
+            index,
+            mem.remote_ptr(rect_off) as LPARAM,
+        )?;
+
+        let rect = if got_rect != 0 {
+            let mut raw = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            mem.read(rect_off, &mut raw)?;
+            IconRect {
+                left: raw.left.saturating_add(dx),
+                top: raw.top.saturating_add(dy),
+                right: raw.right.saturating_add(dx),
+                bottom: raw.bottom.saturating_add(dy),
+            }
+        } else {
+            IconRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            }
+        };
+
+        entries.push(DesktopIconEntry { name, rect });
+    }
+
+    Ok(entries)
+}
+
+/// Filtra e ordena os retângulos dos ícones cujos nomes estão em `keep_visible`.
+fn filter_kept_rects(entries: &[DesktopIconEntry], keep_visible: &[String]) -> Vec<IconRect> {
+    let wanted: HashSet<String> = keep_visible
+        .iter()
+        .map(|name| name.trim().to_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
+
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+
+    let mut rects: Vec<IconRect> = entries
+        .iter()
+        .filter(|entry| entry.rect.is_non_empty())
+        .filter(|entry| wanted.contains(&entry.name.trim().to_lowercase()))
+        .map(|entry| entry.rect)
+        .collect();
+
+    rects.sort();
+    rects.dedup();
+    rects
+}
+
+fn redraw_desktop(def_view: HWND) {
+    if def_view.is_null() {
+        return;
+    }
+
+    // SAFETY: `def_view` é uma `SHELLDLL_DefView` válida; força repintura limpa
+    // para o papel de parede preencher imediatamente a área dos ícones ocultos.
+    unsafe {
+        RedrawWindow(
+            def_view,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+    }
+}
+
+fn clear_window_region(handles: DesktopHandles) {
+    if !has_window_region(handles.list_view) {
+        return;
+    }
+
+    // SAFETY: `NULL` em `SetWindowRgn` remove qualquer região personalizada e
+    // devolve a janela à forma retangular padrão.
+    unsafe {
+        SetWindowRgn(handles.list_view, std::ptr::null_mut(), 1);
+    }
+    redraw_desktop(handles.def_view);
+}
+
+fn apply_window_region(handles: DesktopHandles, rects: &[IconRect]) -> Result<()> {
+    let Some((first, rest)) = rects.split_first() else {
+        bail!("nenhum retângulo válido para aplicar região seletiva");
+    };
+
+    // SAFETY: cria uma região retangular válida no GDI local.
+    let combined: HRGN = unsafe { CreateRectRgn(first.left, first.top, first.right, first.bottom) };
+    if combined.is_null() {
+        bail!("falha ao criar região GDI inicial dos ícones");
+    }
+
+    for rect in rest {
+        // SAFETY: cria uma região temporária para compor a união (`RGN_OR`).
+        let next: HRGN = unsafe { CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom) };
+        if next.is_null() {
+            // SAFETY: libera `combined` antes de retornar erro.
+            unsafe {
+                DeleteObject(combined);
+            }
+            bail!("falha ao criar região GDI adicional dos ícones");
+        }
+
+        // SAFETY: ambas as regiões são válidas; `next` é sempre descartada após combinar.
+        let mode = unsafe { CombineRgn(combined, combined, next, RGN_OR) };
+        // SAFETY: `next` não é transferida ao sistema e precisa ser liberada.
+        unsafe {
+            DeleteObject(next);
+        }
+        if mode == 0 {
+            // SAFETY: libera `combined` em caso de falha na combinação.
+            unsafe {
+                DeleteObject(combined);
+            }
+            bail!("falha ao combinar regiões dos ícones da área de trabalho");
+        }
+    }
+
+    // SAFETY: `handles.list_view` é uma janela `SysListView32` válida. Em sucesso
+    // (`!= 0`), a posse de `combined` é transferida ao sistema e não deve ser deletada.
+    let applied = unsafe { SetWindowRgn(handles.list_view, combined, 1) };
+    if applied == 0 {
+        // SAFETY: somente em falha (`0`) o chamador mantém a posse de `combined`.
+        unsafe {
+            DeleteObject(combined);
+        }
+        bail!("SetWindowRgn não conseguiu aplicar o recorte dos ícones");
+    }
+
+    redraw_desktop(handles.def_view);
+    Ok(())
+}
+
+/// Lista os nomes dos ícones presentes na área de trabalho (usuário, público e
+/// ícones do sistema como Lixeira), ordenados e sem duplicatas.
+pub fn list_icons() -> Result<Vec<String>> {
+    let handles = resolve().ok_or_else(missing_shell_view)?;
+    let entries = read_desktop_icons(handles.list_view)?;
+
+    let mut names: Vec<String> = entries
+        .into_iter()
+        .map(|entry| entry.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+
+    names.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    Ok(crate::shell::normalize_icon_names(&names))
+}
+
+/// Estado completo dos ícones (`true` somente se estiverem todos visíveis, sem
+/// recorte seletivo aplicado).
 pub fn is_visible() -> Result<bool> {
+    let handles = resolve().ok_or_else(missing_shell_view)?;
+    Ok(is_window_visible(handles.def_view)
+        && is_window_visible(handles.list_view)
+        && !has_window_region(handles.list_view))
+}
+
+/// Estado global da janela de ícones antes de qualquer máscara seletiva.
+pub fn is_globally_visible() -> Result<bool> {
     let handles = resolve().ok_or_else(missing_shell_view)?;
     Ok(is_window_visible(handles.def_view) && is_window_visible(handles.list_view))
 }
 
-/// Mostra ou oculta os ícones da área de trabalho de forma idempotente.
+/// Mostra ou oculta todos os ícones da área de trabalho de forma idempotente.
 pub fn set_visible(show: bool) -> Result<()> {
     let _guard = TOGGLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let handles = resolve().ok_or_else(missing_shell_view)?;
-    apply_visibility(handles, show)
+    clear_window_region(handles);
+    apply_global_visibility(handles, show)
+}
+
+/// Aplica a ocultação dos ícones mantendo visíveis apenas os nomes listados em
+/// `keep_visible` (quando vazio, ou quando nenhum nome coincide no desktop,
+/// oculta todos).
+pub fn apply_hidden(keep_visible: &[String]) -> Result<Vec<IconRect>> {
+    let _guard = TOGGLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let handles = resolve().ok_or_else(missing_shell_view)?;
+    ensure_def_view_visible(handles.def_view);
+
+    if keep_visible.is_empty() {
+        clear_window_region(handles);
+        apply_global_visibility(handles, false)?;
+        return Ok(Vec::new());
+    }
+
+    apply_global_visibility(handles, true)?;
+    let entries = read_desktop_icons(handles.list_view)?;
+    let rects = filter_kept_rects(&entries, keep_visible);
+
+    if rects.is_empty() {
+        clear_window_region(handles);
+        apply_global_visibility(handles, false)?;
+        return Ok(Vec::new());
+    }
+
+    apply_window_region(handles, &rects)?;
+    Ok(rects)
+}
+
+/// Remove eventual recorte seletivo e restaura o estado global anterior à gravação.
+pub fn restore(visible_before: bool) -> Result<()> {
+    let _guard = TOGGLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let handles = resolve().ok_or_else(missing_shell_view)?;
+    ensure_def_view_visible(handles.def_view);
+    clear_window_region(handles);
+    apply_global_visibility(handles, visible_before)?;
+    redraw_desktop(handles.def_view);
+    Ok(())
 }
 
 /// Tick do watcher: garante que a `SHELLDLL_DefView` siga visível (sem tela
-/// preta) e que a `SysListView32` continue oculta, re-resolvendo os handles
-/// quando o Explorer reinicia ou altera o layout das janelas.
-pub fn enforce_hidden(cached: &mut Option<DesktopHandles>) -> Result<()> {
+/// preta) e sustenta tanto a ocultação total quanto o recorte seletivo caso o
+/// Explorer reinicie ou os ícones visíveis mudem de posição.
+pub fn enforce_hidden(
+    cached: &mut Option<DesktopHandles>,
+    keep_visible: &[String],
+    last_rects: &mut Vec<IconRect>,
+) -> Result<()> {
     let _guard = TOGGLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     if !cached.is_some_and(DesktopHandles::is_valid) {
         *cached = resolve();
+        last_rects.clear();
     }
 
     let Some(handles) = *cached else {
@@ -332,12 +819,43 @@ pub fn enforce_hidden(cached: &mut Option<DesktopHandles>) -> Result<()> {
 
     ensure_def_view_visible(handles.def_view);
 
-    if !is_window_visible(handles.list_view) {
+    if keep_visible.is_empty() {
+        clear_window_region(handles);
+        last_rects.clear();
+
+        if !is_window_visible(handles.list_view) {
+            return Ok(());
+        }
+
+        apply_global_visibility(handles, false)?;
+        log::debug!("ícones da área de trabalho ocultos novamente pelo watcher");
         return Ok(());
     }
 
-    apply_visibility(handles, false)?;
-    log::debug!("ícones da área de trabalho ocultos novamente pelo watcher");
+    if !is_window_visible(handles.list_view) {
+        apply_global_visibility(handles, true)?;
+        last_rects.clear();
+    }
+
+    let entries = read_desktop_icons(handles.list_view)?;
+    let rects = filter_kept_rects(&entries, keep_visible);
+
+    if rects.is_empty() {
+        clear_window_region(handles);
+        last_rects.clear();
+        if is_window_visible(handles.list_view) {
+            apply_global_visibility(handles, false)?;
+        }
+        return Ok(());
+    }
+
+    if has_window_region(handles.list_view) && rects == *last_rects {
+        return Ok(());
+    }
+
+    apply_window_region(handles, &rects)?;
+    *last_rects = rects;
+    log::debug!("recorte seletivo dos ícones reaplicado pelo watcher");
     Ok(())
 }
 
@@ -345,8 +863,12 @@ pub fn enforce_hidden(cached: &mut Option<DesktopHandles>) -> Result<()> {
 mod tests {
     use std::time::Duration;
 
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_CHILD, WS_POPUP, WS_VISIBLE,
+    };
+
     use super::*;
-    use crate::shell::{DesktopIcons, hide_icons, icons_visible, show_icons};
+    use crate::shell::{DesktopIcons, hide_icons, icons_visible, list_icons, show_icons};
 
     #[test]
     fn class_matches_requires_the_exact_name() {
@@ -377,6 +899,160 @@ mod tests {
         assert_eq!(TOGGLE_DESKTOP_ICONS_CMD, 0x7402);
     }
 
+    #[test]
+    fn decode_wide_cstr_stops_at_nul_and_respects_limit() {
+        let buf: Vec<u16> = "Lixeira\0Resto".encode_utf16().collect();
+        assert_eq!(decode_wide_cstr(&buf, buf.len()), "Lixeira");
+        assert_eq!(decode_wide_cstr(&buf, 3), "Lix");
+        assert_eq!(decode_wide_cstr(&buf, 0), "");
+    }
+
+    #[test]
+    fn filter_kept_rects_matches_case_insensitively_and_drops_empty() {
+        let entries = vec![
+            DesktopIconEntry {
+                name: "Lixeira".to_string(),
+                rect: IconRect {
+                    left: 100,
+                    top: 100,
+                    right: 170,
+                    bottom: 180,
+                },
+            },
+            DesktopIconEntry {
+                name: "Este Computador".to_string(),
+                rect: IconRect {
+                    left: 10,
+                    top: 10,
+                    right: 80,
+                    bottom: 90,
+                },
+            },
+            DesktopIconEntry {
+                name: "SemRetangulo".to_string(),
+                rect: IconRect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+            },
+        ];
+
+        let rects = filter_kept_rects(
+            &entries,
+            &[
+                "  lixeira ".to_string(),
+                "semretangulo".to_string(),
+                "este computador".to_string(),
+            ],
+        );
+
+        assert_eq!(
+            rects,
+            vec![
+                IconRect {
+                    left: 10,
+                    top: 10,
+                    right: 80,
+                    bottom: 90,
+                },
+                IconRect {
+                    left: 100,
+                    top: 100,
+                    right: 170,
+                    bottom: 180,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn window_region_roundtrip_on_local_child_window() {
+        // SAFETY: cria uma janela pai oculta e uma filha local só para validar
+        // `CreateRectRgn` + `CombineRgn` + `SetWindowRgn` + `GetWindowRgnBox`.
+        let parent = unsafe {
+            CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("DeskRecRgnParent"),
+                WS_POPUP,
+                0,
+                0,
+                400,
+                400,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!parent.is_null(), "falha ao criar janela pai de teste");
+
+        // SAFETY: `parent` é uma janela local válida.
+        let child = unsafe {
+            CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("DeskRecRgnChild"),
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                400,
+                400,
+                parent,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!child.is_null(), "falha ao criar janela filha de teste");
+
+        let handles = DesktopHandles {
+            def_view: parent,
+            list_view: child,
+        };
+        let rects = [
+            IconRect {
+                left: 10,
+                top: 20,
+                right: 90,
+                bottom: 100,
+            },
+            IconRect {
+                left: 200,
+                top: 210,
+                right: 280,
+                bottom: 290,
+            },
+        ];
+
+        apply_window_region(handles, &rects).expect("apply_window_region");
+        assert!(has_window_region(child));
+
+        let mut box_rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: `child` possui região aplicada e `box_rect` é um `RECT` válido.
+        let rgn_type = unsafe { GetWindowRgnBox(child, &mut box_rect) };
+        assert_ne!(rgn_type, 0);
+        assert_eq!(
+            (box_rect.left, box_rect.top, box_rect.right, box_rect.bottom),
+            (10, 20, 280, 290)
+        );
+
+        clear_window_region(handles);
+        assert!(!has_window_region(child));
+
+        // SAFETY: destrói as janelas locais de teste (`child` é destruída com `parent`).
+        unsafe {
+            DestroyWindow(parent);
+        }
+    }
+
     /// Guarda de emergência: qualquer saída do teste (sucesso, erro ou panic)
     /// restaura os ícones antes de encerrar.
     struct RestoreIcons;
@@ -390,7 +1066,7 @@ mod tests {
         }
     }
 
-    /// Toggle real no desktop desta máquina.
+    /// Toggle real no desktop desta máquina (incluindo ocultação seletiva).
     ///
     /// Mexe nos ícones reais, por isso fica `#[ignore]`; roda em uma sessão
     /// interativa com:
@@ -409,6 +1085,9 @@ mod tests {
         assert!(initial, "o teste precisa começar com ícones visíveis");
 
         let _guard = RestoreIcons;
+
+        let available_icons = list_icons().expect("listar ícones do desktop");
+        println!("ícones detectados: {available_icons:?}");
 
         // Idempotência na ocultação e garantia contra tela preta (SHELLDLL_DefView visível).
         hide_icons().expect("ocultar (1ª chamada)");
@@ -447,21 +1126,50 @@ mod tests {
             assert!(shown, "rodada {round}: os ícones continuaram ocultos");
         }
 
-        // Mesmo fluxo com o watcher ativo.
+        // Ocultação total e seletiva com o watcher ativo.
         let icons = DesktopIcons::spawn(Duration::from_millis(100));
         icons.hide().expect("DesktopIcons::hide");
         assert!(icons.is_hidden(), "estado pedido deveria ser oculto");
         assert!(!icons.visible().expect("estado real após hide"));
         std::thread::sleep(Duration::from_millis(400));
-        let kept_hidden = icons_visible().expect("ler com o watcher ativo");
-        println!("watcher: icons_visible() após 400 ms oculto = {kept_hidden}");
-        assert!(!kept_hidden, "o watcher deixou os ícones reaparecerem");
-
+        assert!(
+            !icons_visible().expect("ler com o watcher ativo"),
+            "o watcher deixou os ícones reaparecerem"
+        );
         icons.show().expect("DesktopIcons::show");
-        let restored = icons_visible().expect("ler após DesktopIcons::show");
-        println!("watcher: icons_visible() após show = {restored}");
-        assert!(restored, "DesktopIcons::show não devolveu os ícones");
-        assert!(!icons.is_hidden(), "estado pedido deveria ser visível");
+        assert!(
+            icons_visible().expect("ler após DesktopIcons::show"),
+            "DesktopIcons::show não devolveu os ícones"
+        );
+
+        if let Some(first_icon) = available_icons.first().cloned() {
+            println!("testando ocultação seletiva mantendo «{first_icon}»");
+            icons
+                .hide_except(std::slice::from_ref(&first_icon))
+                .expect("DesktopIcons::hide_except");
+            let handles = resolve().expect("handles no modo seletivo");
+            assert!(
+                is_window_visible(handles.def_view),
+                "SHELLDLL_DefView deve permanecer visível no modo seletivo"
+            );
+            assert!(
+                is_window_visible(handles.list_view),
+                "SysListView32 deve permanecer visível com região no modo seletivo"
+            );
+            assert!(
+                has_window_region(handles.list_view),
+                "SysListView32 precisa ter uma região aplicada no modo seletivo"
+            );
+
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(has_window_region(resolve().expect("handles").list_view));
+
+            icons.show().expect("restaurar após modo seletivo");
+            let restored_handles = resolve().expect("handles após restaurar");
+            assert!(!has_window_region(restored_handles.list_view));
+            assert!(icons_visible().expect("ícones restaurados após seletivo"));
+        }
+
         drop(icons);
 
         let final_state = icons_visible().expect("estado final");

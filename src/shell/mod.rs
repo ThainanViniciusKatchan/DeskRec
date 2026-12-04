@@ -1,4 +1,4 @@
-//! Ícones da área de trabalho: ocultar, restaurar e manter o estado.
+//! Ícones da área de trabalho: ocultar, manter exceções visíveis e restaurar.
 //!
 //! O Windows Explorer desenha a área de trabalho em três camadas:
 //!
@@ -10,31 +10,32 @@
 //! A `SHELLDLL_DefView` compõe o fundo da área de trabalho e o menu de contexto;
 //! ocultá-la diretamente com `ShowWindow(..., SW_HIDE)` remove essa camada no
 //! Windows 11 e produz uma tela preta sobre o desktop. Por isso, este módulo
-//! mantém a `SHELLDLL_DefView` sempre visível e alterna os ícones usando o
-//! comando nativo do shell (`WM_COMMAND` `0x7402` via `SendMessageTimeoutW`),
-//! com fallback estritamente sobre a janela filha `SysListView32`.
+//! mantém a `SHELLDLL_DefView` sempre visível e alterna os ícones de duas formas:
+//! - **Sem ícones mantidos**: usa `WM_COMMAND (0x7402)` via `SendMessageTimeoutW`
+//!   (com fallback seguro na `SysListView32`).
+//! - **Com um ou mais ícones selecionados para permanecerem visíveis**: aplica uma
+//!   região GDI composta (`SetWindowRgn`) na `SysListView32` cobrindo apenas os
+//!   retângulos dos ícones escolhidos, preservando papel de parede e interatividade.
 //!
-//! O `explorer.exe` recria essas janelas quando reinicia ou troca a árvore de
-//! desktop (papel de parede animado, mudança de monitor/tema), fazendo os ícones
-//! nascerem visíveis novamente. Por isso o estado oculto é sustentado por um
-//! watcher em thread dedicada: a cada `interval` ele valida os handles cacheados,
-//! re-resolve a hierarquia se necessário e reaplica o estado oculto de forma
-//! sincronizada com as chamadas da interface.
+//! O controlador [`DesktopIcons`] mantém um watcher em thread própria para
+//! sustentar o estado enquanto a gravação estiver ativa e restaurar os ícones
+//! ao estado anterior quando a gravação terminar ou o processo encerrar.
 //!
 //! ```no_run
 //! use std::time::Duration;
 //!
 //! let icons = deskrec::shell::DesktopIcons::spawn(Duration::from_millis(500));
-//! icons.hide()?;      // oculta agora e mantém após reinícios do Explorer
+//! icons.hide_except(&["Lixeira".to_string()])?; // oculta os demais durante a gravação
 //! // ...
-//! icons.show()?;      // restaura os ícones
-//! drop(icons);        // encerra o watcher (e restaura, se ainda oculto)
+//! icons.show()?;                                 // restaura todos os ícones
+//! drop(icons);
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 //!
 //! O módulo é Windows-only: nas outras plataformas as funções existem mas
 //! devolvem erro, para o núcleo continuar compilando.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -58,6 +59,30 @@ use other as backend;
 /// chamador informe `Duration::ZERO`.
 const MIN_WATCH_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Remove espaços extras, descarta entradas vazias e elimina duplicatas
+/// ignorando maiúsculas/minúsculas (mantendo a grafia da primeira ocorrência).
+pub fn normalize_icon_names(names: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(names.len());
+
+    for raw in names {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed.to_string());
+        }
+    }
+
+    out
+}
+
+/// Lista os nomes dos ícones presentes na área de trabalho agora.
+pub fn list_icons() -> Result<Vec<String>> {
+    backend::list_icons()
+}
+
 /// Oculta os ícones agora, sem watcher (o estado pode ser perdido se o
 /// Explorer reiniciar). Prefira [`DesktopIcons::hide`].
 pub fn hide_icons() -> Result<()> {
@@ -69,7 +94,8 @@ pub fn show_icons() -> Result<()> {
     backend::set_visible(true)
 }
 
-/// `true` se os ícones da área de trabalho estão visíveis agora.
+/// `true` se os ícones da área de trabalho estão visíveis agora (sem máscara
+/// seletiva aplicada).
 pub fn icons_visible() -> Result<bool> {
     backend::is_visible()
 }
@@ -77,13 +103,20 @@ pub fn icons_visible() -> Result<bool> {
 struct WatcherState {
     hidden: bool,
     stop: bool,
+    /// Estado global antes da ocultação atual começar, para restaurar fielmente.
+    visible_before_hide: Option<bool>,
+    /// Nomes normalizados dos ícones que devem continuar visíveis.
+    keep_visible: Vec<String>,
+    /// Incrementado quando a configuração ativa muda, invalidando o cache do watcher.
+    generation: u64,
 }
 
-/// Controle dos ícones com watcher que reaplica o estado oculto.
+/// Controle dos ícones com watcher que reaplica o estado oculto durante a
+/// gravação e restaura o desktop ao parar ou fechar.
 ///
 /// O watcher roda em uma thread própria sincronizada por `Mutex` + `Condvar`
-/// para evitar condições de corrida com `hide`/`show` (especialmente porque o
-/// comando nativo `0x7402` é um toggle) e para responder imediatamente ao `drop`.
+/// para evitar condições de corrida com `hide`/`hide_except`/`show` e responder
+/// imediatamente ao `drop`.
 pub struct DesktopIcons {
     shared: Arc<(Mutex<WatcherState>, Condvar)>,
     /// Espelho atômico do estado pedido pelo aplicativo para leitura imediata.
@@ -93,16 +126,15 @@ pub struct DesktopIcons {
 
 impl DesktopIcons {
     /// Cria o controle e inicia o watcher com o intervalo dado (mínimo 50 ms).
-    ///
-    /// 250–1000 ms é suficiente: o atraso só aparece quando o Explorer recria
-    /// a janela dos ícones. O `Condvar` faz o `drop` acordar a thread sem
-    /// esperar o restante do intervalo.
     pub fn spawn(interval: Duration) -> Self {
         let interval = interval.max(MIN_WATCH_INTERVAL);
         let shared = Arc::new((
             Mutex::new(WatcherState {
                 hidden: false,
                 stop: false,
+                visible_before_hide: None,
+                keep_visible: Vec::new(),
+                generation: 0,
             }),
             Condvar::new(),
         ));
@@ -119,7 +151,7 @@ impl DesktopIcons {
             Ok(handle) => Some(handle),
             Err(err) => {
                 // Sem watcher o controle ainda funciona, só não sobrevive a
-                // um reinício do Explorer.
+                // um reinício do Explorer durante a gravação.
                 log::warn!("não foi possível iniciar o watcher dos ícones: {err}");
                 None
             }
@@ -132,29 +164,52 @@ impl DesktopIcons {
         }
     }
 
-    /// Oculta os ícones e passa a mantê-los ocultos.
+    /// Oculta todos os ícones e passa a mantê-los ocultos.
     pub fn hide(&self) -> Result<()> {
+        self.hide_except(&[])
+    }
+
+    /// Oculta os ícones da área de trabalho mantendo visíveis os nomes em
+    /// `keep_visible` (vazio = oculta todos) e sustenta esse estado no watcher.
+    pub fn hide_except(&self, keep_visible: &[String]) -> Result<()> {
+        let keep_visible = normalize_icon_names(keep_visible);
         let (lock, cvar) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Oculta primeiro: se a chamada falhar, o estado pedido continua
-        // "visível" e o watcher não fica tentando esconder sem permissão.
-        backend::set_visible(false)?;
+        let captured_initial = state.visible_before_hide.is_none();
+        if captured_initial {
+            state.visible_before_hide = Some(backend::is_globally_visible().unwrap_or(true));
+        }
+
+        // Aplica antes de marcar `hidden`: se falhar, o watcher não insiste
+        // sobre um shell indisponível.
+        if let Err(err) = backend::apply_hidden(&keep_visible) {
+            if captured_initial && !state.hidden {
+                state.visible_before_hide = None;
+            }
+            return Err(err);
+        }
+
         state.hidden = true;
+        state.keep_visible = keep_visible;
+        state.generation = state.generation.wrapping_add(1);
         self.hidden_flag.store(true, Ordering::Release);
         cvar.notify_all();
         Ok(())
     }
 
-    /// Restaura os ícones e para de reaplicar o estado oculto.
+    /// Restaura os ícones para o estado anterior e para de reaplicar a ocultação.
     pub fn show(&self) -> Result<()> {
         let (lock, cvar) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
 
+        let restore_visible = state.visible_before_hide.take().unwrap_or(true);
         state.hidden = false;
+        state.keep_visible.clear();
+        state.generation = state.generation.wrapping_add(1);
         self.hidden_flag.store(false, Ordering::Release);
         cvar.notify_all();
-        backend::set_visible(true)
+        backend::restore(restore_visible)
     }
 
     /// Estado pedido pelo aplicativo (não o estado real da janela).
@@ -169,43 +224,52 @@ impl DesktopIcons {
 }
 
 impl Drop for DesktopIcons {
-    /// Para o watcher e devolve os ícones se ainda estiverem ocultos: um
-    /// processo que termina não deve deixar o desktop sem ícones.
+    /// Para o watcher e restaura os ícones se ainda estiverem ocultos: um
+    /// processo que termina não deve deixar o desktop oculto.
     fn drop(&mut self) {
         let (lock, cvar) = &*self.shared;
-        let was_hidden = {
+        let (was_hidden, restore_visible) = {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             let was_hidden = state.hidden;
+            let restore_visible = state.visible_before_hide.take().unwrap_or(true);
             state.hidden = false;
             state.stop = true;
+            state.keep_visible.clear();
             self.hidden_flag.store(false, Ordering::Release);
             cvar.notify_all();
-            was_hidden
+            (was_hidden, restore_visible)
         };
 
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
 
-        if was_hidden && let Err(err) = backend::set_visible(true) {
+        if was_hidden && let Err(err) = backend::restore(restore_visible) {
             log::warn!("não foi possível restaurar os ícones da área de trabalho: {err:#}");
         }
     }
 }
 
-/// Thread do watcher: reaplica o estado oculto quando o Explorer reinicia ou
-/// recria a `SHELLDLL_DefView` / `SysListView32` visível.
+/// Thread do watcher: reaplica a ocultação total ou o recorte seletivo quando o
+/// Explorer reinicia, recria janelas ou reposiciona ícones.
 fn watch(shared: Arc<(Mutex<WatcherState>, Condvar)>, interval: Duration) {
-    // Handles resolvidos no ciclo anterior; mantidos locais na thread (`HWND` é
-    // `!Send`) e descartados assim que deixam de apontar para `SHELLDLL_DefView`
-    // + `SysListView32` válidas.
+    // Handles e retângulos ficam locais nesta thread (`HWND` é `!Send`).
     let mut handles: Option<backend::DesktopHandles> = None;
+    let mut last_rects: Vec<backend::IconRect> = Vec::new();
+    let mut seen_generation: u64 = 0;
+
     let (lock, cvar) = &*shared;
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
 
     while !state.stop {
+        if seen_generation != state.generation {
+            last_rects.clear();
+            seen_generation = state.generation;
+        }
+
         if state.hidden
-            && let Err(err) = backend::enforce_hidden(&mut handles)
+            && let Err(err) =
+                backend::enforce_hidden(&mut handles, &state.keep_visible, &mut last_rects)
         {
             // Esperado enquanto o shell sobe/desce; o próximo ciclo tenta de novo.
             log::debug!("watcher dos ícones: {err:#}");
@@ -237,6 +301,9 @@ mod tests {
                 Mutex::new(WatcherState {
                     hidden: false,
                     stop: false,
+                    visible_before_hide: None,
+                    keep_visible: Vec::new(),
+                    generation: 0,
                 }),
                 Condvar::new(),
             )),
@@ -256,6 +323,28 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_millis(500),
             "watcher demorou demais para encerrar no drop"
+        );
+    }
+
+    #[test]
+    fn desktop_icons_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<DesktopIcons>();
+    }
+
+    #[test]
+    fn normalize_icon_names_trims_and_deduplicates_case_insensitively() {
+        let input = vec![
+            "  Lixeira ".to_string(),
+            "".to_string(),
+            "lixeira".to_string(),
+            "OBS Studio".to_string(),
+            "   ".to_string(),
+            "obs studio".to_string(),
+        ];
+        assert_eq!(
+            normalize_icon_names(&input),
+            vec!["Lixeira".to_string(), "OBS Studio".to_string()]
         );
     }
 }

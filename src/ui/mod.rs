@@ -18,6 +18,7 @@
 //! no modo "Junto", junta (e mixa) as faixas.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,12 +39,13 @@ use deskrec::overlay::{CameraSlot, CameraTap, OverlaySink};
 use deskrec::pipeline::{self, PipelineStats, RecordingConfig, RecordingHandle};
 use deskrec::preview::{self, PreviewBuffer, PreviewTap};
 use deskrec::settings::{AppSettings, CameraCorner, CameraOverlay, CaptureSource, RecordingLayout};
-use deskrec::shell::DesktopIcons;
+use deskrec::shell::{self, DesktopIcons};
 use slint::{
-    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel,
+    ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode,
+    VecModel,
 };
 
-use crate::{AppWindow, MonitorItem};
+use crate::{AppWindow, DesktopIconItem, MonitorItem};
 
 /// Frames por segundo da sessão de preview (a gravação usa o fps escolhido).
 ///
@@ -120,11 +122,9 @@ pub fn run() -> Result<()> {
     let mut displays: Vec<DisplayInfo> = Vec::new();
     let mut windows: Vec<WindowInfo> = Vec::new();
 
-    // Interruptor dos ícones da área de trabalho: o watcher mantém o estado
-    // oculto mesmo que o Explorer reinicie, e o `Drop` devolve os ícones
-    // quando a janela (e este `Rc`) é liberada.
-    let desktop_icons = Rc::new(DesktopIcons::spawn(Duration::from_millis(500)));
-    ui.set_desktop_icons_hidden(!desktop_icons.visible().unwrap_or(true));
+    // Controle dos ícones da área de trabalho: só oculta durante a gravação
+    // (mantendo visíveis as exceções escolhidas) e restaura ao parar.
+    let desktop_icons = Arc::new(DesktopIcons::spawn(Duration::from_millis(500)));
     let mut backend = "indisponível".to_string();
     let mut status = "Backend de captura indisponível nesta plataforma.".to_string();
 
@@ -175,6 +175,8 @@ pub fn run() -> Result<()> {
     ui.set_backend_text(backend.into());
     ui.set_status_text(status.into());
     ui.set_output_dir(settings.output_dir.to_string_lossy().to_string().into());
+    ui.set_hide_desktop_icons_on_record(settings.hide_desktop_icons_on_record);
+    refresh_desktop_icons(&ui, &settings.visible_desktop_icons, false);
     apply_layout(&ui, &active_layout);
 
     let capturer = Arc::new(Mutex::new(capturer));
@@ -295,6 +297,7 @@ pub fn run() -> Result<()> {
         let preview_state = preview_state.clone();
         let preview_dirty = preview_dirty.clone();
         let ticker = ticker.clone();
+        let desktop_icons = Arc::clone(&desktop_icons);
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -360,6 +363,25 @@ pub fn run() -> Result<()> {
                 buffer
             };
 
+            // Os ícones só são ocultados ao iniciar a gravação e voltam ao parar.
+            let mut icons_note = String::new();
+            if ui.get_hide_desktop_icons_on_record() {
+                let keep_visible = selected_visible_icons(&ui);
+                match desktop_icons.hide_except(&keep_visible) {
+                    Ok(()) => {
+                        icons_note = if keep_visible.is_empty() {
+                            " · ícones ocultos".to_string()
+                        } else {
+                            format!(" · ícones ocultos ({} visível(is))", keep_visible.len())
+                        };
+                    }
+                    Err(err) => {
+                        log::warn!("falha ao ocultar os ícones ao gravar: {err:#}");
+                        icons_note = format!(" · ícones não ocultos ({err:#})");
+                    }
+                }
+            }
+
             let mut sink: Box<dyn FrameSink> =
                 Box::new(PreviewTap::new(Some(Box::new(handle.sink())), buffer));
 
@@ -384,6 +406,9 @@ pub fn run() -> Result<()> {
             let source_camera = match start_capture(&target, &capturer, fps, live_sink.handle()) {
                 Ok(session) => session,
                 Err(err) => {
+                    if desktop_icons.is_hidden() {
+                        let _ = desktop_icons.show();
+                    }
                     let _ = handle.abort();
                     overlay.stop();
                     ui.set_status_text(format!("Falha ao iniciar a captura: {err}").into());
@@ -418,6 +443,9 @@ pub fn run() -> Result<()> {
                 }) {
                 Ok(join) => join,
                 Err(err) => {
+                    if desktop_icons.is_hidden() {
+                        let _ = desktop_icons.show();
+                    }
                     if let Some(handle) = session.borrow_mut().take() {
                         let _ = handle.abort();
                     }
@@ -498,7 +526,7 @@ pub fn run() -> Result<()> {
             ui.set_elapsed_text("00:00:00".into());
             ui.set_status_text(
                 format!(
-                    "Gravando · {} · {}×{} · {fps} fps · {} · {}{audio_note}{overlay_note} · {}",
+                    "Gravando · {} · {}×{} · {fps} fps · {} · {}{audio_note}{overlay_note}{icons_note} · {}",
                     target.label(),
                     target.width(),
                     target.height(),
@@ -560,6 +588,7 @@ pub fn run() -> Result<()> {
         let session_start = session_start.clone();
         let preview_dirty = preview_dirty.clone();
         let ticker = ticker.clone();
+        let desktop_icons = Arc::clone(&desktop_icons);
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -588,9 +617,16 @@ pub fn run() -> Result<()> {
             // Fechar stdin/wait do ffmpeg e o mux podem levar centenas de ms:
             // fora da thread da UI, voltando pelo event loop.
             let weak_ui = ui.as_weak();
+            let desktop_icons = Arc::clone(&desktop_icons);
             std::thread::spawn(move || {
                 if let Some(worker) = capture_worker {
                     worker.stop_and_wait();
+                }
+
+                if desktop_icons.is_hidden()
+                    && let Err(err) = desktop_icons.show()
+                {
+                    log::warn!("falha ao restaurar os ícones após parar a gravação: {err:#}");
                 }
 
                 let audio_result = audio_session.map(|session| session.stop());
@@ -1040,32 +1076,108 @@ pub fn run() -> Result<()> {
 
     ui.on_desktop_icons_toggled({
         let weak = ui.as_weak();
-        let icons = Rc::clone(&desktop_icons);
+        let layouts = layouts.clone();
+        let active = active.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_recording() {
+                return;
+            }
 
-            let hidden = ui.get_desktop_icons_hidden();
-            let result = if hidden { icons.hide() } else { icons.show() };
+            let enabled = ui.get_hide_desktop_icons_on_record();
+            if enabled && ui.get_desktop_icon_items().row_count() == 0 {
+                refresh_desktop_icons(&ui, &[], false);
+            }
 
-            match result {
-                Ok(()) => ui.set_status_text(
-                    if hidden {
-                        "Ícones da área de trabalho ocultos."
-                    } else {
-                        "Ícones da área de trabalho restaurados."
-                    }
-                    .into(),
-                ),
-                Err(err) => {
-                    // O interruptor volta ao estado real da janela dos ícones.
-                    let actual = icons.visible().map(|visible| !visible).unwrap_or(!hidden);
-                    ui.set_desktop_icons_hidden(actual);
-                    ui.set_status_text(
-                        format!("Falha ao alterar os ícones da área de trabalho: {err:#}").into(),
-                    );
+            persist(&ui, &layouts, active.get());
+            ui.set_status_text(
+                if enabled {
+                    "Ícones da área de trabalho serão ocultados ao iniciar a gravação."
+                } else {
+                    "Ocultação automática de ícones ao gravar desativada."
+                }
+                .into(),
+            );
+        }
+    });
+
+    ui.on_desktop_icon_item_toggled({
+        let weak = ui.as_weak();
+        let layouts = layouts.clone();
+        let active = active.clone();
+
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_recording() {
+                return;
+            }
+
+            let Ok(index) = usize::try_from(index) else {
+                return;
+            };
+            let model = ui.get_desktop_icon_items();
+            let Some(mut item) = model.row_data(index) else {
+                return;
+            };
+
+            item.visible = !item.visible;
+            let name = item.name.to_string();
+            let now_visible = item.visible;
+            model.set_row_data(index, item);
+
+            let count = selected_visible_icons(&ui).len();
+            ui.set_desktop_icons_visible_count(count as i32);
+            persist(&ui, &layouts, active.get());
+            ui.set_status_text(
+                if now_visible {
+                    format!("«{name}» continuará visível ao gravar ({count} selecionado(s)).")
+                } else {
+                    format!("«{name}» será ocultado ao gravar ({count} visível(is)).")
+                }
+                .into(),
+            );
+        }
+    });
+
+    ui.on_desktop_icons_refresh_clicked({
+        let weak = ui.as_weak();
+
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_recording() {
+                return;
+            }
+
+            let selected = selected_visible_icons(&ui);
+            refresh_desktop_icons(&ui, &selected, true);
+        }
+    });
+
+    ui.on_desktop_icons_clear_clicked({
+        let weak = ui.as_weak();
+        let layouts = layouts.clone();
+        let active = active.clone();
+
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_recording() {
+                return;
+            }
+
+            let model = ui.get_desktop_icon_items();
+            for row in 0..model.row_count() {
+                if let Some(mut item) = model.row_data(row)
+                    && item.visible
+                {
+                    item.visible = false;
+                    model.set_row_data(row, item);
                 }
             }
+
+            ui.set_desktop_icons_visible_count(0);
+            persist(&ui, &layouts, active.get());
+            ui.set_status_text("Seleção limpa: todos os ícones serão ocultados ao gravar.".into());
         }
     });
 
@@ -1085,6 +1197,11 @@ pub fn run() -> Result<()> {
         && let Some(capturer) = capturer.as_mut()
     {
         let _ = capturer.stop();
+    }
+    if desktop_icons.is_hidden()
+        && let Err(err) = desktop_icons.show()
+    {
+        log::warn!("falha ao restaurar os ícones ao fechar: {err:#}");
     }
     preview_state.borrow_mut().stop();
     if let Some(audio) = audio_session.borrow_mut().take() {
@@ -2374,6 +2491,8 @@ fn settings_from_ui(
         audio_system_volume: current.audio_system_volume,
         audio_separate: current.audio_separate,
         drop_frames: current.drop_frames,
+        hide_desktop_icons_on_record: ui.get_hide_desktop_icons_on_record(),
+        visible_desktop_icons: selected_visible_icons(ui),
     })
 }
 
@@ -2493,4 +2612,77 @@ fn format_elapsed(elapsed: Duration) -> String {
         (total % 3600) / 60,
         total % 60
     )
+}
+
+/// Nomes dos ícones marcados para permanecerem visíveis durante a gravação.
+fn selected_visible_icons(ui: &AppWindow) -> Vec<String> {
+    let model = ui.get_desktop_icon_items();
+    let mut selected = Vec::new();
+    for row in 0..model.row_count() {
+        if let Some(item) = model.row_data(row)
+            && item.visible
+        {
+            selected.push(item.name.to_string());
+        }
+    }
+    shell::normalize_icon_names(&selected)
+}
+
+/// Atualiza a lista de ícones da área de trabalho preservando os marcados em
+/// `saved_visible` (inclusive nomes salvos que não estejam visíveis no momento).
+fn refresh_desktop_icons(ui: &AppWindow, saved_visible: &[String], report_status: bool) {
+    let saved_normalized = shell::normalize_icon_names(saved_visible);
+    let wanted: HashSet<String> = saved_normalized
+        .iter()
+        .map(|name| name.to_lowercase())
+        .collect();
+
+    let mut names = match shell::list_icons() {
+        Ok(list) => list,
+        Err(err) => {
+            log::debug!("falha ao listar ícones da área de trabalho: {err:#}");
+            if report_status {
+                ui.set_status_text(
+                    format!("Falha ao listar ícones da área de trabalho: {err:#}").into(),
+                );
+            }
+            Vec::new()
+        }
+    };
+
+    let present: HashSet<String> = names.iter().map(|name| name.to_lowercase()).collect();
+    for saved in &saved_normalized {
+        if !present.contains(&saved.to_lowercase()) {
+            names.push(saved.clone());
+        }
+    }
+
+    names.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+
+    let mut visible_count = 0i32;
+    let items: Vec<DesktopIconItem> = names
+        .into_iter()
+        .map(|name| {
+            let visible = wanted.contains(&name.to_lowercase());
+            if visible {
+                visible_count += 1;
+            }
+            DesktopIconItem {
+                name: name.into(),
+                visible,
+            }
+        })
+        .collect();
+
+    let total = items.len();
+    ui.set_desktop_icon_items(ModelRc::new(VecModel::from(items)));
+    ui.set_desktop_icons_visible_count(visible_count);
+
+    if report_status {
+        ui.set_status_text(format!("{total} ícone(s) listado(s) da área de trabalho.").into());
+    }
 }

@@ -229,6 +229,12 @@ pub struct AppSettings {
     pub audio_system_volume: u32,
     pub audio_separate: bool,
     pub drop_frames: bool,
+    /// `true` = oculta os ícones da área de trabalho ao iniciar a gravação e
+    /// restaura ao parar.
+    pub hide_desktop_icons_on_record: bool,
+    /// Nomes dos ícones da área de trabalho que continuam visíveis durante a
+    /// gravação quando a ocultação estiver ativa.
+    pub visible_desktop_icons: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -253,6 +259,8 @@ impl Default for AppSettings {
             audio_system_volume: 100,
             audio_separate: true,
             drop_frames: true,
+            hide_desktop_icons_on_record: false,
+            visible_desktop_icons: Vec::new(),
         }
     }
 }
@@ -293,6 +301,8 @@ impl AppSettings {
             .map(RecordingLayout::sanitized)
             .collect();
         self.active_layout = self.active_layout.min(self.layouts.len().saturating_sub(1));
+        self.visible_desktop_icons =
+            crate::shell::normalize_icon_names(&self.visible_desktop_icons);
         self.mirror_from_active();
 
         self
@@ -413,6 +423,8 @@ mod tests {
             output_dir: PathBuf::from(r"D:\gravacoes"),
             layouts: vec![layout.clone(), RecordingLayout::default()],
             active_layout: 0,
+            hide_desktop_icons_on_record: true,
+            visible_desktop_icons: vec!["Lixeira".to_string(), "Este Computador".to_string()],
             ..AppSettings::default()
         };
 
@@ -495,5 +507,26 @@ mod tests {
         let layout = layout.sanitized();
         assert_eq!(layout.overlay.size_percent, 5);
         assert_eq!(layout.overlay.margin_percent, 20);
+    }
+
+    #[test]
+    fn visible_desktop_icons_are_trimmed_and_deduplicated() {
+        let settings = AppSettings {
+            visible_desktop_icons: vec![
+                "  Lixeira ".to_string(),
+                "".to_string(),
+                "   ".to_string(),
+                "lixeira".to_string(),
+                "Este Computador".to_string(),
+                "ESTE COMPUTADOR".to_string(),
+            ],
+            ..AppSettings::default()
+        }
+        .sanitized();
+
+        assert_eq!(
+            settings.visible_desktop_icons,
+            vec!["Lixeira".to_string(), "Este Computador".to_string()]
+        );
     }
 }

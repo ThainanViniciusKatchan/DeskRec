@@ -6,6 +6,11 @@ export struct MonitorItem {
     details: string,
 }
 
+export struct DesktopIconItem {
+    name: string,
+    visible: bool,
+}
+
 // ---------- COMPONENTES BASE ----------
 
 component Card inherits Rectangle {
@@ -560,7 +565,9 @@ export component AppWindow inherits Window {
     in-out property <string> status-text: "Pronto.";
     in-out property <int> dropped-frames: 0;
     in-out property <string> backend-text: "mock";
-    in-out property <bool> desktop-icons-hidden: false;
+    in-out property <bool> hide-desktop-icons-on-record: false;
+    in-out property <[DesktopIconItem]> desktop-icon-items: [];
+    in-out property <int> desktop-icons-visible-count: 0;
 
     callback start-clicked();
     callback stop-clicked();
@@ -573,6 +580,9 @@ export component AppWindow inherits Window {
     callback layout-duplicate-clicked();
     callback layout-delete-clicked();
     callback desktop-icons-toggled();
+    callback desktop-icon-item-toggled(int);
+    callback desktop-icons-refresh-clicked();
+    callback desktop-icons-clear-clicked();
 
     VerticalLayout {
         padding: 18px;
@@ -1474,98 +1484,226 @@ export component AppWindow inherits Window {
             }
 
             // ========== ABA GERAL E SAÍDA (GLOBAL) ==========
-            if root.settings-tab == 1 : VerticalLayout {
+            if root.settings-tab == 1 : ScrollView {
                 vertical-stretch: 1;
-                alignment: start;
-                spacing: 12px;
 
-                Card {
-                    VerticalLayout {
-                        padding: 16px;
-                        spacing: 10px;
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 12px;
+                    padding-right: 6px;
 
-                        SectionTitle { text: "Pasta de saída (comum a todos os layouts)"; }
-
-                        HorizontalLayout {
-                            height: 34px;
-                            spacing: 8px;
-
-                            LineEdit {
-                                horizontal-stretch: 1;
-                                text <=> root.output-dir;
-                                placeholder-text: "Videos\\DeskRec";
-                                enabled: !root.recording;
-                                edited(text) => { root.settings-changed(); }
-                            }
-
-                            ActionButton {
-                                text: "Escolher pasta…";
-                                height: 34px;
-                                enabled: !root.recording;
-                                clicked => { root.browse-clicked(); }
-                            }
-                        }
-
-                        Text {
-                            text: "Os arquivos recebem data e sequência no nome automaticamente para nunca sobrescrever.";
-                            color: Tokens.text-muted;
-                            font-size: 11px;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-
-                Card {
-                    VerticalLayout {
-                        padding: 16px;
-                        spacing: 10px;
-
-                        SectionTitle { text: "Área de trabalho"; }
-
-                        HorizontalLayout {
-                            height: 26px;
+                    Card {
+                        VerticalLayout {
+                            padding: 16px;
                             spacing: 10px;
 
+                            SectionTitle { text: "Pasta de saída (comum a todos os layouts)"; }
+
+                            HorizontalLayout {
+                                height: 34px;
+                                spacing: 8px;
+
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    text <=> root.output-dir;
+                                    placeholder-text: "Videos\\DeskRec";
+                                    enabled: !root.recording;
+                                    edited(text) => { root.settings-changed(); }
+                                }
+
+                                ActionButton {
+                                    text: "Escolher pasta…";
+                                    height: 34px;
+                                    enabled: !root.recording;
+                                    clicked => { root.browse-clicked(); }
+                                }
+                            }
+
                             Text {
-                                text: "Ocultar ícones da área de trabalho";
-                                color: Tokens.text-primary;
-                                font-size: 12px;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
+                                text: "Os arquivos recebem data e sequência no nome automaticamente para nunca sobrescrever.";
+                                color: Tokens.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
                             }
-
-                            ToggleSwitch {
-                                checked <=> root.desktop-icons-hidden;
-                                toggled => { root.desktop-icons-toggled(); }
-                            }
-                        }
-
-                        Text {
-                            text: "Some com os ícones sem mexer no papel de parede; o DeskRec reaplica o estado se o Explorer reiniciar e restaura ao fechar.";
-                            color: Tokens.text-muted;
-                            font-size: 11px;
-                            wrap: word-wrap;
                         }
                     }
-                }
 
-                Card {
-                    VerticalLayout {
-                        padding: 16px;
-                        spacing: 6px;
+                    Card {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 10px;
 
-                        SectionTitle { text: "Diagnóstico do sistema"; }
+                            SectionTitle { text: "Área de trabalho"; }
 
-                        Text {
-                            text: "Backend ativo: " + root.backend-text;
-                            color: Tokens.text-secondary;
-                            font-size: 12px;
+                            HorizontalLayout {
+                                height: 26px;
+                                spacing: 10px;
+
+                                Text {
+                                    text: "Ocultar ícones da área de trabalho ao gravar";
+                                    color: Tokens.text-primary;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+
+                                ToggleSwitch {
+                                    checked <=> root.hide-desktop-icons-on-record;
+                                    interactive: !root.recording;
+                                    toggled => { root.desktop-icons-toggled(); }
+                                }
+                            }
+
+                            Text {
+                                text: "Os ícones só são ocultados ao iniciar a gravação e voltam automaticamente ao parar. O papel de parede não é afetado.";
+                                color: Tokens.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+
+                            if root.hide-desktop-icons-on-record : VerticalLayout {
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    height: 28px;
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: root.desktop-icons-visible-count > 0
+                                            ? "Ícones que continuarão visíveis (" + root.desktop-icons-visible-count + ")"
+                                            : "Ícones que continuarão visíveis (nenhum — oculta todos)";
+                                        color: Tokens.text-secondary;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+
+                                    ActionButton {
+                                        text: "Limpar";
+                                        variant: 3;
+                                        height: 28px;
+                                        enabled: !root.recording && root.desktop-icons-visible-count > 0;
+                                        clicked => { root.desktop-icons-clear-clicked(); }
+                                    }
+
+                                    ActionButton {
+                                        text: "Atualizar";
+                                        height: 28px;
+                                        enabled: !root.recording;
+                                        clicked => { root.desktop-icons-refresh-clicked(); }
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 156px;
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: Tokens.border;
+                                    background: Tokens.bg-preview;
+                                    clip: true;
+
+                                    ScrollView {
+                                        x: 6px;
+                                        y: 6px;
+                                        width: parent.width - 12px;
+                                        height: parent.height - 12px;
+
+                                        VerticalLayout {
+                                            alignment: start;
+                                            spacing: 3px;
+
+                                            if root.desktop-icon-items.length == 0 : Text {
+                                                text: "Nenhum ícone encontrado na área de trabalho. Clique em Atualizar.";
+                                                color: Tokens.text-muted;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+
+                                            for item[i] in root.desktop-icon-items : Rectangle {
+                                                height: 30px;
+                                                border-radius: 6px;
+                                                opacity: !root.recording ? 1.0 : 0.65;
+                                                background: item.visible ? Tokens.accent-soft
+                                                          : (row-ta.has-hover && !root.recording ? Tokens.bg-hover : Tokens.transparent);
+                                                border-width: 1px;
+                                                border-color: item.visible ? Tokens.accent-border : Tokens.transparent;
+
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 10px;
+                                                    spacing: 8px;
+
+                                                    VerticalLayout {
+                                                        alignment: center;
+                                                        Rectangle {
+                                                            width: 16px;
+                                                            height: 16px;
+                                                            border-radius: 4px;
+                                                            border-width: 1px;
+                                                            border-color: item.visible ? Tokens.accent : Tokens.border;
+                                                            background: item.visible ? Tokens.accent : Tokens.bg-elevated;
+
+                                                            Text {
+                                                                text: item.visible ? "✓" : "";
+                                                                color: Tokens.on-accent;
+                                                                font-size: 11px;
+                                                                font-weight: 700;
+                                                                horizontal-alignment: center;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                    }
+
+                                                    Text {
+                                                        text: item.name;
+                                                        color: item.visible ? Tokens.on-accent : Tokens.text-primary;
+                                                        font-size: 12px;
+                                                        font-weight: item.visible ? 600 : 400;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                        horizontal-stretch: 1;
+                                                    }
+
+                                                    if item.visible : Text {
+                                                        text: "Visível";
+                                                        color: Tokens.selected-detail;
+                                                        font-size: 11px;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                row-ta := TouchArea {
+                                                    enabled: !root.recording;
+                                                    mouse-cursor: !root.recording ? pointer : default;
+                                                    clicked => { root.desktop-icon-item-toggled(i); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        Text {
-                            text: "Status atual: " + root.status-text;
-                            color: Tokens.text-muted;
-                            font-size: 11px;
-                            wrap: word-wrap;
+                    }
+
+                    Card {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 6px;
+
+                            SectionTitle { text: "Diagnóstico do sistema"; }
+
+                            Text {
+                                text: "Backend ativo: " + root.backend-text;
+                                color: Tokens.text-secondary;
+                                font-size: 12px;
+                            }
+                            Text {
+                                text: "Status atual: " + root.status-text;
+                                color: Tokens.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
                         }
                     }
                 }
