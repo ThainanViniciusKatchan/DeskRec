@@ -11,3 +11,4 @@ pub mod overlay;
 pub mod pipeline;
 pub mod preview;
 pub mod settings;
+pub mod shell;

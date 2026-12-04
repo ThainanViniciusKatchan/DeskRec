@@ -1161,6 +1161,7 @@ dependencies = [
  "time",
  "tokio",
  "windows-capture",
+ "windows-sys 0.61.2",
  "x11rb",
 ]
 

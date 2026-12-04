@@ -560,6 +560,7 @@ export component AppWindow inherits Window {
     in-out property <string> status-text: "Pronto.";
     in-out property <int> dropped-frames: 0;
     in-out property <string> backend-text: "mock";
+    in-out property <bool> desktop-icons-hidden: false;
 
     callback start-clicked();
     callback stop-clicked();
@@ -571,6 +572,7 @@ export component AppWindow inherits Window {
     callback layout-new-clicked();
     callback layout-duplicate-clicked();
     callback layout-delete-clicked();
+    callback desktop-icons-toggled();
 
     VerticalLayout {
         padding: 18px;
@@ -1506,6 +1508,40 @@ export component AppWindow inherits Window {
 
                         Text {
                             text: "Os arquivos recebem data e sequência no nome automaticamente para nunca sobrescrever.";
+                            color: Tokens.text-muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                Card {
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+
+                        SectionTitle { text: "Área de trabalho"; }
+
+                        HorizontalLayout {
+                            height: 26px;
+                            spacing: 10px;
+
+                            Text {
+                                text: "Ocultar ícones da área de trabalho";
+                                color: Tokens.text-primary;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+
+                            ToggleSwitch {
+                                checked <=> root.desktop-icons-hidden;
+                                toggled => { root.desktop-icons-toggled(); }
+                            }
+                        }
+
+                        Text {
+                            text: "Some com os ícones sem mexer no papel de parede; o DeskRec reaplica o estado se o Explorer reiniciar e restaura ao fechar.";
                             color: Tokens.text-muted;
                             font-size: 11px;
                             wrap: word-wrap;

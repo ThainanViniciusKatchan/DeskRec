@@ -38,6 +38,7 @@ use deskrec::overlay::{CameraSlot, CameraTap, OverlaySink};
 use deskrec::pipeline::{self, PipelineStats, RecordingConfig, RecordingHandle};
 use deskrec::preview::{self, PreviewBuffer, PreviewTap};
 use deskrec::settings::{AppSettings, CameraCorner, CameraOverlay, CaptureSource, RecordingLayout};
+use deskrec::shell::DesktopIcons;
 use slint::{
     ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel,
 };
@@ -118,6 +119,12 @@ pub fn run() -> Result<()> {
     let mut capturer = capture::create().ok();
     let mut displays: Vec<DisplayInfo> = Vec::new();
     let mut windows: Vec<WindowInfo> = Vec::new();
+
+    // Interruptor dos ícones da área de trabalho: o watcher mantém o estado
+    // oculto mesmo que o Explorer reinicie, e o `Drop` devolve os ícones
+    // quando a janela (e este `Rc`) é liberada.
+    let desktop_icons = Rc::new(DesktopIcons::spawn(Duration::from_millis(500)));
+    ui.set_desktop_icons_hidden(!desktop_icons.visible().unwrap_or(true));
     let mut backend = "indisponível".to_string();
     let mut status = "Backend de captura indisponível nesta plataforma.".to_string();
 
@@ -1027,6 +1034,37 @@ pub fn run() -> Result<()> {
                     persist(&ui, &layouts, active.get());
                 }
                 None => ui.set_status_text("Seleção de pasta cancelada.".into()),
+            }
+        }
+    });
+
+    ui.on_desktop_icons_toggled({
+        let weak = ui.as_weak();
+        let icons = Rc::clone(&desktop_icons);
+
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+
+            let hidden = ui.get_desktop_icons_hidden();
+            let result = if hidden { icons.hide() } else { icons.show() };
+
+            match result {
+                Ok(()) => ui.set_status_text(
+                    if hidden {
+                        "Ícones da área de trabalho ocultos."
+                    } else {
+                        "Ícones da área de trabalho restaurados."
+                    }
+                    .into(),
+                ),
+                Err(err) => {
+                    // O interruptor volta ao estado real da janela dos ícones.
+                    let actual = icons.visible().map(|visible| !visible).unwrap_or(!hidden);
+                    ui.set_desktop_icons_hidden(actual);
+                    ui.set_status_text(
+                        format!("Falha ao alterar os ícones da área de trabalho: {err:#}").into(),
+                    );
+                }
             }
         }
     });
