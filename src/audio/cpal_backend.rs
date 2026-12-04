@@ -36,7 +36,9 @@ const QUEUE_BLOCKS: usize = 8;
 /// Dispositivos Bluetooth podem levar segundos para abrir o endpoint.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_INIT_TIMEOUT: Duration = Duration::from_secs(10);
-const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// O `.m4a` é gravado fragmentado, então o ffmpeg não reescreve o arquivo no
+/// final; o prazo cobre só o fechamento do contêiner.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Limite de ganho aceito pelo backend (0% a 400% na UI).
 const MAX_GAIN: f32 = 4.0;
 
@@ -120,10 +122,9 @@ pub fn start(request: &AudioRequest) -> Result<AudioSession> {
         let output = audio_path_for(&request.video, role);
 
         let Some(device) = device else {
-            session.notes.push(format!(
-                "{}: nenhum dispositivo selecionado",
-                role.label()
-            ));
+            session
+                .notes
+                .push(format!("{}: nenhum dispositivo selecionado", role.label()));
             continue;
         };
 
@@ -131,7 +132,9 @@ pub fn start(request: &AudioRequest) -> Result<AudioSession> {
             Ok(handle) => session.handles.push(handle),
             Err(err) => {
                 log::warn!("áudio {} indisponível: {err:#}", role.label());
-                session.notes.push(format!("{} indisponível: {err:#}", role.label()));
+                session
+                    .notes
+                    .push(format!("{} indisponível: {err:#}", role.label()));
             }
         }
     }
@@ -213,19 +216,14 @@ fn start_one(
             let device = find_device(&host, source, &capture_name)?;
             log::debug!("dispositivo de áudio aberto: {capture_name}");
 
-            let stream = match build_stream(
-                &device,
-                &config,
-                sample_format,
-                samples_tx,
-                capture_stats,
-            ) {
-                Ok(stream) => stream,
-                Err(err) => {
-                    let _ = ready_tx.send(Err(format!("{err:#}")));
-                    return Err(err);
-                }
-            };
+            let stream =
+                match build_stream(&device, &config, sample_format, samples_tx, capture_stats) {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(format!("{err:#}")));
+                        return Err(err);
+                    }
+                };
 
             stream
                 .play()
@@ -340,7 +338,9 @@ where
                 let block = std::mem::take(&mut scratch);
                 match samples.try_send(block) {
                     Ok(()) => {
-                        stats.captured.fetch_add(data.len() as u64, Ordering::Relaxed);
+                        stats
+                            .captured
+                            .fetch_add(data.len() as u64, Ordering::Relaxed);
                     }
                     // Fila cheia: descarta o bloco inteiro, sem travar o áudio.
                     Err(TrySendError::Full(block)) | Err(TrySendError::Disconnected(block)) => {
@@ -372,6 +372,11 @@ fn write_aac(
         .args(["-ac", &spec.channels.to_string()])
         .args(["-i", "-"])
         .args(["-c:a", "aac", "-b:a", "192k"])
+        // MP4 fragmentado com fragmentos de ~1 s: o arquivo fica válido mesmo
+        // se a gravação for interrompida. `frag_keyframe` geraria um fragmento
+        // por quadro de AAC (todo quadro é keyframe).
+        .args(["-movflags", "+empty_moov+default_base_moof"])
+        .args(["-frag_duration", "1000000"])
         .args(["-f", "mp4"])
         .arg(output)
         .stdin(Stdio::piped())
@@ -380,7 +385,10 @@ fn write_aac(
         .spawn()
         .with_context(|| format!("falha ao executar `{}` para o áudio", ffmpeg_bin()))?;
 
-    let mut stdin = BufWriter::with_capacity(1 << 18, child.stdin.take().context("stdin do áudio indisponível")?);
+    let mut stdin = BufWriter::with_capacity(
+        1 << 18,
+        child.stdin.take().context("stdin do áudio indisponível")?,
+    );
     let mut bytes: Vec<u8> = Vec::with_capacity(4096);
     let mut silence: Vec<u8> = Vec::new();
 
@@ -413,7 +421,9 @@ fn write_aac(
                 .write_all(&silence)
                 .context("falha ao escrever silêncio no ffmpeg")?;
             frames_written += deficit;
-            stats.written.fetch_add(sample_count as u64, Ordering::Relaxed);
+            stats
+                .written
+                .fetch_add(sample_count as u64, Ordering::Relaxed);
         }
 
         if let Some(block) = block {
@@ -430,7 +440,9 @@ fn write_aac(
                 .context("falha ao enviar áudio para o ffmpeg")?;
 
             frames_written += block.len() as u64 / channels;
-            stats.written.fetch_add(block.len() as u64, Ordering::Relaxed);
+            stats
+                .written
+                .fetch_add(block.len() as u64, Ordering::Relaxed);
         }
     }
 

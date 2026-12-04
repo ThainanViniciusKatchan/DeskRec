@@ -37,9 +37,7 @@ use deskrec::encoder::{Container, PixelFormat, VideoCodec};
 use deskrec::overlay::{CameraSlot, CameraTap, OverlaySink};
 use deskrec::pipeline::{self, PipelineStats, RecordingConfig, RecordingHandle};
 use deskrec::preview::{self, PreviewBuffer, PreviewTap};
-use deskrec::settings::{
-    AppSettings, CameraCorner, CameraOverlay, CaptureSource, RecordingLayout,
-};
+use deskrec::settings::{AppSettings, CameraCorner, CameraOverlay, CaptureSource, RecordingLayout};
 use slint::{
     ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel,
 };
@@ -47,9 +45,71 @@ use slint::{
 use crate::{AppWindow, MonitorItem};
 
 /// Frames por segundo da sessão de preview (a gravação usa o fps escolhido).
-const PREVIEW_FPS: u32 = 10;
-/// Cadência do timer que copia o preview para a interface.
-const PREVIEW_TICK: Duration = Duration::from_millis(120);
+///
+/// Acompanha a cadência típica de uma webcam: com 10 fps uma tela parada não
+/// denuncia nada, mas a câmera (troca de layout para câmera, inclusive durante
+/// a gravação) fica com a imagem visivelmente lenta.
+const PREVIEW_FPS: u32 = 30;
+/// Cadência do timer que copia o preview para a interface (~30 imagens/s).
+const PREVIEW_TICK: Duration = Duration::from_millis(33);
+/// Espera sem novas mudanças antes de guardar o layout e reiniciar o preview.
+///
+/// Sliders e caixas de texto disparam `settings-changed` continuamente; sem o
+/// debounce cada passo do arrasto gravava o JSON e reabria a captura/câmera.
+const SETTINGS_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Listas de dispositivos de áudio já enumerados (índices usados pela UI).
+#[derive(Clone)]
+struct AudioDevices {
+    mic: Rc<RefCell<Vec<AudioDevice>>>,
+    system: Rc<RefCell<Vec<AudioDevice>>>,
+}
+
+/// Resultado de uma enumeração de câmeras (erro já em texto: atravessa threads).
+type CameraScanResult = Result<Vec<CameraInfo>, String>;
+
+/// Enumeração de câmeras feita fora da thread da UI.
+///
+/// `camera::devices()` executa um ffmpeg por câmera (segundos com mais de um
+/// dispositivo), então roda numa thread própria e o resultado é aplicado pelo
+/// timer do preview. Enquanto ela corre, o preview não é reiniciado para não
+/// disputar o dispositivo.
+#[derive(Default)]
+struct DeviceScan {
+    pending: Arc<Mutex<Option<CameraScanResult>>>,
+    running: Arc<AtomicBool>,
+}
+
+impl DeviceScan {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inicia a enumeração; chamadas repetidas enquanto ela corre são ignoradas.
+    fn start(&self) {
+        if self.running.swap(true, Ordering::Relaxed) {
+            return;
+        }
+
+        let pending = self.pending.clone();
+        let running = self.running.clone();
+        std::thread::spawn(move || {
+            let result = camera::devices().map_err(|err| format!("{err:#}"));
+            if let Ok(mut slot) = pending.lock() {
+                *slot = Some(result);
+            }
+            running.store(false, Ordering::Relaxed);
+        });
+    }
+
+    fn take(&self) -> Option<CameraScanResult> {
+        self.pending.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+}
 
 pub fn run() -> Result<()> {
     let ui = AppWindow::new().context("falha ao criar a janela do Slint")?;
@@ -95,7 +155,8 @@ pub fn run() -> Result<()> {
         log::warn!("falha ao enumerar câmeras: {err:#}");
     }
 
-    let layouts: Rc<RefCell<Vec<RecordingLayout>>> = Rc::new(RefCell::new(settings.layouts.clone()));
+    let layouts: Rc<RefCell<Vec<RecordingLayout>>> =
+        Rc::new(RefCell::new(settings.layouts.clone()));
     let active: Rc<Cell<usize>> = Rc::new(Cell::new(settings.active_layout));
 
     ui.set_monitors(monitor_model(&displays));
@@ -132,15 +193,10 @@ pub fn run() -> Result<()> {
     let preview_state = Rc::new(RefCell::new(Preview::new()));
     // Pede ao timer do preview que (re)inicie a sessão ao vivo.
     let preview_dirty = Arc::new(AtomicBool::new(true));
+    let camera_scan = Rc::new(DeviceScan::new());
 
     // Seleções do layout ativo e lista inicial de dispositivos de áudio.
-    select_saved(
-        &ui,
-        &active_layout,
-        &displays,
-        &windows,
-        &cameras,
-    );
+    select_saved(&ui, &active_layout, &displays, &windows, &cameras);
     if active_layout.audio_source.is_enabled()
         && let Err(err) = refresh_audio_devices(
             &ui,
@@ -164,15 +220,27 @@ pub fn run() -> Result<()> {
         let cameras = cameras.clone();
         let capture_worker = capture_worker.clone();
         let preview_dirty = preview_dirty.clone();
+        let camera_scan = camera_scan.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
 
-            // Não consome o pedido enquanto a gravação não terminar: o preview
+            // Enumeração de câmeras pedida pelo botão "Atualizar": aplica o
+            // resultado e reinicia o preview com a lista nova.
+            if let Some(result) = camera_scan.take() {
+                apply_camera_scan(&ui, &cameras, result);
+                preview_state.borrow_mut().stop();
+                ui.set_preview_active(false);
+                preview_dirty.store(true, Ordering::Relaxed);
+            }
+
+            // Não consome o pedido enquanto a gravação não terminar (nem
+            // enquanto uma enumeração de câmeras estiver aberta): o preview
             // volta assim que os arquivos forem fechados.
             if preview_dirty.load(Ordering::Relaxed)
                 && !ui.get_recording()
                 && capture_worker.borrow().is_none()
+                && !camera_scan.is_running()
             {
                 preview_dirty.store(false, Ordering::Relaxed);
                 refresh_preview(&ui, &preview_state, &displays, &windows, &cameras);
@@ -593,8 +661,10 @@ pub fn run() -> Result<()> {
 
     ui.on_audio_source_changed({
         let weak = ui.as_weak();
-        let mic_devices = mic_devices.clone();
-        let system_devices = system_devices.clone();
+        let audio = AudioDevices {
+            mic: mic_devices.clone(),
+            system: system_devices.clone(),
+        };
         let layouts = layouts.clone();
         let active = active.clone();
         let displays = displays.clone();
@@ -604,22 +674,13 @@ pub fn run() -> Result<()> {
         move || {
             let Some(ui) = weak.upgrade() else { return };
 
-            if let Err(err) =
-                refresh_audio_devices(&ui, &mic_devices, &system_devices, None, None)
-            {
+            if let Err(err) = refresh_audio_devices(&ui, &audio.mic, &audio.system, None, None) {
                 log::warn!("falha ao listar dispositivos de áudio: {err}");
                 ui.set_status_text(format!("Falha ao listar dispositivos de áudio: {err}").into());
             }
 
             store_active(
-                &ui,
-                &layouts,
-                &active,
-                &displays,
-                &windows,
-                &cameras,
-                &mic_devices,
-                &system_devices,
+                &ui, &layouts, &active, &displays, &windows, &cameras, &audio,
             );
             persist(&ui, &layouts, active.get());
         }
@@ -630,9 +691,9 @@ pub fn run() -> Result<()> {
         let capturer = capturer.clone();
         let displays = displays.clone();
         let windows = windows.clone();
-        let cameras = cameras.clone();
         let preview_state = preview_state.clone();
         let preview_dirty = preview_dirty.clone();
+        let camera_scan = camera_scan.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -645,7 +706,9 @@ pub fn run() -> Result<()> {
 
             match ui.get_video_source() {
                 1 => refresh_windows(&ui, &capturer, &windows),
-                2 => refresh_cameras(&ui, &cameras),
+                // Enumerar câmeras abre um ffmpeg por dispositivo: fora da
+                // thread da UI, aplicado pelo timer do preview.
+                2 => camera_scan.start(),
                 _ => {
                     if let Ok(mut guard) = capturer.lock()
                         && let Some(capturer) = guard.as_mut()
@@ -657,8 +720,9 @@ pub fn run() -> Result<()> {
                                 ui.set_selected_monitor(selected);
                                 *displays.borrow_mut() = list;
                             }
-                            Err(err) => ui
-                                .set_status_text(format!("Falha ao listar monitores: {err}").into()),
+                            Err(err) => ui.set_status_text(
+                                format!("Falha ao listar monitores: {err}").into(),
+                            ),
                         }
                     }
                 }
@@ -666,48 +730,65 @@ pub fn run() -> Result<()> {
         }
     });
 
-    ui.on_settings_changed({
+    // Guardar o layout, gravar o JSON e reiniciar o preview uma única vez por
+    // rajada de mudanças (e não a cada passo de slider).
+    let settings_debounce = Rc::new(Timer::default());
+    let last_source = Rc::new(Cell::new(ui.get_video_source()));
+
+    let apply_settings: Rc<dyn Fn()> = Rc::new({
         let weak = ui.as_weak();
         let capturer = capturer.clone();
         let displays = displays.clone();
         let windows = windows.clone();
         let cameras = cameras.clone();
-        let mic_devices = mic_devices.clone();
-        let system_devices = system_devices.clone();
+        let audio = AudioDevices {
+            mic: mic_devices.clone(),
+            system: system_devices.clone(),
+        };
         let layouts = layouts.clone();
         let active = active.clone();
         let preview_dirty = preview_dirty.clone();
+        let last_source = last_source.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
 
-            // A lista de fontes é preguiçosa: só enumera quando precisa.
-            match ui.get_video_source() {
-                1 if windows.borrow().is_empty() => refresh_windows(&ui, &capturer, &windows),
+            // A lista de fontes é preguiçosa: só enumera quando precisa — e
+            // sempre que a fonte muda, para a lista não ficar desatualizada.
+            let source = ui.get_video_source();
+            let source_changed = source != last_source.get();
+            last_source.set(source);
+
+            match source {
+                1 if source_changed || windows.borrow().is_empty() => {
+                    refresh_windows(&ui, &capturer, &windows);
+                }
                 2 if cameras.borrow().is_empty() => refresh_cameras(&ui, &cameras),
                 _ => {}
             }
 
-            if ui.get_overlay_enabled()
-                && ui.get_video_source() != 2
-                && cameras.borrow().is_empty()
-            {
+            if ui.get_overlay_enabled() && source != 2 && cameras.borrow().is_empty() {
                 refresh_cameras(&ui, &cameras);
             }
 
             store_active(
-                &ui,
-                &layouts,
-                &active,
-                &displays,
-                &windows,
-                &cameras,
-                &mic_devices,
-                &system_devices,
+                &ui, &layouts, &active, &displays, &windows, &cameras, &audio,
             );
             ui.set_layouts(layout_model(&layouts.borrow()));
             persist(&ui, &layouts, active.get());
             preview_dirty.store(true, Ordering::Relaxed);
+        }
+    });
+
+    ui.on_settings_changed({
+        let debounce = settings_debounce.clone();
+        let apply_settings = apply_settings.clone();
+
+        move || {
+            debounce.start(TimerMode::SingleShot, SETTINGS_DEBOUNCE, {
+                let apply_settings = apply_settings.clone();
+                move || (apply_settings)()
+            });
         }
     });
 
@@ -717,8 +798,10 @@ pub fn run() -> Result<()> {
         let displays = displays.clone();
         let windows = windows.clone();
         let cameras = cameras.clone();
-        let mic_devices = mic_devices.clone();
-        let system_devices = system_devices.clone();
+        let audio = AudioDevices {
+            mic: mic_devices.clone(),
+            system: system_devices.clone(),
+        };
         let layouts = layouts.clone();
         let active = active.clone();
         let capture_worker = capture_worker.clone();
@@ -738,14 +821,7 @@ pub fn run() -> Result<()> {
             // ficam travados), então não há o que guardar no layout anterior.
             if !live_recording {
                 store_active(
-                    &ui,
-                    &layouts,
-                    &active,
-                    &displays,
-                    &windows,
-                    &cameras,
-                    &mic_devices,
-                    &system_devices,
+                    &ui, &layouts, &active, &displays, &windows, &cameras, &audio,
                 );
             }
 
@@ -775,19 +851,19 @@ pub fn run() -> Result<()> {
                 return;
             }
 
-            load_layout(
-                &ui,
-                &layout,
-                &capturer,
-                &displays,
-                &windows,
-                &cameras,
-                &mic_devices,
-                &system_devices,
+            let warnings = load_layout(
+                &ui, &layout, &capturer, &displays, &windows, &cameras, &audio,
             );
             ui.set_layouts(layout_model(&layouts.borrow()));
             persist(&ui, &layouts, active.get());
-            ui.set_status_text(format!("Layout «{}» ativo.", layout.name).into());
+            ui.set_status_text(
+                format!(
+                    "Layout «{}» ativo{}.",
+                    layout.name,
+                    join_warnings(&warnings)
+                )
+                .into(),
+            );
             preview_dirty.store(true, Ordering::Relaxed);
         }
     });
@@ -798,8 +874,10 @@ pub fn run() -> Result<()> {
         let displays = displays.clone();
         let windows = windows.clone();
         let cameras = cameras.clone();
-        let mic_devices = mic_devices.clone();
-        let system_devices = system_devices.clone();
+        let audio = AudioDevices {
+            mic: mic_devices.clone(),
+            system: system_devices.clone(),
+        };
         let layouts = layouts.clone();
         let active = active.clone();
         let preview_dirty = preview_dirty.clone();
@@ -811,14 +889,7 @@ pub fn run() -> Result<()> {
             }
 
             store_active(
-                &ui,
-                &layouts,
-                &active,
-                &displays,
-                &windows,
-                &cameras,
-                &mic_devices,
-                &system_devices,
+                &ui, &layouts, &active, &displays, &windows, &cameras, &audio,
             );
 
             let index = active_index(&layouts.borrow(), active.get());
@@ -832,19 +903,14 @@ pub fn run() -> Result<()> {
             ui.set_selected_layout(index as i32);
 
             let layout = layouts.borrow()[index].clone();
-            load_layout(
-                &ui,
-                &layout,
-                &capturer,
-                &displays,
-                &windows,
-                &cameras,
-                &mic_devices,
-                &system_devices,
+            let warnings = load_layout(
+                &ui, &layout, &capturer, &displays, &windows, &cameras, &audio,
             );
             ui.set_layouts(layout_model(&layouts.borrow()));
             persist(&ui, &layouts, active.get());
-            ui.set_status_text(format!("Layout «{name}» criado.").into());
+            ui.set_status_text(
+                format!("Layout «{name}» criado{}.", join_warnings(&warnings)).into(),
+            );
             preview_dirty.store(true, Ordering::Relaxed);
         }
     });
@@ -854,8 +920,10 @@ pub fn run() -> Result<()> {
         let displays = displays.clone();
         let windows = windows.clone();
         let cameras = cameras.clone();
-        let mic_devices = mic_devices.clone();
-        let system_devices = system_devices.clone();
+        let audio = AudioDevices {
+            mic: mic_devices.clone(),
+            system: system_devices.clone(),
+        };
         let layouts = layouts.clone();
         let active = active.clone();
 
@@ -866,14 +934,7 @@ pub fn run() -> Result<()> {
             }
 
             store_active(
-                &ui,
-                &layouts,
-                &active,
-                &displays,
-                &windows,
-                &cameras,
-                &mic_devices,
-                &system_devices,
+                &ui, &layouts, &active, &displays, &windows, &cameras, &audio,
             );
 
             let index = active_index(&layouts.borrow(), active.get());
@@ -899,8 +960,10 @@ pub fn run() -> Result<()> {
         let displays = displays.clone();
         let windows = windows.clone();
         let cameras = cameras.clone();
-        let mic_devices = mic_devices.clone();
-        let system_devices = system_devices.clone();
+        let audio = AudioDevices {
+            mic: mic_devices.clone(),
+            system: system_devices.clone(),
+        };
         let layouts = layouts.clone();
         let active = active.clone();
         let preview_dirty = preview_dirty.clone();
@@ -924,22 +987,17 @@ pub fn run() -> Result<()> {
             ui.set_selected_layout(index as i32);
 
             let layout = layouts.borrow()[index].clone();
-            load_layout(
-                &ui,
-                &layout,
-                &capturer,
-                &displays,
-                &windows,
-                &cameras,
-                &mic_devices,
-                &system_devices,
+            let warnings = load_layout(
+                &ui, &layout, &capturer, &displays, &windows, &cameras, &audio,
             );
             ui.set_layouts(layout_model(&layouts.borrow()));
             persist(&ui, &layouts, active.get());
             ui.set_status_text(
                 format!(
-                    "Layout «{}» excluído; «{}» está ativo.",
-                    removed.name, layout.name
+                    "Layout «{}» excluído; «{}» está ativo{}.",
+                    removed.name,
+                    layout.name,
+                    join_warnings(&warnings)
                 )
                 .into(),
             );
@@ -975,8 +1033,11 @@ pub fn run() -> Result<()> {
 
     let result = ui.run().context("erro no loop de eventos do Slint");
 
-    // Última gravação de preferências cobre texto digitado sem `edited`.
-    persist(&ui, &layouts, active.get());
+    // Última gravação de preferências cobre texto digitado sem `edited` e o
+    // que ainda estivesse esperando o debounce. Aqui a escrita é síncrona: um
+    // thread destacado morreria junto com o processo.
+    (apply_settings)();
+    persist_now(&ui, &layouts, active.get());
 
     // Fechar a janela durante a gravação também precisa finalizar os arquivos.
     if let Some(worker) = capture_worker.borrow_mut().take() {
@@ -1393,7 +1454,11 @@ impl Preview {
             PreviewSession::Camera(session) => session.is_running(),
         };
 
-        session && self.overlay_camera.as_ref().is_none_or(|camera| camera.is_running())
+        session
+            && self
+                .overlay_camera
+                .as_ref()
+                .is_none_or(|camera| camera.is_running())
     }
 
     fn stop(&mut self) {
@@ -1557,11 +1622,7 @@ fn start_preview(
                 sink = Box::new(OverlaySink::new(Some(sink), slot.clone(), config));
 
                 let fps = PREVIEW_FPS.min(camera.fps.max(1));
-                overlay_camera = Some(camera::start(
-                    &camera,
-                    fps,
-                    Box::new(CameraTap::new(slot)),
-                )?);
+                overlay_camera = Some(camera::start(&camera, fps, Box::new(CameraTap::new(slot)))?);
             }
 
             let mut capturer = capture::create().context("backend de captura indisponível")?;
@@ -1571,8 +1632,11 @@ fn start_preview(
         }
         PreviewSource::Camera(camera) => {
             let fps = PREVIEW_FPS.min(camera.fps.max(1));
-            let session =
-                camera::start(&camera, fps, Box::new(PreviewTap::new(None, buffer.clone())))?;
+            let session = camera::start(
+                &camera,
+                fps,
+                Box::new(PreviewTap::new(None, buffer.clone())),
+            )?;
 
             Ok((PreviewSession::Camera(session), None))
         }
@@ -1762,7 +1826,8 @@ fn refresh_windows(
             ui.set_selected_window(selected);
             ui.set_status_text(
                 if list.is_empty() {
-                    "Nenhuma janela ativa no momento.".to_string()
+                    "Nenhuma janela ativa no momento. Janelas minimizadas não são listadas."
+                        .to_string()
                 } else {
                     format!("{} janela(s) ativa(s) no momento.", list.len())
                 }
@@ -1805,6 +1870,53 @@ fn refresh_cameras(ui: &AppWindow, cameras: &Rc<RefCell<Vec<CameraInfo>>>) {
         Err(err) => {
             log::warn!("falha ao listar câmeras: {err:#}");
             ui.set_status_text(format!("Falha ao listar câmeras: {err:#}").into());
+        }
+    }
+}
+
+/// Aplica a lista de câmeras vinda da enumeração em segundo plano.
+///
+/// Mantém a seleção atual pelo nome (o índice muda quando um dispositivo é
+/// conectado ou removido) e informa quando nenhuma câmera foi encontrada.
+fn apply_camera_scan(
+    ui: &AppWindow,
+    cameras: &Rc<RefCell<Vec<CameraInfo>>>,
+    result: CameraScanResult,
+) {
+    let selected_name = cameras
+        .borrow()
+        .get(ui.get_selected_camera().max(0) as usize)
+        .map(|camera| camera.name.clone());
+    let overlay_name = cameras
+        .borrow()
+        .get(ui.get_overlay_camera().max(0) as usize)
+        .map(|camera| camera.name.clone());
+
+    match result {
+        Ok(list) => {
+            let selected = selected_name
+                .and_then(|name| list.iter().position(|camera| camera.name == name))
+                .unwrap_or(0);
+            let overlay = overlay_name
+                .and_then(|name| list.iter().position(|camera| camera.name == name))
+                .unwrap_or(selected);
+
+            ui.set_camera_items(camera_model(&list));
+            ui.set_selected_camera(selected as i32);
+            ui.set_overlay_camera(overlay as i32);
+            ui.set_status_text(
+                if list.is_empty() {
+                    "Nenhuma câmera encontrada.".to_string()
+                } else {
+                    format!("{} câmera(s) detectada(s).", list.len())
+                }
+                .into(),
+            );
+            *cameras.borrow_mut() = list;
+        }
+        Err(err) => {
+            log::warn!("falha ao listar câmeras: {err}");
+            ui.set_status_text(format!("Falha ao listar câmeras: {err}").into());
         }
     }
 }
@@ -1958,8 +2070,16 @@ fn apply_layout(ui: &AppWindow, layout: &RecordingLayout) {
     ui.set_layout_name(layout.name.clone().into());
     ui.set_video_source(source_index(layout.source));
     ui.set_fps(layout.fps as i32);
-    ui.set_codec(if layout.codec == VideoCodec::H265 { 1 } else { 0 });
-    ui.set_container(if layout.container == Container::Mp4 { 1 } else { 0 });
+    ui.set_codec(if layout.codec == VideoCodec::H265 {
+        1
+    } else {
+        0
+    });
+    ui.set_container(if layout.container == Container::Mp4 {
+        1
+    } else {
+        0
+    });
     ui.set_audio_mode(audio_source_index(layout.audio_source));
     ui.set_audio_separate(layout.audio_separate);
     ui.set_mic_volume(layout.audio_mic_volume as f32);
@@ -1972,39 +2092,79 @@ fn apply_layout(ui: &AppWindow, layout: &RecordingLayout) {
 }
 
 /// Seleciona, nas listas atuais, as fontes salvas no layout.
+///
+/// Devolve os avisos das fontes que não existem mais: a seleção cai no
+/// primeiro item em vez de gravar silenciosamente a fonte errada.
 fn select_saved(
     ui: &AppWindow,
     layout: &RecordingLayout,
     displays: &Rc<RefCell<Vec<DisplayInfo>>>,
     windows: &Rc<RefCell<Vec<WindowInfo>>>,
     cameras: &Rc<RefCell<Vec<CameraInfo>>>,
-) {
-    let monitor = layout
-        .monitor
-        .as_deref()
-        .and_then(|name| displays.borrow().iter().position(|display| display.name == name))
-        .unwrap_or(0);
-    let window = layout
-        .window
-        .as_deref()
-        .and_then(|title| windows.borrow().iter().position(|window| window.title == *title))
-        .unwrap_or(0);
-    let camera = layout
-        .camera
-        .as_deref()
-        .and_then(|name| cameras.borrow().iter().position(|camera| camera.name == *name))
-        .unwrap_or(0);
-    let overlay_camera = layout
-        .overlay
-        .camera
-        .as_deref()
-        .and_then(|name| cameras.borrow().iter().position(|camera| camera.name == *name))
-        .unwrap_or(camera);
+) -> Vec<String> {
+    let mut warnings = Vec::new();
 
-    ui.set_selected_monitor(monitor as i32);
-    ui.set_selected_window(window as i32);
-    ui.set_selected_camera(camera as i32);
+    let monitor = saved_index(
+        layout.monitor.as_deref(),
+        displays
+            .borrow()
+            .iter()
+            .map(|display| display.name.as_str()),
+        "monitor",
+        &mut warnings,
+    );
+    let window = saved_index(
+        layout.window.as_deref(),
+        windows.borrow().iter().map(|window| window.title.as_str()),
+        "janela",
+        &mut warnings,
+    );
+    let camera = saved_index(
+        layout.camera.as_deref(),
+        cameras.borrow().iter().map(|camera| camera.name.as_str()),
+        "câmera",
+        &mut warnings,
+    );
+    let overlay_camera = saved_index(
+        layout.overlay.camera.as_deref(),
+        cameras.borrow().iter().map(|camera| camera.name.as_str()),
+        "câmera sobreposta",
+        &mut warnings,
+    )
+    .unwrap_or(camera.unwrap_or(0));
+
+    ui.set_selected_monitor(monitor.unwrap_or(0) as i32);
+    ui.set_selected_window(window.unwrap_or(0) as i32);
+    ui.set_selected_camera(camera.unwrap_or(0) as i32);
     ui.set_overlay_camera(overlay_camera as i32);
+
+    warnings
+}
+
+/// Índice do item salvo ou `None` (com aviso) quando ele sumiu da lista.
+fn saved_index<'a>(
+    saved: Option<&str>,
+    items: impl Iterator<Item = &'a str>,
+    kind: &str,
+    warnings: &mut Vec<String>,
+) -> Option<usize> {
+    let saved = saved?;
+    match items.into_iter().position(|item| item == saved) {
+        Some(index) => Some(index),
+        None => {
+            warnings.push(format!("{kind} «{saved}» não está mais disponível"));
+            None
+        }
+    }
+}
+
+/// Avisos para a linha de status: vazio ou `. Aviso: a; b`.
+fn join_warnings(warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        String::new()
+    } else {
+        format!(". Aviso: {}", warnings.join("; "))
+    }
 }
 
 /// Carrega um layout inteiro na UI, recarregando as listas que ele exige.
@@ -2015,9 +2175,8 @@ fn load_layout(
     displays: &Rc<RefCell<Vec<DisplayInfo>>>,
     windows: &Rc<RefCell<Vec<WindowInfo>>>,
     cameras: &Rc<RefCell<Vec<CameraInfo>>>,
-    mic: &Rc<RefCell<Vec<AudioDevice>>>,
-    system: &Rc<RefCell<Vec<AudioDevice>>>,
-) {
+    audio: &AudioDevices,
+) -> Vec<String> {
     apply_layout(ui, layout);
 
     match layout.source {
@@ -2030,19 +2189,21 @@ fn load_layout(
         refresh_cameras(ui, cameras);
     }
 
-    select_saved(ui, layout, displays, windows, cameras);
+    let warnings = select_saved(ui, layout, displays, windows, cameras);
 
     if layout.audio_source.is_enabled()
         && let Err(err) = refresh_audio_devices(
             ui,
-            mic,
-            system,
+            &audio.mic,
+            &audio.system,
             layout.audio_mic.as_deref(),
             layout.audio_system.as_deref(),
         )
     {
         log::warn!("falha ao listar dispositivos de áudio: {err}");
     }
+
+    warnings
 }
 
 /// Índice válido do layout ativo.
@@ -2056,8 +2217,7 @@ fn layout_from_ui(
     displays: &Rc<RefCell<Vec<DisplayInfo>>>,
     windows: &Rc<RefCell<Vec<WindowInfo>>>,
     cameras: &Rc<RefCell<Vec<CameraInfo>>>,
-    mic: &Rc<RefCell<Vec<AudioDevice>>>,
-    system: &Rc<RefCell<Vec<AudioDevice>>>,
+    audio: &AudioDevices,
 ) -> RecordingLayout {
     let name = ui.get_layout_name().trim().to_string();
     let monitor = displays
@@ -2076,11 +2236,13 @@ fn layout_from_ui(
         .borrow()
         .get(ui.get_overlay_camera().max(0) as usize)
         .map(|camera| camera.name.clone());
-    let audio_mic = mic
+    let audio_mic = audio
+        .mic
         .borrow()
         .get(ui.get_mic_selected().max(0) as usize)
         .map(|device| device.name.clone());
-    let audio_system = system
+    let audio_system = audio
+        .system
         .borrow()
         .get(ui.get_sys_selected().max(0) as usize)
         .map(|device| device.name.clone());
@@ -2128,30 +2290,35 @@ fn store_active(
     displays: &Rc<RefCell<Vec<DisplayInfo>>>,
     windows: &Rc<RefCell<Vec<WindowInfo>>>,
     cameras: &Rc<RefCell<Vec<CameraInfo>>>,
-    mic: &Rc<RefCell<Vec<AudioDevice>>>,
-    system: &Rc<RefCell<Vec<AudioDevice>>>,
+    audio: &AudioDevices,
 ) {
     if layouts.borrow().is_empty() {
         return;
     }
 
     let index = active_index(&layouts.borrow(), active.get());
-    let layout = layout_from_ui(ui, displays, windows, cameras, mic, system);
+    let layout = layout_from_ui(ui, displays, windows, cameras, audio);
     layouts.borrow_mut()[index] = layout;
 }
 
-/// Grava os layouts e a pasta de saída no `settings.json` (falha só registra
-/// aviso: não vale derrubar a gravação por causa de uma preferência).
-fn persist(ui: &AppWindow, layouts: &Rc<RefCell<Vec<RecordingLayout>>>, active: usize) {
+/// Serializa as gravações do `settings.json` feitas em threads de fundo.
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Monta as preferências a partir do estado atual da UI.
+fn settings_from_ui(
+    ui: &AppWindow,
+    layouts: &Rc<RefCell<Vec<RecordingLayout>>>,
+    active: usize,
+) -> Option<AppSettings> {
     let list = layouts.borrow().clone();
     if list.is_empty() {
-        return;
+        return None;
     }
 
     let index = active.min(list.len() - 1);
     let current = list[index].clone();
 
-    let settings = AppSettings {
+    Some(AppSettings {
         output_dir: PathBuf::from(ui.get_output_dir().to_string()),
         layouts: list,
         active_layout: index,
@@ -2169,6 +2336,29 @@ fn persist(ui: &AppWindow, layouts: &Rc<RefCell<Vec<RecordingLayout>>>, active: 
         audio_system_volume: current.audio_system_volume,
         audio_separate: current.audio_separate,
         drop_frames: current.drop_frames,
+    })
+}
+
+/// Grava as preferências **fora da thread da UI** (falha só registra aviso:
+/// não vale derrubar a gravação por causa de uma preferência).
+fn persist(ui: &AppWindow, layouts: &Rc<RefCell<Vec<RecordingLayout>>>, active: usize) {
+    let Some(settings) = settings_from_ui(ui, layouts, active) else {
+        return;
+    };
+
+    std::thread::spawn(move || {
+        let _guard = SAVE_LOCK.lock();
+        if let Err(err) = settings.save() {
+            log::warn!("falha ao salvar as configurações: {err}");
+        }
+    });
+}
+
+/// Mesma gravação, síncrona: usada no encerramento, quando um thread destacado
+/// não teria tempo de terminar antes do processo sair.
+fn persist_now(ui: &AppWindow, layouts: &Rc<RefCell<Vec<RecordingLayout>>>, active: usize) {
+    let Some(settings) = settings_from_ui(ui, layouts, active) else {
+        return;
     };
 
     if let Err(err) = settings.save() {

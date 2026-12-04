@@ -156,7 +156,10 @@ impl AudioSession {
 
     /// Arquivos `.m4a` das fontes que gravaram.
     pub fn outputs(&self) -> Vec<PathBuf> {
-        self.handles.iter().map(|handle| handle.output.clone()).collect()
+        self.handles
+            .iter()
+            .map(|handle| handle.output.clone())
+            .collect()
     }
 
     /// Para todas as capturas, drena o que falta e fecha os arquivos.
@@ -330,9 +333,12 @@ pub fn mux_into_video(video: &Path, audios: &[PathBuf], container: Container) ->
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-    let output = cmd
-        .output()
-        .with_context(|| format!("falha ao executar `{}` para juntar áudio e vídeo", ffmpeg_bin()))?;
+    let output = cmd.output().with_context(|| {
+        format!(
+            "falha ao executar `{}` para juntar áudio e vídeo",
+            ffmpeg_bin()
+        )
+    })?;
 
     if !output.status.success() {
         let _ = std::fs::remove_file(&temp);

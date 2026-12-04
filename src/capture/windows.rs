@@ -15,13 +15,15 @@
 //! chegou. A chegada de um frame novo só atualiza esse último frame.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use windows_capture::capture::{CaptureControl, Context as CaptureContext, GraphicsCaptureApiHandler};
+use windows_capture::capture::{
+    CaptureControl, Context as CaptureContext, GraphicsCaptureApiHandler,
+};
 use windows_capture::frame::Frame as WgcFrame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
 use windows_capture::monitor::Monitor;
@@ -72,6 +74,16 @@ mod win32 {
         ) -> i32;
     }
 
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, process_id: *mut u32) -> u32;
+    }
+
     const GWL_EXSTYLE: i32 = -20;
     pub const WS_EX_TOOLWINDOW: i32 = 0x0000_0080;
     const DWMWA_CLOAKED: u32 = 14;
@@ -89,6 +101,20 @@ mod win32 {
     pub fn ex_style(hwnd: *mut c_void) -> i32 {
         // SAFETY: `hwnd` veio da enumeração do `windows-capture`.
         unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) }
+    }
+
+    /// A janela pertence ao próprio DeskRec: ela não entra na lista para não
+    /// se gravando a si mesmo.
+    pub fn is_current_process(hwnd: *mut c_void) -> bool {
+        let mut process_id: u32 = 0;
+        // SAFETY: `hwnd` veio da enumeração do `windows-capture` e o ponteiro de
+        // saída aponta para um `u32` válido.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut process_id);
+        }
+
+        // SAFETY: função sem parâmetros; apenas devolve o PID do processo.
+        process_id != 0 && process_id == unsafe { GetCurrentProcessId() }
     }
 
     /// Janelas "cloaked" estão vivas para o Win32 mas escondidas pelo DWM
@@ -225,7 +251,14 @@ impl WindowsHandler {
             self.last[..dst_bytes].copy_from_slice(&data[..dst_bytes]);
         } else {
             // Janela redimensionada: o pipeline tem geometria fixa.
-            resample_bgra(src_w, src_h, data, self.width, self.height, &mut self.last[..dst_bytes]);
+            resample_bgra(
+                src_w,
+                src_h,
+                data,
+                self.width,
+                self.height,
+                &mut self.last[..dst_bytes],
+            );
         }
     }
 
@@ -242,7 +275,8 @@ impl WindowsHandler {
 
         let pts = self.interval.mul_f64(self.emitted as f64);
         self.emitted += 1;
-        self.sink.push(Frame::new(self.width, self.height, pts, buf));
+        self.sink
+            .push(Frame::new(self.width, self.height, pts, buf));
     }
 
     /// Chamado pelo `Pacer`: repete o último frame para o vídeo continuar em
@@ -257,10 +291,7 @@ impl WindowsHandler {
 }
 
 /// Cria o `Pacer` ligado ao handler da sessão.
-fn spawn_pacer(
-    control: &CaptureControl<WindowsHandler, WindowsCaptureError>,
-    fps: u32,
-) -> Pacer {
+fn spawn_pacer(control: &CaptureControl<WindowsHandler, WindowsCaptureError>, fps: u32) -> Pacer {
     let callback = control.callback();
     Pacer::spawn(
         move || {
@@ -335,7 +366,10 @@ impl WindowsCapturer {
     where
         T: TryInto<windows_capture::settings::GraphicsCaptureItemType> + Send + 'static,
     {
-        anyhow::ensure!(width > 0 && height > 0, "geometria inválida: {width}x{height}");
+        anyhow::ensure!(
+            width > 0 && height > 0,
+            "geometria inválida: {width}x{height}"
+        );
 
         let settings = Settings::new(
             item,
@@ -345,7 +379,12 @@ impl WindowsCapturer {
             MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(1.0 / fps as f64)),
             DirtyRegionSettings::Default,
             ColorFormat::Bgra8,
-            HandlerFlags { width, height, fps, sink },
+            HandlerFlags {
+                width,
+                height,
+                fps,
+                sink,
+            },
         );
 
         let control = WindowsHandler::start_free_threaded(settings)
@@ -411,6 +450,11 @@ impl ScreenCapturer for WindowsCapturer {
             // Fora do palco (oculta, minimizada, outra área de trabalho): o
             // processo está em segundo plano e não entra na lista.
             if !is_active_window(window.as_raw_hwnd()) {
+                continue;
+            }
+
+            // A própria janela do DeskRec não é uma fonte válida.
+            if win32::is_current_process(window.as_raw_hwnd()) {
                 continue;
             }
 
@@ -483,10 +527,17 @@ impl ScreenCapturer for WindowsCapturer {
                     CursorCaptureSettings::Default,
                     DrawBorderSettings::WithoutBorder,
                     SecondaryWindowSettings::Default,
-                    MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(1.0 / fps as f64)),
+                    MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(
+                        1.0 / fps as f64,
+                    )),
                     DirtyRegionSettings::Default,
                     ColorFormat::Bgra8,
-                    HandlerFlags { width, height, fps, sink },
+                    HandlerFlags {
+                        width,
+                        height,
+                        fps,
+                        sink,
+                    },
                 );
 
                 let control = WindowsHandler::start_free_threaded(settings)
@@ -517,7 +568,9 @@ impl ScreenCapturer for WindowsCapturer {
     }
 
     fn is_capturing(&self) -> bool {
-        self.control.as_ref().is_some_and(|control| !control.is_finished())
+        self.control
+            .as_ref()
+            .is_some_and(|control| !control.is_finished())
     }
 }
 

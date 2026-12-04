@@ -167,10 +167,7 @@ fn both_sources_record_separate_files() {
         system_volume: 1.5,
     };
 
-    eprintln!(
-        "microfone: {} · saída: {}",
-        mics[0].name, outputs[0].name
-    );
+    eprintln!("microfone: {} · saída: {}", mics[0].name, outputs[0].name);
 
     let session = audio::start(&request).expect("captura de áudio não iniciou");
     std::thread::sleep(Duration::from_millis(1_200));
@@ -193,7 +190,11 @@ fn both_sources_record_separate_files() {
             audio::audio_path_for(&video, summary.role),
             "cada fonte precisa do seu próprio arquivo"
         );
-        assert!(summary.samples > 0, "sem amostras em {}", summary.role.label());
+        assert!(
+            summary.samples > 0,
+            "sem amostras em {}",
+            summary.role.label()
+        );
         assert_aac_file(&summary.output);
     }
 

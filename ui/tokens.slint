@@ -1,0 +1,40 @@
+// Tokens de design do DeskRec.
+//
+// Única fonte de cores da interface (`ui_rules.md` §5): nenhum componente usa
+// hexadecimal solto; toda cor vem daqui. Fundo neutro fosco, destaque funcional
+// só para a ação principal e o estado "gravando".
+
+export global Tokens {
+    out property <color> bg-app: #111317;
+    out property <color> bg-card: #181b21;
+    out property <color> bg-elevated: #212630;
+    out property <color> bg-hover: #29303d;
+    out property <color> bg-preview: #0b0d10;
+    out property <color> border: #262c36;
+    out property <color> border-subtle: #1f242d;
+
+    out property <color> accent: #4c9aff;
+    out property <color> accent-hover: #5ea5ff;
+    out property <color> accent-soft: #1d324c;
+    out property <color> accent-border: #3d7acc;
+
+    out property <color> danger: #e5484d;
+    out property <color> danger-hover: #f05a5f;
+    out property <color> danger-soft: #361b20;
+    out property <color> danger-soft-hover: #472228;
+    out property <color> danger-text: #ffd7d9;
+    out property <color> live: #3dd68c;
+    out property <color> live-soft: #163327;
+    out property <color> switch-off: #2c3340;
+    out property <color> tab-hover: #1c2028;
+
+    out property <color> text-primary: #f1f3f5;
+    out property <color> text-secondary: #9aa4b2;
+    out property <color> text-muted: #667080;
+    out property <color> text-faint: #4b5360;
+    out property <color> selected-detail: #b7d3f5;
+
+    // Branco de texto/detalhe sobre o destaque (nunca branco absoluto no fundo).
+    out property <color> on-accent: #ffffff;
+    out property <color> transparent: #00000000;
+}

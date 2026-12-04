@@ -109,7 +109,11 @@ impl CameraSession {
     /// A thread ainda está lendo frames? Falso se a câmera foi desconectada ou
     /// o ffmpeg morreu por outro motivo.
     pub fn is_running(&self) -> bool {
-        !self.stopped && self.reader.as_ref().is_some_and(|reader| !reader.is_finished())
+        !self.stopped
+            && self
+                .reader
+                .as_ref()
+                .is_some_and(|reader| !reader.is_finished())
     }
 
     /// Erro registrado pela thread de leitura (câmera removida, por exemplo).
@@ -154,10 +158,7 @@ impl CameraSession {
         // normal (o ffmpeg pode estar abrindo o dispositivo); fica no log.
         match status {
             Ok(status) if !status.success() && !stderr.trim().is_empty() => {
-                log::warn!(
-                    "ffmpeg da câmera saiu com {status}: {}",
-                    stderr.trim()
-                );
+                log::warn!("ffmpeg da câmera saiu com {status}: {}", stderr.trim());
             }
             Ok(_) => {}
             Err(err) => log::warn!("falha ao encerrar o ffmpeg da câmera: {err}"),
@@ -228,7 +229,10 @@ pub fn start(camera: &CameraInfo, fps: u32, sink: Box<dyn FrameSink>) -> Result<
     })?;
 
     let stdin = child.stdin.take().context("stdin do ffmpeg indisponível")?;
-    let mut stdout = child.stdout.take().context("stdout do ffmpeg indisponível")?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("stdout do ffmpeg indisponível")?;
 
     let stderr = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
@@ -284,7 +288,10 @@ pub fn start(camera: &CameraInfo, fps: u32, sink: Box<dyn FrameSink>) -> Result<
         let detail = detail.trim();
 
         if detail.is_empty() {
-            bail!("a câmera \"{}\" não abriu (ffmpeg saiu com {status})", camera.name);
+            bail!(
+                "a câmera \"{}\" não abriu (ffmpeg saiu com {status})",
+                camera.name
+            );
         }
         bail!(
             "a câmera \"{}\" não abriu (ffmpeg saiu com {status}): {detail}",
@@ -319,7 +326,15 @@ pub fn start(_camera: &CameraInfo, _fps: u32, _sink: Box<dyn FrameSink>) -> Resu
 #[cfg(windows)]
 fn list_devices() -> Result<Vec<String>> {
     let output = Command::new(ffmpeg_bin())
-        .args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+        .args([
+            "-hide_banner",
+            "-list_devices",
+            "true",
+            "-f",
+            "dshow",
+            "-i",
+            "dummy",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -415,7 +430,10 @@ fn wait_or_kill(child: &mut Child, timeout: Duration) -> Result<std::process::Ex
     let deadline = Instant::now() + timeout;
 
     loop {
-        if let Some(status) = child.try_wait().context("falha ao consultar o ffmpeg da câmera")? {
+        if let Some(status) = child
+            .try_wait()
+            .context("falha ao consultar o ffmpeg da câmera")?
+        {
             return Ok(status);
         }
         if Instant::now() >= deadline {
@@ -442,7 +460,10 @@ mod tests {
 
         assert_eq!(
             parse_devices(text),
-            vec!["ACER HD User Facing".to_string(), "Segunda Câmera".to_string()]
+            vec![
+                "ACER HD User Facing".to_string(),
+                "Segunda Câmera".to_string()
+            ]
         );
     }
 

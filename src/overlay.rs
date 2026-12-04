@@ -130,7 +130,9 @@ impl OverlayRect {
         let max_width = out_w.saturating_sub(margin.saturating_mul(2)).max(8);
         let max_height = out_h.saturating_sub(margin.saturating_mul(2)).max(8);
 
-        let mut width = (out_w * config.size_percent.clamp(5, 70) / 100).max(8).min(max_width);
+        let mut width = (out_w * config.size_percent.clamp(5, 70) / 100)
+            .max(8)
+            .min(max_width);
         let mut height = (width * cam_h / cam_w).max(1);
 
         // Câmera muito vertical: reduz pela altura e devolve a proporção.
@@ -220,7 +222,11 @@ pub struct OverlaySink {
 }
 
 impl OverlaySink {
-    pub fn new(inner: Option<Box<dyn FrameSink>>, slot: Arc<CameraSlot>, config: CameraOverlay) -> Self {
+    pub fn new(
+        inner: Option<Box<dyn FrameSink>>,
+        slot: Arc<CameraSlot>,
+        config: CameraOverlay,
+    ) -> Self {
         Self::shared(inner, slot, Arc::new(RwLock::new(config)))
     }
 
@@ -310,16 +316,28 @@ mod tests {
 
     #[test]
     fn overlay_rect_hugs_the_requested_corner() {
-        let right = OverlayRect::calculate(1920, 1080, 1280, 720, &config(CameraCorner::TopRight, 25, 2))
-            .expect("geometria");
+        let right = OverlayRect::calculate(
+            1920,
+            1080,
+            1280,
+            720,
+            &config(CameraCorner::TopRight, 25, 2),
+        )
+        .expect("geometria");
 
         assert_eq!(right.width, 480);
         assert_eq!(right.height, 270);
         assert_eq!(right.x, 1920 - 480 - 38, "margem de 2% da largura");
         assert_eq!(right.y, 38);
 
-        let left = OverlayRect::calculate(1920, 1080, 1280, 720, &config(CameraCorner::BottomLeft, 25, 2))
-            .expect("geometria");
+        let left = OverlayRect::calculate(
+            1920,
+            1080,
+            1280,
+            720,
+            &config(CameraCorner::BottomLeft, 25, 2),
+        )
+        .expect("geometria");
 
         assert_eq!(left.x, 38);
         assert_eq!(left.y, 1080 - 270 - 38);
@@ -327,8 +345,9 @@ mod tests {
 
     #[test]
     fn overlay_rect_shrinks_to_fit_vertical_camera() {
-        let rect = OverlayRect::calculate(1000, 400, 720, 1280, &config(CameraCorner::TopLeft, 60, 0))
-            .expect("geometria");
+        let rect =
+            OverlayRect::calculate(1000, 400, 720, 1280, &config(CameraCorner::TopLeft, 60, 0))
+                .expect("geometria");
 
         assert!(rect.height <= 400, "não pode passar da altura");
         assert_eq!(rect.width * 1280 / 720, rect.height, "proporção mantida");

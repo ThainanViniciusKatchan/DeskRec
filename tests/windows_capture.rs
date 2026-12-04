@@ -77,7 +77,10 @@ fn short_capture_produces_valid_mkv() {
 
     eprintln!(
         "frames escritos: {} (descartados: {}) em {:?}, {} bytes",
-        summary.encoder.frames_written, summary.frames_dropped, summary.duration, summary.encoder.bytes
+        summary.encoder.frames_written,
+        summary.frames_dropped,
+        summary.duration,
+        summary.encoder.bytes
     );
     assert!(summary.encoder.frames_written >= 1, "nenhum frame gravado");
     assert!(summary.encoder.bytes > 1_000, "arquivo pequeno demais");
@@ -106,7 +109,10 @@ fn short_capture_produces_valid_mkv() {
     let text = String::from_utf8_lossy(&probe.stdout).to_string();
     eprintln!("{text}");
 
-    assert!(text.contains("codec_name=h264"), "codec inesperado:\n{text}");
+    assert!(
+        text.contains("codec_name=h264"),
+        "codec inesperado:\n{text}"
+    );
     assert!(
         text.contains(&format!("width={}", target.width)),
         "largura inesperada:\n{text}"

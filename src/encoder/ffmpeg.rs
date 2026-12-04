@@ -4,7 +4,7 @@
 //! 1. `spawn` abre o pipe e inicia o ffmpeg com `rawvideo` como entrada;
 //! 2. `write_frame` envia `h` linhas de `w * 4` bytes (respeitando `stride`);
 //! 3. `finish` dá flush, **fecha o stdin** (drop) e espera o ffmpeg terminar o
-//!    `.mkv` — é isso que torna o arquivo sempre válido;
+//!    arquivo — é isso que torna o arquivo sempre válido;
 //! 4. se o writer for descartado sem `finish` (erro/pânico), o `Drop` mata o
 //!    processo para não deixar zumbi nem pipe pendurado.
 
@@ -19,7 +19,11 @@ use anyhow::{Context, Result, bail};
 use super::{Container, EncoderSummary, FrameView, VideoCodec, VideoSpec};
 
 /// Tempo máximo de espera pelo ffmpeg depois de fechar o stdin.
-const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+///
+/// O MP4 é gravado fragmentado (sem `+faststart`), então o ffmpeg não reescreve
+/// o arquivo no final: este prazo só cobre o flush dos últimos pacotes e o
+/// fechamento do contêiner, inclusive em gravações de vários GB.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const STDIN_BUFFER: usize = 1 << 20; // 1 MiB
 
 /// Permite apontar para um binário específico sem depender do PATH.
@@ -72,8 +76,12 @@ impl FfmpegWriter {
         }
 
         if spec.container == Container::Mp4 {
-            // Move o índice para o início: o arquivo toca antes de terminar de baixar.
-            cmd.args(["-movflags", "+faststart"]);
+            // MP4 **fragmentado**: cada fragmento é autônomo, então o arquivo
+            // continua reproduzível mesmo se a gravação for interrompida
+            // (queda de energia, travamento). `+faststart` reescrevia o arquivo
+            // inteiro depois de fechar o stdin — em gravações longas passava do
+            // prazo de espera e o MP4 ficava sem índice.
+            cmd.args(["-movflags", "+frag_keyframe+empty_moov+default_base_moof"]);
         }
 
         cmd.args(["-f", spec.container.ffmpeg_format()])
@@ -89,10 +97,7 @@ impl FfmpegWriter {
             )
         })?;
 
-        let stdin = child
-            .stdin
-            .take()
-            .context("stdin do ffmpeg indisponível")?;
+        let stdin = child.stdin.take().context("stdin do ffmpeg indisponível")?;
 
         // Drena o stderr para não travar o processo e poder reportar o motivo
         // real caso a codificação falhe.

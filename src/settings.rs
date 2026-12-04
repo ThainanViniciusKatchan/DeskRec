@@ -349,7 +349,8 @@ impl AppSettings {
                 .with_context(|| format!("não foi possível criar {}", parent.display()))?;
         }
 
-        let json = serde_json::to_string_pretty(self).context("falha ao serializar as configurações")?;
+        let json =
+            serde_json::to_string_pretty(self).context("falha ao serializar as configurações")?;
         let temp = path.with_extension("json.tmp");
 
         std::fs::write(&temp, json)
@@ -374,7 +375,8 @@ mod tests {
     use super::*;
 
     fn temp_file(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("deskrec-settings-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("deskrec-settings-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("settings.json")
     }
@@ -441,7 +443,10 @@ mod tests {
         // Campos parciais usam os padrões restantes.
         std::fs::write(&path, br#"{"fps": 45}"#).unwrap();
         let partial = AppSettings::load_from(&path);
-        assert_eq!(partial.fps, 30, "fps não suportado precisa normalizar para 30");
+        assert_eq!(
+            partial.fps, 30,
+            "fps não suportado precisa normalizar para 30"
+        );
         assert_eq!(partial.container, Container::Mkv);
         assert_eq!(partial.audio_mic_volume, 100, "volume padrão");
         assert!(partial.drop_frames, "descarte ligado por padrão");

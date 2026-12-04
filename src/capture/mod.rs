@@ -74,7 +74,12 @@ pub struct Frame {
 
 impl Frame {
     pub fn new(width: u32, height: u32, pts: Duration, data: Vec<u8>) -> Self {
-        Self { width, height, pts, data }
+        Self {
+            width,
+            height,
+            pts,
+            data,
+        }
     }
 
     pub fn frame_bytes(width: u32, height: u32) -> usize {
@@ -211,14 +216,7 @@ impl FrameSink for Arc<SwitchSink> {
 /// Usado quando a fonte muda de tamanho no meio da sessão (janela
 /// redimensionada): o pipeline tem geometria fixa, então o frame é ajustado em
 /// vez de ser descartado.
-pub fn resample_bgra(
-    src_w: u32,
-    src_h: u32,
-    src: &[u8],
-    dst_w: u32,
-    dst_h: u32,
-    dst: &mut [u8],
-) {
+pub fn resample_bgra(src_w: u32, src_h: u32, src: &[u8], dst_w: u32, dst_h: u32, dst: &mut [u8]) {
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return;
     }
@@ -277,7 +275,11 @@ mod tests {
         assert_eq!(&dst[0..4], &[0, 0, 255, 255], "canto superior esquerdo");
         assert_eq!(&dst[12..16], &[0, 255, 0, 255], "canto superior direito");
         assert_eq!(&dst[48..52], &[255, 0, 0, 255], "canto inferior esquerdo");
-        assert_eq!(&dst[60..64], &[255, 255, 255, 255], "canto inferior direito");
+        assert_eq!(
+            &dst[60..64],
+            &[255, 255, 255, 255],
+            "canto inferior direito"
+        );
     }
 
     #[derive(Default)]
@@ -341,6 +343,9 @@ mod tests {
     fn resample_bgra_ignores_short_buffers() {
         let mut dst = vec![7u8; 64];
         resample_bgra(4, 4, &[0; 8], 2, 2, &mut dst);
-        assert!(dst.iter().all(|byte| *byte == 7), "buffer inválido não pode ser tocado");
+        assert!(
+            dst.iter().all(|byte| *byte == 7),
+            "buffer inválido não pode ser tocado"
+        );
     }
 }

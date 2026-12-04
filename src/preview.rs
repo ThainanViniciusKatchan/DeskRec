@@ -18,8 +18,12 @@ use crate::capture::{Frame, FrameSink};
 pub const MAX_WIDTH: u32 = 480;
 pub const MAX_HEIGHT: u32 = 270;
 
-/// No máximo ~15 atualizações por segundo no buffer (a captura roda mais rápido).
-const MIN_INTERVAL: Duration = Duration::from_millis(66);
+/// No máximo ~30 atualizações por segundo no buffer (a captura roda mais rápido).
+///
+/// A pré-visualização é o que o usuário vê enquanto grava: abaixo disso uma tela
+/// parada continua parecendo normal, mas a câmera (movimento) fica visivelmente
+/// travada, então o limite acompanha a cadência de uma webcam.
+const MIN_INTERVAL: Duration = Duration::from_millis(33);
 
 /// Cópia pronta para a UI: pixels RGBA empacotados.
 #[derive(Debug, Clone, Default)]
