@@ -495,6 +495,250 @@ component AudioSourceBox inherits Rectangle {
     }
 }
 
+component ViewModeButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> grid: false;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 26px;
+    border-radius: 5px;
+    border-width: 1px;
+    background: root.active ? Tokens.accent-soft
+              : (ta.has-hover ? Tokens.bg-hover : Tokens.transparent);
+    border-color: root.active ? Tokens.accent-border : Tokens.transparent;
+
+    animate background, border-color { duration: 120ms; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: center;
+
+        VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                property <color> icon-color: root.active ? Tokens.on-accent : Tokens.text-secondary;
+                width: 12px;
+                height: 12px;
+
+                if !root.grid : Rectangle {
+                    x: 0px;
+                    y: 1px;
+                    width: 12px;
+                    height: 2px;
+                    border-radius: 1px;
+                    background: parent.icon-color;
+                }
+                if !root.grid : Rectangle {
+                    x: 0px;
+                    y: 5px;
+                    width: 12px;
+                    height: 2px;
+                    border-radius: 1px;
+                    background: parent.icon-color;
+                }
+                if !root.grid : Rectangle {
+                    x: 0px;
+                    y: 9px;
+                    width: 12px;
+                    height: 2px;
+                    border-radius: 1px;
+                    background: parent.icon-color;
+                }
+
+                if root.grid : Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: 5px;
+                    height: 5px;
+                    border-radius: 1px;
+                    background: parent.icon-color;
+                }
+                if root.grid : Rectangle {
+                    x: 7px;
+                    y: 0px;
+                    width: 5px;
+                    height: 5px;
+                    border-radius: 1px;
+                    background: parent.icon-color;
+                }
+                if root.grid : Rectangle {
+                    x: 0px;
+                    y: 7px;
+                    width: 5px;
+                    height: 5px;
+                    border-radius: 1px;
+                    background: parent.icon-color;
+                }
+                if root.grid : Rectangle {
+                    x: 7px;
+                    y: 7px;
+                    width: 5px;
+                    height: 5px;
+                    border-radius: 1px;
+                    background: parent.icon-color;
+                }
+            }
+        }
+
+        Text {
+            text: root.label;
+            color: root.active ? Tokens.on-accent : Tokens.text-secondary;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DesktopIconListRow inherits Rectangle {
+    in property <string> name: "";
+    in property <bool> icon-visible: false;
+    in property <bool> interactive: true;
+    callback clicked();
+
+    height: 32px;
+    border-radius: 6px;
+    opacity: root.interactive ? 1.0 : 0.65;
+    background: root.icon-visible ? Tokens.accent-soft
+              : (ta.has-hover && root.interactive ? Tokens.bg-hover : Tokens.transparent);
+    border-width: 1px;
+    border-color: root.icon-visible ? Tokens.accent-border : Tokens.transparent;
+
+    animate background, border-color { duration: 110ms; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: root.icon-visible ? Tokens.accent : Tokens.border;
+                background: root.icon-visible ? Tokens.accent : Tokens.bg-elevated;
+
+                Text {
+                    text: root.icon-visible ? "✓" : "";
+                    color: Tokens.on-accent;
+                    font-size: 11px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Text {
+            text: root.name;
+            color: root.icon-visible ? Tokens.on-accent : Tokens.text-primary;
+            font-size: 12px;
+            font-weight: root.icon-visible ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+
+        if root.icon-visible : Text {
+            text: "Visível";
+            color: Tokens.selected-detail;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.interactive;
+        mouse-cursor: root.interactive ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DesktopIconGridTile inherits Rectangle {
+    in property <string> name: "";
+    in property <bool> icon-visible: false;
+    in property <bool> interactive: true;
+    callback clicked();
+
+    border-radius: 8px;
+    clip: true;
+    opacity: root.interactive ? 1.0 : 0.65;
+    background: root.icon-visible ? Tokens.accent-soft
+              : (ta.has-hover && root.interactive ? Tokens.bg-hover : Tokens.bg-card);
+    border-width: 1px;
+    border-color: root.icon-visible ? Tokens.accent-border : Tokens.border-subtle;
+
+    animate background, border-color { duration: 110ms; easing: ease-out; }
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+
+        HorizontalLayout {
+            height: 16px;
+            spacing: 6px;
+
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: root.icon-visible ? Tokens.accent : Tokens.border;
+                background: root.icon-visible ? Tokens.accent : Tokens.bg-elevated;
+
+                Text {
+                    text: root.icon-visible ? "✓" : "";
+                    color: Tokens.on-accent;
+                    font-size: 11px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            if root.icon-visible : Text {
+                text: "Visível";
+                color: Tokens.selected-detail;
+                font-size: 10px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+
+        Text {
+            vertical-stretch: 1;
+            text: root.name;
+            color: root.icon-visible ? Tokens.on-accent : Tokens.text-primary;
+            font-size: 12px;
+            font-weight: root.icon-visible ? 600 : 400;
+            wrap: word-wrap;
+            overflow: elide;
+            vertical-alignment: top;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.interactive;
+        mouse-cursor: root.interactive ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
 // ---------- JANELA PRINCIPAL ----------
 
 export component AppWindow inherits Window {
@@ -568,6 +812,10 @@ export component AppWindow inherits Window {
     in-out property <bool> hide-desktop-icons-on-record: false;
     in-out property <[DesktopIconItem]> desktop-icon-items: [];
     in-out property <int> desktop-icons-visible-count: 0;
+    in-out property <int> desktop-icons-total-count: 0;
+    in-out property <string> desktop-icons-search: "";
+    // 0 = lista, 1 = grade
+    in-out property <int> desktop-icons-view-mode: 0;
 
     callback start-clicked();
     callback stop-clicked();
@@ -583,6 +831,8 @@ export component AppWindow inherits Window {
     callback desktop-icon-item-toggled(int);
     callback desktop-icons-refresh-clicked();
     callback desktop-icons-clear-clicked();
+    callback desktop-icons-search-changed(string);
+    callback desktop-icons-view-changed(int);
 
     VerticalLayout {
         padding: 18px;
@@ -1569,9 +1819,12 @@ export component AppWindow inherits Window {
                                     spacing: 8px;
 
                                     Text {
-                                        text: root.desktop-icons-visible-count > 0
+                                        text: (root.desktop-icons-visible-count > 0
                                             ? "Ícones que continuarão visíveis (" + root.desktop-icons-visible-count + ")"
-                                            : "Ícones que continuarão visíveis (nenhum — oculta todos)";
+                                            : "Ícones que continuarão visíveis (nenhum — oculta todos)")
+                                            + (root.desktop-icons-search != "" && root.desktop-icons-total-count > 0
+                                                ? " · " + root.desktop-icon-items.length + " de " + root.desktop-icons-total-count
+                                                : "");
                                         color: Tokens.text-secondary;
                                         font-size: 11px;
                                         vertical-alignment: center;
@@ -1595,87 +1848,147 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
+                                HorizontalLayout {
+                                    height: 32px;
+                                    spacing: 8px;
+
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        text <=> root.desktop-icons-search;
+                                        placeholder-text: "Pesquisar ícone pelo nome…";
+                                        edited(text) => {
+                                            icons-sv.content-y = 0px;
+                                            root.desktop-icons-search-changed(text);
+                                        }
+                                        key-pressed(event) => {
+                                            if (event.text == Key.Escape && root.desktop-icons-search != "") {
+                                                root.desktop-icons-search = "";
+                                                icons-sv.content-y = 0px;
+                                                root.desktop-icons-search-changed("");
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                    }
+
+                                    if root.desktop-icons-search != "" : ActionButton {
+                                        text: "×";
+                                        variant: 3;
+                                        width: 32px;
+                                        height: 32px;
+                                        clicked => {
+                                            root.desktop-icons-search = "";
+                                            icons-sv.content-y = 0px;
+                                            root.desktop-icons-search-changed("");
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        horizontal-stretch: 0;
+                                        height: 32px;
+                                        border-radius: 7px;
+                                        background: Tokens.bg-app;
+                                        border-width: 1px;
+                                        border-color: Tokens.border;
+
+                                        HorizontalLayout {
+                                            padding: 2px;
+                                            spacing: 2px;
+
+                                            ViewModeButton {
+                                                label: "Lista";
+                                                grid: false;
+                                                active: root.desktop-icons-view-mode != 1;
+                                                clicked => {
+                                                    if root.desktop-icons-view-mode != 0 {
+                                                        root.desktop-icons-view-mode = 0;
+                                                        icons-sv.content-y = 0px;
+                                                        root.desktop-icons-view-changed(0);
+                                                    }
+                                                }
+                                            }
+
+                                            ViewModeButton {
+                                                label: "Grade";
+                                                grid: true;
+                                                active: root.desktop-icons-view-mode == 1;
+                                                clicked => {
+                                                    if root.desktop-icons-view-mode != 1 {
+                                                        root.desktop-icons-view-mode = 1;
+                                                        icons-sv.content-y = 0px;
+                                                        root.desktop-icons-view-changed(1);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 Rectangle {
-                                    height: 156px;
+                                    height: 232px;
                                     border-radius: 8px;
                                     border-width: 1px;
                                     border-color: Tokens.border;
                                     background: Tokens.bg-preview;
                                     clip: true;
 
-                                    ScrollView {
+                                    icons-sv := ScrollView {
                                         x: 6px;
                                         y: 6px;
                                         width: parent.width - 12px;
                                         height: parent.height - 12px;
+                                        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
 
                                         VerticalLayout {
                                             alignment: start;
-                                            spacing: 3px;
+                                            spacing: 4px;
+                                            padding-right: 16px;
 
-                                            if root.desktop-icon-items.length == 0 : Text {
+                                            if root.desktop-icons-total-count == 0 : Text {
                                                 text: "Nenhum ícone encontrado na área de trabalho. Clique em Atualizar.";
                                                 color: Tokens.text-muted;
                                                 font-size: 11px;
                                                 wrap: word-wrap;
                                             }
 
-                                            for item[i] in root.desktop-icon-items : Rectangle {
-                                                height: 30px;
-                                                border-radius: 6px;
-                                                opacity: !root.recording ? 1.0 : 0.65;
-                                                background: item.visible ? Tokens.accent-soft
-                                                          : (row-ta.has-hover && !root.recording ? Tokens.bg-hover : Tokens.transparent);
-                                                border-width: 1px;
-                                                border-color: item.visible ? Tokens.accent-border : Tokens.transparent;
+                                            if root.desktop-icons-total-count > 0 && root.desktop-icon-items.length == 0 : Text {
+                                                text: "Nenhum ícone encontrado para «" + root.desktop-icons-search + "».";
+                                                color: Tokens.text-muted;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
 
-                                                HorizontalLayout {
-                                                    padding-left: 8px;
-                                                    padding-right: 10px;
-                                                    spacing: 8px;
+                                            if root.desktop-icons-view-mode != 1 && root.desktop-icon-items.length > 0 : VerticalLayout {
+                                                alignment: start;
+                                                spacing: 4px;
 
-                                                    VerticalLayout {
-                                                        alignment: center;
-                                                        Rectangle {
-                                                            width: 16px;
-                                                            height: 16px;
-                                                            border-radius: 4px;
-                                                            border-width: 1px;
-                                                            border-color: item.visible ? Tokens.accent : Tokens.border;
-                                                            background: item.visible ? Tokens.accent : Tokens.bg-elevated;
-
-                                                            Text {
-                                                                text: item.visible ? "✓" : "";
-                                                                color: Tokens.on-accent;
-                                                                font-size: 11px;
-                                                                font-weight: 700;
-                                                                horizontal-alignment: center;
-                                                                vertical-alignment: center;
-                                                            }
-                                                        }
-                                                    }
-
-                                                    Text {
-                                                        text: item.name;
-                                                        color: item.visible ? Tokens.on-accent : Tokens.text-primary;
-                                                        font-size: 12px;
-                                                        font-weight: item.visible ? 600 : 400;
-                                                        vertical-alignment: center;
-                                                        overflow: elide;
-                                                        horizontal-stretch: 1;
-                                                    }
-
-                                                    if item.visible : Text {
-                                                        text: "Visível";
-                                                        color: Tokens.selected-detail;
-                                                        font-size: 11px;
-                                                        vertical-alignment: center;
-                                                    }
+                                                for item[i] in root.desktop-icon-items : DesktopIconListRow {
+                                                    name: item.name;
+                                                    icon-visible: item.visible;
+                                                    interactive: !root.recording;
+                                                    clicked => { root.desktop-icon-item-toggled(i); }
                                                 }
+                                            }
 
-                                                row-ta := TouchArea {
-                                                    enabled: !root.recording;
-                                                    mouse-cursor: !root.recording ? pointer : default;
+                                            if root.desktop-icons-view-mode == 1 && root.desktop-icon-items.length > 0 : Rectangle {
+                                                property <length> avail-w: Math.max(200px, icons-sv.visible-width - 16px);
+                                                property <length> gap: 8px;
+                                                property <int> cols: Math.max(2, Math.floor((self.avail-w + self.gap) / (176px + self.gap)));
+                                                property <length> cell-w: (self.avail-w - self.gap * (self.cols - 1)) / self.cols;
+                                                property <length> cell-h: 68px;
+                                                property <int> rows: Math.floor((root.desktop-icon-items.length + self.cols - 1) / self.cols);
+
+                                                width: self.avail-w;
+                                                height: self.rows * self.cell-h + Math.max(0, self.rows - 1) * self.gap;
+
+                                                for item[i] in root.desktop-icon-items : DesktopIconGridTile {
+                                                    x: Math.mod(i, parent.cols) * (parent.cell-w + parent.gap);
+                                                    y: Math.floor(i / parent.cols) * (parent.cell-h + parent.gap);
+                                                    width: parent.cell-w;
+                                                    height: parent.cell-h;
+                                                    name: item.name;
+                                                    icon-visible: item.visible;
+                                                    interactive: !root.recording;
                                                     clicked => { root.desktop-icon-item-toggled(i); }
                                                 }
                                             }

@@ -44,6 +44,15 @@ pub enum CameraCorner {
     BottomRight,
 }
 
+/// Modo de visualização da lista de ícones da área de trabalho.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DesktopIconViewMode {
+    #[default]
+    List,
+    Grid,
+}
+
 /// Câmera desenhada por cima da tela/janela (picture-in-picture).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -235,6 +244,8 @@ pub struct AppSettings {
     /// Nomes dos ícones da área de trabalho que continuam visíveis durante a
     /// gravação quando a ocultação estiver ativa.
     pub visible_desktop_icons: Vec<String>,
+    /// Modo de visualização dos ícones da área de trabalho (lista ou grade).
+    pub desktop_icons_view: DesktopIconViewMode,
 }
 
 impl Default for AppSettings {
@@ -261,6 +272,7 @@ impl Default for AppSettings {
             drop_frames: true,
             hide_desktop_icons_on_record: false,
             visible_desktop_icons: Vec::new(),
+            desktop_icons_view: DesktopIconViewMode::List,
         }
     }
 }
@@ -425,6 +437,7 @@ mod tests {
             active_layout: 0,
             hide_desktop_icons_on_record: true,
             visible_desktop_icons: vec!["Lixeira".to_string(), "Este Computador".to_string()],
+            desktop_icons_view: DesktopIconViewMode::Grid,
             ..AppSettings::default()
         };
 
@@ -462,6 +475,11 @@ mod tests {
         assert_eq!(partial.container, Container::Mkv);
         assert_eq!(partial.audio_mic_volume, 100, "volume padrão");
         assert!(partial.drop_frames, "descarte ligado por padrão");
+        assert_eq!(
+            partial.desktop_icons_view,
+            DesktopIconViewMode::List,
+            "visualização padrão deve ser lista"
+        );
 
         // Volumes fora da faixa são limitados a 400%.
         std::fs::write(&path, br#"{"audio_mic_volume": 9999}"#).unwrap();

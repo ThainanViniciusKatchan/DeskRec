@@ -38,7 +38,9 @@ use deskrec::encoder::{Container, PixelFormat, VideoCodec};
 use deskrec::overlay::{CameraSlot, CameraTap, OverlaySink};
 use deskrec::pipeline::{self, PipelineStats, RecordingConfig, RecordingHandle};
 use deskrec::preview::{self, PreviewBuffer, PreviewTap};
-use deskrec::settings::{AppSettings, CameraCorner, CameraOverlay, CaptureSource, RecordingLayout};
+use deskrec::settings::{
+    AppSettings, CameraCorner, CameraOverlay, CaptureSource, DesktopIconViewMode, RecordingLayout,
+};
 use deskrec::shell::{self, DesktopIcons};
 use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode,
@@ -66,6 +68,14 @@ const SETTINGS_DEBOUNCE: Duration = Duration::from_millis(250);
 struct AudioDevices {
     mic: Rc<RefCell<Vec<AudioDevice>>>,
     system: Rc<RefCell<Vec<AudioDevice>>>,
+}
+
+/// Estado completo de um ícone da área de trabalho mantido fora do modelo
+/// filtrado da UI para não perder marcações quando a busca está ativa.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DesktopIconEntry {
+    name: String,
+    visible: bool,
 }
 
 /// Resultado de uma enumeração de câmeras (erro já em texto: atravessa threads).
@@ -165,6 +175,8 @@ pub fn run() -> Result<()> {
     let layouts: Rc<RefCell<Vec<RecordingLayout>>> =
         Rc::new(RefCell::new(settings.layouts.clone()));
     let active: Rc<Cell<usize>> = Rc::new(Cell::new(settings.active_layout));
+    let desktop_icon_entries: Rc<RefCell<Vec<DesktopIconEntry>>> =
+        Rc::new(RefCell::new(Vec::new()));
 
     ui.set_monitors(monitor_model(&displays));
     ui.set_window_items(window_model(&windows));
@@ -176,7 +188,13 @@ pub fn run() -> Result<()> {
     ui.set_status_text(status.into());
     ui.set_output_dir(settings.output_dir.to_string_lossy().to_string().into());
     ui.set_hide_desktop_icons_on_record(settings.hide_desktop_icons_on_record);
-    refresh_desktop_icons(&ui, &settings.visible_desktop_icons, false);
+    ui.set_desktop_icons_view_mode(desktop_icons_view_index(settings.desktop_icons_view));
+    refresh_desktop_icons(
+        &ui,
+        &desktop_icon_entries,
+        &settings.visible_desktop_icons,
+        false,
+    );
     apply_layout(&ui, &active_layout);
 
     let capturer = Arc::new(Mutex::new(capturer));
@@ -298,6 +316,7 @@ pub fn run() -> Result<()> {
         let preview_dirty = preview_dirty.clone();
         let ticker = ticker.clone();
         let desktop_icons = Arc::clone(&desktop_icons);
+        let desktop_icon_entries = desktop_icon_entries.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -366,7 +385,7 @@ pub fn run() -> Result<()> {
             // Os ícones só são ocultados ao iniciar a gravação e voltam ao parar.
             let mut icons_note = String::new();
             if ui.get_hide_desktop_icons_on_record() {
-                let keep_visible = selected_visible_icons(&ui);
+                let keep_visible = selected_visible_icons(&desktop_icon_entries.borrow());
                 match desktop_icons.hide_except(&keep_visible) {
                     Ok(()) => {
                         icons_note = if keep_visible.is_empty() {
@@ -713,6 +732,7 @@ pub fn run() -> Result<()> {
         let displays = displays.clone();
         let windows = windows.clone();
         let cameras = cameras.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -725,7 +745,7 @@ pub fn run() -> Result<()> {
             store_active(
                 &ui, &layouts, &active, &displays, &windows, &cameras, &audio,
             );
-            persist(&ui, &layouts, active.get());
+            persist(&ui, &layouts, active.get(), &desktop_icon_entries);
         }
     });
 
@@ -792,6 +812,7 @@ pub fn run() -> Result<()> {
         let active = active.clone();
         let preview_dirty = preview_dirty.clone();
         let last_source = last_source.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -818,7 +839,7 @@ pub fn run() -> Result<()> {
                 &ui, &layouts, &active, &displays, &windows, &cameras, &audio,
             );
             ui.set_layouts(layout_model(&layouts.borrow()));
-            persist(&ui, &layouts, active.get());
+            persist(&ui, &layouts, active.get(), &desktop_icon_entries);
             preview_dirty.store(true, Ordering::Relaxed);
         }
     });
@@ -849,6 +870,7 @@ pub fn run() -> Result<()> {
         let active = active.clone();
         let capture_worker = capture_worker.clone();
         let preview_dirty = preview_dirty.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
 
         move |index| {
             let Some(ui) = weak.upgrade() else { return };
@@ -882,7 +904,7 @@ pub fn run() -> Result<()> {
                     &cameras,
                     &capture_worker,
                 );
-                persist(&ui, &layouts, active.get());
+                persist(&ui, &layouts, active.get(), &desktop_icon_entries);
                 match result {
                     Ok(()) => ui.set_status_text(
                         format!("Trocando para o layout «{}»…", layout.name).into(),
@@ -898,7 +920,7 @@ pub fn run() -> Result<()> {
                 &ui, &layout, &capturer, &displays, &windows, &cameras, &audio,
             );
             ui.set_layouts(layout_model(&layouts.borrow()));
-            persist(&ui, &layouts, active.get());
+            persist(&ui, &layouts, active.get(), &desktop_icon_entries);
             ui.set_status_text(
                 format!(
                     "Layout «{}» ativo{}.",
@@ -924,6 +946,7 @@ pub fn run() -> Result<()> {
         let layouts = layouts.clone();
         let active = active.clone();
         let preview_dirty = preview_dirty.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -950,7 +973,7 @@ pub fn run() -> Result<()> {
                 &ui, &layout, &capturer, &displays, &windows, &cameras, &audio,
             );
             ui.set_layouts(layout_model(&layouts.borrow()));
-            persist(&ui, &layouts, active.get());
+            persist(&ui, &layouts, active.get(), &desktop_icon_entries);
             ui.set_status_text(
                 format!("Layout «{name}» criado{}.", join_warnings(&warnings)).into(),
             );
@@ -969,6 +992,7 @@ pub fn run() -> Result<()> {
         };
         let layouts = layouts.clone();
         let active = active.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -992,7 +1016,7 @@ pub fn run() -> Result<()> {
             ui.set_selected_layout(index as i32);
             ui.set_layout_name(name.clone().into());
             ui.set_layouts(layout_model(&layouts.borrow()));
-            persist(&ui, &layouts, active.get());
+            persist(&ui, &layouts, active.get(), &desktop_icon_entries);
             ui.set_status_text(format!("Layout «{name}» criado.").into());
         }
     });
@@ -1010,6 +1034,7 @@ pub fn run() -> Result<()> {
         let layouts = layouts.clone();
         let active = active.clone();
         let preview_dirty = preview_dirty.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -1034,7 +1059,7 @@ pub fn run() -> Result<()> {
                 &ui, &layout, &capturer, &displays, &windows, &cameras, &audio,
             );
             ui.set_layouts(layout_model(&layouts.borrow()));
-            persist(&ui, &layouts, active.get());
+            persist(&ui, &layouts, active.get(), &desktop_icon_entries);
             ui.set_status_text(
                 format!(
                     "Layout «{}» excluído; «{}» está ativo{}.",
@@ -1052,6 +1077,7 @@ pub fn run() -> Result<()> {
         let weak = ui.as_weak();
         let layouts = layouts.clone();
         let active = active.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -1067,7 +1093,7 @@ pub fn run() -> Result<()> {
                 Some(dir) => {
                     ui.set_output_dir(dir.to_string_lossy().to_string().into());
                     ui.set_status_text(format!("Pasta de saída: {}", dir.display()).into());
-                    persist(&ui, &layouts, active.get());
+                    persist(&ui, &layouts, active.get(), &desktop_icon_entries);
                 }
                 None => ui.set_status_text("Seleção de pasta cancelada.".into()),
             }
@@ -1078,6 +1104,7 @@ pub fn run() -> Result<()> {
         let weak = ui.as_weak();
         let layouts = layouts.clone();
         let active = active.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -1086,11 +1113,11 @@ pub fn run() -> Result<()> {
             }
 
             let enabled = ui.get_hide_desktop_icons_on_record();
-            if enabled && ui.get_desktop_icon_items().row_count() == 0 {
-                refresh_desktop_icons(&ui, &[], false);
+            if enabled && desktop_icon_entries.borrow().is_empty() {
+                refresh_desktop_icons(&ui, &desktop_icon_entries, &[], false);
             }
 
-            persist(&ui, &layouts, active.get());
+            persist(&ui, &layouts, active.get(), &desktop_icon_entries);
             ui.set_status_text(
                 if enabled {
                     "Ícones da área de trabalho serão ocultados ao iniciar a gravação."
@@ -1106,6 +1133,7 @@ pub fn run() -> Result<()> {
         let weak = ui.as_weak();
         let layouts = layouts.clone();
         let active = active.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
 
         move |index| {
             let Some(ui) = weak.upgrade() else { return };
@@ -1121,14 +1149,19 @@ pub fn run() -> Result<()> {
                 return;
             };
 
-            item.visible = !item.visible;
             let name = item.name.to_string();
-            let now_visible = item.visible;
+            let Some(now_visible) =
+                toggle_desktop_icon_entry(&mut desktop_icon_entries.borrow_mut(), &name)
+            else {
+                return;
+            };
+
+            item.visible = now_visible;
             model.set_row_data(index, item);
 
-            let count = selected_visible_icons(&ui).len();
+            let count = selected_visible_icons(&desktop_icon_entries.borrow()).len();
             ui.set_desktop_icons_visible_count(count as i32);
-            persist(&ui, &layouts, active.get());
+            persist(&ui, &layouts, active.get(), &desktop_icon_entries);
             ui.set_status_text(
                 if now_visible {
                     format!("«{name}» continuará visível ao gravar ({count} selecionado(s)).")
@@ -1142,6 +1175,7 @@ pub fn run() -> Result<()> {
 
     ui.on_desktop_icons_refresh_clicked({
         let weak = ui.as_weak();
+        let desktop_icon_entries = desktop_icon_entries.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -1149,8 +1183,8 @@ pub fn run() -> Result<()> {
                 return;
             }
 
-            let selected = selected_visible_icons(&ui);
-            refresh_desktop_icons(&ui, &selected, true);
+            let selected = selected_visible_icons(&desktop_icon_entries.borrow());
+            refresh_desktop_icons(&ui, &desktop_icon_entries, &selected, true);
         }
     });
 
@@ -1158,11 +1192,16 @@ pub fn run() -> Result<()> {
         let weak = ui.as_weak();
         let layouts = layouts.clone();
         let active = active.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_recording() {
                 return;
+            }
+
+            for entry in desktop_icon_entries.borrow_mut().iter_mut() {
+                entry.visible = false;
             }
 
             let model = ui.get_desktop_icon_items();
@@ -1176,8 +1215,34 @@ pub fn run() -> Result<()> {
             }
 
             ui.set_desktop_icons_visible_count(0);
-            persist(&ui, &layouts, active.get());
+            persist(&ui, &layouts, active.get(), &desktop_icon_entries);
             ui.set_status_text("Seleção limpa: todos os ícones serão ocultados ao gravar.".into());
+        }
+    });
+
+    ui.on_desktop_icons_search_changed({
+        let weak = ui.as_weak();
+        let desktop_icon_entries = desktop_icon_entries.clone();
+
+        move |query| {
+            let Some(ui) = weak.upgrade() else { return };
+            apply_desktop_icons_filter(&ui, &desktop_icon_entries.borrow(), query.as_str());
+        }
+    });
+
+    ui.on_desktop_icons_view_changed({
+        let weak = ui.as_weak();
+        let layouts = layouts.clone();
+        let active = active.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
+
+        move |mode| {
+            let Some(ui) = weak.upgrade() else { return };
+            let normalized = desktop_icons_view_index(desktop_icons_view_from_index(mode));
+            if ui.get_desktop_icons_view_mode() != normalized {
+                ui.set_desktop_icons_view_mode(normalized);
+            }
+            persist(&ui, &layouts, active.get(), &desktop_icon_entries);
         }
     });
 
@@ -1187,7 +1252,7 @@ pub fn run() -> Result<()> {
     // que ainda estivesse esperando o debounce. Aqui a escrita é síncrona: um
     // thread destacado morreria junto com o processo.
     (apply_settings)();
-    persist_now(&ui, &layouts, active.get());
+    persist_now(&ui, &layouts, active.get(), &desktop_icon_entries);
 
     // Fechar a janela durante a gravação também precisa finalizar os arquivos.
     if let Some(worker) = capture_worker.borrow_mut().take() {
@@ -2464,6 +2529,7 @@ fn settings_from_ui(
     ui: &AppWindow,
     layouts: &Rc<RefCell<Vec<RecordingLayout>>>,
     active: usize,
+    desktop_icons: &Rc<RefCell<Vec<DesktopIconEntry>>>,
 ) -> Option<AppSettings> {
     let list = layouts.borrow().clone();
     if list.is_empty() {
@@ -2492,14 +2558,20 @@ fn settings_from_ui(
         audio_separate: current.audio_separate,
         drop_frames: current.drop_frames,
         hide_desktop_icons_on_record: ui.get_hide_desktop_icons_on_record(),
-        visible_desktop_icons: selected_visible_icons(ui),
+        visible_desktop_icons: selected_visible_icons(&desktop_icons.borrow()),
+        desktop_icons_view: desktop_icons_view_from_index(ui.get_desktop_icons_view_mode()),
     })
 }
 
 /// Grava as preferências **fora da thread da UI** (falha só registra aviso:
 /// não vale derrubar a gravação por causa de uma preferência).
-fn persist(ui: &AppWindow, layouts: &Rc<RefCell<Vec<RecordingLayout>>>, active: usize) {
-    let Some(settings) = settings_from_ui(ui, layouts, active) else {
+fn persist(
+    ui: &AppWindow,
+    layouts: &Rc<RefCell<Vec<RecordingLayout>>>,
+    active: usize,
+    desktop_icons: &Rc<RefCell<Vec<DesktopIconEntry>>>,
+) {
+    let Some(settings) = settings_from_ui(ui, layouts, active, desktop_icons) else {
         return;
     };
 
@@ -2513,8 +2585,13 @@ fn persist(ui: &AppWindow, layouts: &Rc<RefCell<Vec<RecordingLayout>>>, active: 
 
 /// Mesma gravação, síncrona: usada no encerramento, quando um thread destacado
 /// não teria tempo de terminar antes do processo sair.
-fn persist_now(ui: &AppWindow, layouts: &Rc<RefCell<Vec<RecordingLayout>>>, active: usize) {
-    let Some(settings) = settings_from_ui(ui, layouts, active) else {
+fn persist_now(
+    ui: &AppWindow,
+    layouts: &Rc<RefCell<Vec<RecordingLayout>>>,
+    active: usize,
+    desktop_icons: &Rc<RefCell<Vec<DesktopIconEntry>>>,
+) {
+    let Some(settings) = settings_from_ui(ui, layouts, active, desktop_icons) else {
         return;
     };
 
@@ -2614,23 +2691,96 @@ fn format_elapsed(elapsed: Duration) -> String {
     )
 }
 
-/// Nomes dos ícones marcados para permanecerem visíveis durante a gravação.
-fn selected_visible_icons(ui: &AppWindow) -> Vec<String> {
-    let model = ui.get_desktop_icon_items();
-    let mut selected = Vec::new();
-    for row in 0..model.row_count() {
-        if let Some(item) = model.row_data(row)
-            && item.visible
-        {
-            selected.push(item.name.to_string());
-        }
+fn desktop_icons_view_index(mode: DesktopIconViewMode) -> i32 {
+    match mode {
+        DesktopIconViewMode::List => 0,
+        DesktopIconViewMode::Grid => 1,
     }
+}
+
+fn desktop_icons_view_from_index(index: i32) -> DesktopIconViewMode {
+    match index {
+        1 => DesktopIconViewMode::Grid,
+        _ => DesktopIconViewMode::List,
+    }
+}
+
+/// Dobra diacríticos comuns do português para que buscar "videos" encontre "Vídeos".
+fn fold_pt_char(ch: char) -> char {
+    match ch {
+        'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+        'é' | 'è' | 'ê' | 'ë' => 'e',
+        'í' | 'ì' | 'î' | 'ï' => 'i',
+        'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' => 'u',
+        'ç' => 'c',
+        'ñ' => 'n',
+        _ => ch,
+    }
+}
+
+fn normalize_search_query(text: &str) -> String {
+    text.trim()
+        .to_lowercase()
+        .chars()
+        .map(fold_pt_char)
+        .collect()
+}
+
+fn filter_desktop_icons(entries: &[DesktopIconEntry], query: &str) -> Vec<DesktopIconEntry> {
+    let needle = normalize_search_query(query);
+    if needle.is_empty() {
+        return entries.to_vec();
+    }
+
+    entries
+        .iter()
+        .filter(|entry| normalize_search_query(&entry.name).contains(&needle))
+        .cloned()
+        .collect()
+}
+
+fn toggle_desktop_icon_entry(entries: &mut [DesktopIconEntry], name: &str) -> Option<bool> {
+    let target = name.trim().to_lowercase();
+    let entry = entries
+        .iter_mut()
+        .find(|entry| entry.name.trim().to_lowercase() == target)?;
+    entry.visible = !entry.visible;
+    Some(entry.visible)
+}
+
+/// Nomes dos ícones marcados para permanecerem visíveis durante a gravação.
+fn selected_visible_icons(entries: &[DesktopIconEntry]) -> Vec<String> {
+    let selected: Vec<String> = entries
+        .iter()
+        .filter(|entry| entry.visible)
+        .map(|entry| entry.name.clone())
+        .collect();
     shell::normalize_icon_names(&selected)
+}
+
+fn apply_desktop_icons_filter(ui: &AppWindow, entries: &[DesktopIconEntry], query: &str) {
+    let filtered = filter_desktop_icons(entries, query);
+    let items: Vec<DesktopIconItem> = filtered
+        .into_iter()
+        .map(|entry| DesktopIconItem {
+            name: entry.name.into(),
+            visible: entry.visible,
+        })
+        .collect();
+
+    ui.set_desktop_icons_total_count(entries.len() as i32);
+    ui.set_desktop_icon_items(ModelRc::new(VecModel::from(items)));
 }
 
 /// Atualiza a lista de ícones da área de trabalho preservando os marcados em
 /// `saved_visible` (inclusive nomes salvos que não estejam visíveis no momento).
-fn refresh_desktop_icons(ui: &AppWindow, saved_visible: &[String], report_status: bool) {
+fn refresh_desktop_icons(
+    ui: &AppWindow,
+    entries_store: &Rc<RefCell<Vec<DesktopIconEntry>>>,
+    saved_visible: &[String],
+    report_status: bool,
+) {
     let saved_normalized = shell::normalize_icon_names(saved_visible);
     let wanted: HashSet<String> = saved_normalized
         .iter()
@@ -2664,25 +2814,108 @@ fn refresh_desktop_icons(ui: &AppWindow, saved_visible: &[String], report_status
     });
 
     let mut visible_count = 0i32;
-    let items: Vec<DesktopIconItem> = names
+    let entries: Vec<DesktopIconEntry> = names
         .into_iter()
         .map(|name| {
             let visible = wanted.contains(&name.to_lowercase());
             if visible {
                 visible_count += 1;
             }
-            DesktopIconItem {
-                name: name.into(),
-                visible,
-            }
+            DesktopIconEntry { name, visible }
         })
         .collect();
 
-    let total = items.len();
-    ui.set_desktop_icon_items(ModelRc::new(VecModel::from(items)));
+    let total = entries.len();
+    *entries_store.borrow_mut() = entries;
+
+    let search = ui.get_desktop_icons_search().to_string();
+    apply_desktop_icons_filter(ui, &entries_store.borrow(), &search);
     ui.set_desktop_icons_visible_count(visible_count);
 
     if report_status {
         ui.set_status_text(format!("{total} ícone(s) listado(s) da área de trabalho.").into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entries() -> Vec<DesktopIconEntry> {
+        vec![
+            DesktopIconEntry {
+                name: "Configurações".to_string(),
+                visible: true,
+            },
+            DesktopIconEntry {
+                name: "Lixeira".to_string(),
+                visible: true,
+            },
+            DesktopIconEntry {
+                name: "OBS Studio".to_string(),
+                visible: false,
+            },
+            DesktopIconEntry {
+                name: "Vídeos".to_string(),
+                visible: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn normalize_search_query_trims_lowercases_and_folds_accents() {
+        assert_eq!(normalize_search_query("  Vídeos  "), "videos");
+        assert_eq!(normalize_search_query("Configurações"), "configuracoes");
+        assert_eq!(normalize_search_query("ÁÉÍÓÚ Ç Ñ"), "aeiou c n");
+    }
+
+    #[test]
+    fn filter_desktop_icons_handles_empty_accents_and_no_match() {
+        let entries = sample_entries();
+
+        assert_eq!(filter_desktop_icons(&entries, "").len(), 4);
+        assert_eq!(filter_desktop_icons(&entries, "   ").len(), 4);
+
+        let by_accent = filter_desktop_icons(&entries, "videos");
+        assert_eq!(by_accent.len(), 1);
+        assert_eq!(by_accent[0].name, "Vídeos");
+
+        let by_case = filter_desktop_icons(&entries, "obs");
+        assert_eq!(by_case.len(), 1);
+        assert_eq!(by_case[0].name, "OBS Studio");
+
+        assert!(filter_desktop_icons(&entries, "inexistente").is_empty());
+    }
+
+    #[test]
+    fn toggling_filtered_icon_preserves_hidden_selections() {
+        let mut entries = sample_entries();
+
+        let filtered = filter_desktop_icons(&entries, "studio");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(
+            toggle_desktop_icon_entry(&mut entries, &filtered[0].name),
+            Some(true)
+        );
+
+        assert_eq!(
+            selected_visible_icons(&entries),
+            vec![
+                "Configurações".to_string(),
+                "Lixeira".to_string(),
+                "OBS Studio".to_string(),
+            ]
+        );
+        assert_eq!(toggle_desktop_icon_entry(&mut entries, "não existe"), None);
+    }
+
+    #[test]
+    fn view_mode_index_roundtrips_and_falls_back_to_list() {
+        assert_eq!(desktop_icons_view_index(DesktopIconViewMode::List), 0);
+        assert_eq!(desktop_icons_view_index(DesktopIconViewMode::Grid), 1);
+        assert_eq!(desktop_icons_view_from_index(0), DesktopIconViewMode::List);
+        assert_eq!(desktop_icons_view_from_index(1), DesktopIconViewMode::Grid);
+        assert_eq!(desktop_icons_view_from_index(99), DesktopIconViewMode::List);
+        assert_eq!(desktop_icons_view_from_index(-1), DesktopIconViewMode::List);
     }
 }
