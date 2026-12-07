@@ -9,7 +9,7 @@ license = "AGPL-3.0-only"
 repository = "https://codeberg.org/ThainanViniciusKatchan/DeskRec"
 
 [dependencies]
-slint = "1.19"                 # GUI nativa (winit + renderer), sem WebView
+slint = { version = "1.19", features = ["raw-window-handle-06"] } # GUI nativa (winit + renderer), sem WebView
 crossbeam-channel = "0.5"      # canal bounded + try_send (descarte de frame)
 anyhow = "1"
 thiserror = "2"
@@ -25,6 +25,7 @@ serde_json = "1"
 [target.'cfg(windows)'.dependencies]
 windows-capture = "2.0"        # 2.0.1; WGC + DXGI, frames BGRA
 cpal = "0.16"                  # microfone (WASAPI) + loopback do dispositivo de saída
+raw-window-handle = "0.6"      # extrai o HWND do widget flutuante para WDA_EXCLUDEFROMCAPTURE
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

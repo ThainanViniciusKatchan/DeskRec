@@ -73,3 +73,17 @@ pub fn restore_taskbar(_snapshot: TaskbarSnapshot) -> Result<()> {
 pub fn enforce_taskbar_hidden(_cached_primary: &mut Option<TaskbarHandle>) -> Result<()> {
     Err(unsupported())
 }
+
+pub fn configure_floating_window(_hwnd: isize) -> Result<()> {
+    anyhow::bail!("exclusão da captura de janela: recurso suportado apenas no Windows")
+}
+
+pub fn is_window_excluded_from_capture(_hwnd: isize) -> Result<bool> {
+    Ok(false)
+}
+
+pub fn focus_window(_hwnd: isize) {}
+
+pub fn primary_work_area() -> Option<(i32, i32, i32, i32)> {
+    None
+}

@@ -244,6 +244,9 @@ pub struct AppSettings {
     /// `true` = oculta a barra de tarefas em todos os monitores ao iniciar a
     /// gravação e restaura ao parar.
     pub hide_taskbar_on_record: bool,
+    /// `true` = exibe o widget flutuante sobre a tela durante a gravação
+    /// (excluído da captura de vídeo).
+    pub floating_widget_on_record: bool,
     /// Nomes dos ícones da área de trabalho que continuam visíveis durante a
     /// gravação quando a ocultação estiver ativa.
     pub visible_desktop_icons: Vec<String>,
@@ -275,6 +278,7 @@ impl Default for AppSettings {
             drop_frames: true,
             hide_desktop_icons_on_record: false,
             hide_taskbar_on_record: false,
+            floating_widget_on_record: false,
             visible_desktop_icons: Vec::new(),
             desktop_icons_view: DesktopIconViewMode::List,
         }
@@ -441,6 +445,7 @@ mod tests {
             active_layout: 0,
             hide_desktop_icons_on_record: true,
             hide_taskbar_on_record: true,
+            floating_widget_on_record: true,
             visible_desktop_icons: vec!["Lixeira".to_string(), "Este Computador".to_string()],
             desktop_icons_view: DesktopIconViewMode::Grid,
             ..AppSettings::default()
@@ -480,6 +485,10 @@ mod tests {
         assert_eq!(partial.container, Container::Mkv);
         assert_eq!(partial.audio_mic_volume, 100, "volume padrão");
         assert!(partial.drop_frames, "descarte ligado por padrão");
+        assert!(
+            !partial.floating_widget_on_record,
+            "widget flutuante deve ser opcional (desligado por padrão)"
+        );
         assert_eq!(
             partial.desktop_icons_view,
             DesktopIconViewMode::List,

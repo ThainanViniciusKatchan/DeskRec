@@ -51,9 +51,13 @@ use windows_sys::Win32::UI::Shell::{
     ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GA_PARENT, GetAncestor, GetClassNameW, GetWindowRect,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_HIDE,
-    SW_SHOWNOACTIVATE, SendMessageTimeoutW, ShowWindow, WM_COMMAND,
+    EnumWindows, FindWindowExW, FindWindowW, GA_PARENT, GWL_EXSTYLE, GetAncestor, GetClassNameW,
+    GetWindowDisplayAffinity, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, SMTO_ABORTIFHUNG, SMTO_NORMAL, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageTimeoutW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongW,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, WDA_EXCLUDEFROMCAPTURE, WM_COMMAND,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::BOOL;
 use windows_sys::w;
@@ -1073,6 +1077,106 @@ pub fn enforce_taskbar_hidden(cached_primary: &mut Option<TaskbarHandle>) -> Res
     Ok(())
 }
 
+fn validate_hwnd(hwnd: isize) -> Result<HWND> {
+    if hwnd == 0 {
+        bail!("handle de janela nativo nulo");
+    }
+    let raw = hwnd as HWND;
+    // SAFETY: `IsWindow` apenas valida se `raw` aponta para uma janela Win32 existente.
+    if unsafe { IsWindow(raw) } == 0 {
+        bail!("janela nativa inválida ou já destruída");
+    }
+    Ok(raw)
+}
+
+/// Aplica `WDA_EXCLUDEFROMCAPTURE` e configura `WS_EX_TOOLWINDOW` (sem
+/// `WS_EX_APPWINDOW`) no widget flutuante para mantê-lo fora da filmagem final
+/// e fora da barra de tarefas/Alt+Tab.
+pub fn configure_floating_window(hwnd: isize) -> Result<()> {
+    let raw = validate_hwnd(hwnd)?;
+
+    // SAFETY: `raw` foi validado por `IsWindow` e pertence à thread da UI.
+    let applied = unsafe { SetWindowDisplayAffinity(raw, WDA_EXCLUDEFROMCAPTURE) };
+    if applied == 0 {
+        // SAFETY: lê o código de erro Win32 da chamada imediatamente anterior.
+        let code = unsafe { GetLastError() };
+        bail!("SetWindowDisplayAffinity falhou (código Win32 {code})");
+    }
+
+    let mut actual: u32 = 0;
+    // SAFETY: `raw` é uma janela válida e `actual` aponta para um `u32` na stack.
+    if unsafe { GetWindowDisplayAffinity(raw, &mut actual) } == 0 {
+        // SAFETY: lê o código de erro Win32 da chamada imediatamente anterior.
+        let code = unsafe { GetLastError() };
+        bail!("GetWindowDisplayAffinity falhou (código Win32 {code})");
+    }
+    if actual != WDA_EXCLUDEFROMCAPTURE {
+        bail!("afinidade de exibição inesperada após configurar captura: {actual:#x}");
+    }
+
+    // SAFETY: lê o estilo estendido da janela válida `raw`.
+    let ex_style = unsafe { GetWindowLongW(raw, GWL_EXSTYLE) };
+    let next_style = (ex_style | WS_EX_TOOLWINDOW as i32) & !(WS_EX_APPWINDOW as i32);
+    if next_style != ex_style {
+        // SAFETY: aplica estilo utilitário e força atualização de moldura sem mover/ativar.
+        unsafe {
+            SetWindowLongW(raw, GWL_EXSTYLE, next_style);
+            SetWindowPos(
+                raw,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// `true` se a janela estiver marcada com `WDA_EXCLUDEFROMCAPTURE`.
+pub fn is_window_excluded_from_capture(hwnd: isize) -> Result<bool> {
+    let raw = validate_hwnd(hwnd)?;
+    let mut actual: u32 = 0;
+    // SAFETY: `raw` foi validado por `IsWindow` e `actual` é um `u32` válido.
+    if unsafe { GetWindowDisplayAffinity(raw, &mut actual) } == 0 {
+        // SAFETY: lê o código de erro Win32 da chamada imediatamente anterior.
+        let code = unsafe { GetLastError() };
+        bail!("GetWindowDisplayAffinity falhou (código Win32 {code})");
+    }
+    Ok(actual == WDA_EXCLUDEFROMCAPTURE)
+}
+
+/// Restaura uma janela minimizada e solicita foco em primeiro plano.
+pub fn focus_window(hwnd: isize) {
+    let Ok(raw) = validate_hwnd(hwnd) else {
+        return;
+    };
+    // SAFETY: `raw` é uma janela Win32 válida no momento da chamada.
+    unsafe {
+        if IsIconic(raw) != 0 {
+            ShowWindow(raw, SW_RESTORE);
+        }
+        SetForegroundWindow(raw);
+    }
+}
+
+/// Área útil do monitor principal em pixels físicos `(left, top, right, bottom)`.
+pub fn primary_work_area() -> Option<(i32, i32, i32, i32)> {
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `SPI_GETWORKAREA` espera um ponteiro válido para `RECT`.
+    let ok =
+        unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut rect as *mut RECT).cast(), 0) };
+    (ok != 0).then_some((rect.left, rect.top, rect.right, rect.bottom))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1300,6 +1404,69 @@ mod tests {
         unsafe {
             DestroyWindow(parent);
         }
+    }
+
+    struct WindowGuard(HWND);
+
+    impl Drop for WindowGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: destrói a janela local criada no teste mesmo em caso de panic.
+                unsafe {
+                    DestroyWindow(self.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn configure_floating_window_rejects_null_hwnd() {
+        assert!(configure_floating_window(0).is_err());
+        assert!(is_window_excluded_from_capture(0).is_err());
+    }
+
+    #[test]
+    fn configure_floating_window_applies_exclude_from_capture_and_toolwindow() {
+        // SAFETY: cria uma janela `WS_POPUP` oculta local para validar
+        // `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` e `WS_EX_TOOLWINDOW`.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_APPWINDOW,
+                w!("STATIC"),
+                w!("DeskRecFloatingTest"),
+                WS_POPUP,
+                0,
+                0,
+                320,
+                44,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null(), "falha ao criar janela local de teste");
+        let _guard = WindowGuard(hwnd);
+        let hwnd_id = hwnd as isize;
+
+        configure_floating_window(hwnd_id).expect("configure_floating_window");
+        assert!(
+            is_window_excluded_from_capture(hwnd_id).expect("is_window_excluded_from_capture"),
+            "janela deveria estar protegida com WDA_EXCLUDEFROMCAPTURE"
+        );
+
+        // SAFETY: lê o estilo estendido da janela local ainda viva sob `_guard`.
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) };
+        assert_ne!(
+            ex_style & WS_EX_TOOLWINDOW as i32,
+            0,
+            "WS_EX_TOOLWINDOW deve ser aplicado ao widget flutuante"
+        );
+        assert_eq!(
+            ex_style & WS_EX_APPWINDOW as i32,
+            0,
+            "WS_EX_APPWINDOW deve ser removido do widget flutuante"
+        );
     }
 
     /// Guarda de emergência: qualquer saída do teste (sucesso, erro ou panic)

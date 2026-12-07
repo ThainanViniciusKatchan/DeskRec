@@ -105,6 +105,27 @@ pub fn taskbar_visible() -> Result<bool> {
     backend::is_taskbar_visible()
 }
 
+/// Configura o widget flutuante no SO para ficar oculto na captura de tela
+/// (`WDA_EXCLUDEFROMCAPTURE` no Windows) e fora da barra de tarefas/Alt+Tab.
+pub fn configure_floating_window(hwnd: isize) -> Result<()> {
+    backend::configure_floating_window(hwnd)
+}
+
+/// `true` se a janela nativa estiver protegida contra captura de tela.
+pub fn is_window_excluded_from_capture(hwnd: isize) -> Result<bool> {
+    backend::is_window_excluded_from_capture(hwnd)
+}
+
+/// Restaura e traz a janela para primeiro plano quando aplicável na plataforma.
+pub fn focus_window(hwnd: isize) {
+    backend::focus_window(hwnd);
+}
+
+/// Área útil do monitor principal em pixels físicos `(left, top, right, bottom)`.
+pub fn primary_work_area() -> Option<(i32, i32, i32, i32)> {
+    backend::primary_work_area()
+}
+
 struct WatcherState {
     hidden: bool,
     stop: bool,

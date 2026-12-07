@@ -812,6 +812,7 @@ export component AppWindow inherits Window {
     in-out property <string> backend-text: "mock";
     in-out property <bool> hide-desktop-icons-on-record: false;
     in-out property <bool> hide-taskbar-on-record: false;
+    in-out property <bool> floating-widget-on-record: false;
     in-out property <[DesktopIconItem]> desktop-icon-items: [];
     in-out property <int> desktop-icons-visible-count: 0;
     in-out property <int> desktop-icons-total-count: 0;
@@ -831,6 +832,7 @@ export component AppWindow inherits Window {
     callback layout-delete-clicked();
     callback desktop-icons-toggled();
     callback taskbar-hide-toggled();
+    callback floating-widget-toggled();
     callback desktop-icon-item-toggled(int);
     callback desktop-icons-refresh-clicked();
     callback desktop-icons-clear-clicked();
@@ -2036,6 +2038,53 @@ export component AppWindow inherits Window {
                     Card {
                         VerticalLayout {
                             padding: 16px;
+                            spacing: 10px;
+
+                            SectionTitle { text: "Controles durante a gravação"; }
+
+                            HorizontalLayout {
+                                height: 26px;
+                                spacing: 10px;
+
+                                Text {
+                                    text: "Exibir widget flutuante ao gravar";
+                                    color: Tokens.text-primary;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+
+                                ToggleSwitch {
+                                    checked <=> root.floating-widget-on-record;
+                                    interactive: true;
+                                    toggled => { root.floating-widget-toggled(); }
+                                }
+                            }
+
+                            Text {
+                                text: "Mostra uma barra compacta sempre visível para trocar de layout e encerrar a gravação. O widget é excluído da filmagem final.";
+                                color: Tokens.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Tokens.border-subtle;
+                            }
+
+                            Text {
+                                text: "Ao fechar a janela, o DeskRec permanece na bandeja do sistema (Systray), onde também é possível trocar de layout, parar a gravação ou sair.";
+                                color: Tokens.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    Card {
+                        VerticalLayout {
+                            padding: 16px;
                             spacing: 6px;
 
                             SectionTitle { text: "Diagnóstico do sistema"; }
@@ -2072,6 +2121,330 @@ export component AppWindow inherits Window {
                     text: "backend: " + root.backend-text;
                     color: Tokens.text-faint;
                     font-size: 11px;
+                }
+            }
+        }
+    }
+}
+
+// ---------- BANDEJA DO SISTEMA (SYSTRAY) ----------
+
+export component TrayIcon inherits SystemTrayIcon {
+    in property <bool> recording: false;
+    in property <bool> stopping: false;
+    in property <bool> window-visible: true;
+    in property <bool> floating-widget-visible: false;
+    in property <[MonitorItem]> layouts: [];
+    in property <int> selected-layout: 0;
+
+    callback start-clicked();
+    callback stop-clicked();
+    callback layout-selected(int);
+    callback toggle-window-clicked();
+    callback toggle-floating-widget-clicked();
+    callback icon-clicked();
+    callback quit-clicked();
+
+    clicked => { root.icon-clicked(); }
+
+    icon: @image-url("icons/DeskRec.svg");
+    title: "DeskRec";
+    tooltip: root.recording
+        ? (root.stopping ? "DeskRec — Finalizando gravação…" : "DeskRec — Gravando")
+        : "DeskRec";
+
+    Menu {
+        if root.recording : MenuItem {
+            title: root.stopping ? "Finalizando gravação…" : "Parar gravação";
+            enabled: !root.stopping;
+            activated => { root.stop-clicked(); }
+        }
+        if !root.recording : MenuItem {
+            title: "Iniciar gravação";
+            activated => { root.start-clicked(); }
+        }
+        if root.recording : MenuItem {
+            title: root.floating-widget-visible ? "Ocultar widget flutuante" : "Mostrar widget flutuante";
+            enabled: !root.stopping;
+            activated => { root.toggle-floating-widget-clicked(); }
+        }
+        if root.layouts.length > 0 : Menu {
+            title: "Layouts";
+            for item[index] in root.layouts : MenuItem {
+                title: item.name;
+                checkable: true;
+                checked: root.selected-layout == index;
+                enabled: !root.stopping;
+                activated => { root.layout-selected(index); }
+            }
+        }
+        MenuSeparator {}
+        MenuItem {
+            title: root.window-visible ? "Ocultar DeskRec" : "Abrir DeskRec";
+            activated => { root.toggle-window-clicked(); }
+        }
+        MenuSeparator {}
+        MenuItem {
+            title: "Sair";
+            activated => { root.quit-clicked(); }
+        }
+    }
+}
+
+// ---------- WIDGET FLUTUANTE DE GRAVAÇÃO ----------
+
+export component FloatingWidget inherits Window {
+    title: "DeskRec — Controle flutuante";
+    icon: @image-url("icons/DeskRec.svg");
+    no-frame: true;
+    always-on-top: true;
+    width: 540px;
+    height: 44px;
+    background: Tokens.transparent;
+    default-font-size: 12px;
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
+
+    in property <string> elapsed-text: "00:00:00";
+    in property <bool> stopping: false;
+    in property <[MonitorItem]> layouts: [];
+    in property <int> selected-layout: 0;
+    in property <string> active-layout-name: "Layout padrão";
+
+    callback layout-selected(int);
+    callback stop-clicked();
+    callback hide-clicked();
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Tokens.border;
+        background: Tokens.bg-card;
+        clip: true;
+
+        WindowMoveArea {
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 8px;
+                spacing: 8px;
+
+                // Alça discreta para arrastar o widget pela tela
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 8px;
+                        height: 14px;
+                        Rectangle { x: 1px; y: 1px; width: 2px; height: 2px; border-radius: 1px; background: Tokens.text-faint; }
+                        Rectangle { x: 5px; y: 1px; width: 2px; height: 2px; border-radius: 1px; background: Tokens.text-faint; }
+                        Rectangle { x: 1px; y: 6px; width: 2px; height: 2px; border-radius: 1px; background: Tokens.text-faint; }
+                        Rectangle { x: 5px; y: 6px; width: 2px; height: 2px; border-radius: 1px; background: Tokens.text-faint; }
+                        Rectangle { x: 1px; y: 11px; width: 2px; height: 2px; border-radius: 1px; background: Tokens.text-faint; }
+                        Rectangle { x: 5px; y: 11px; width: 2px; height: 2px; border-radius: 1px; background: Tokens.text-faint; }
+                    }
+                }
+
+                // Indicador de gravação + cronômetro
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: Tokens.danger;
+                    }
+                }
+
+                Text {
+                    text: root.elapsed-text;
+                    color: Tokens.text-primary;
+                    font-size: 13px;
+                    font-weight: 700;
+                    width: 62px;
+                    vertical-alignment: center;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 1px;
+                        height: 22px;
+                        background: Tokens.border-subtle;
+                    }
+                }
+
+                // Seletor rápido de layouts ao vivo
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+
+                    if root.layouts.length <= 1 : Text {
+                        text: root.active-layout-name;
+                        color: Tokens.text-secondary;
+                        font-size: 12px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+
+                    if root.layouts.length >= 2 && root.layouts.length <= 3 : HorizontalLayout {
+                        spacing: 4px;
+                        horizontal-stretch: 1;
+
+                        for item[index] in root.layouts : VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+
+                            Chip {
+                                height: 28px;
+                                min-width: 48px;
+                                label: item.name;
+                                active: root.selected-layout == index;
+                                interactive: !root.stopping;
+                                clicked => { root.layout-selected(index); }
+                            }
+                        }
+                    }
+
+                    if root.layouts.length > 3 : HorizontalLayout {
+                        spacing: 4px;
+                        horizontal-stretch: 1;
+
+                        VerticalLayout {
+                            alignment: center;
+                            ActionButton {
+                                text: "‹";
+                                width: 32px;
+                                height: 28px;
+                                enabled: !root.stopping;
+                                clicked => {
+                                    root.layout-selected(Math.mod(root.selected-layout - 1 + root.layouts.length, root.layouts.length));
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Rectangle {
+                                height: 28px;
+                                border-radius: 7px;
+                                background: Tokens.accent-soft;
+                                border-width: 1px;
+                                border-color: Tokens.accent-border;
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    Text {
+                                        text: root.active-layout-name + " (" + (root.selected-layout + 1) + "/" + root.layouts.length + ")";
+                                        color: Tokens.on-accent;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ActionButton {
+                                text: "›";
+                                width: 32px;
+                                height: 28px;
+                                enabled: !root.stopping;
+                                clicked => {
+                                    root.layout-selected(Math.mod(root.selected-layout + 1, root.layouts.length));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 1px;
+                        height: 22px;
+                        background: Tokens.border-subtle;
+                    }
+                }
+
+                // Encerrar gravação
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 28px;
+                        min-width: root.stopping ? 98px : 74px;
+                        border-radius: 7px;
+                        opacity: root.stopping ? 0.6 : 1.0;
+                        background: stop-ta.has-hover && !root.stopping ? Tokens.danger-hover : Tokens.danger;
+                        animate background { duration: 120ms; easing: ease-out; }
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 6px;
+                            alignment: center;
+
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 8px;
+                                    height: 8px;
+                                    border-radius: 2px;
+                                    background: Tokens.on-accent;
+                                }
+                            }
+
+                            Text {
+                                text: root.stopping ? "Finalizando…" : "Parar";
+                                color: Tokens.on-accent;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        stop-ta := TouchArea {
+                            enabled: !root.stopping;
+                            mouse-cursor: root.stopping ? default : pointer;
+                            clicked => { root.stop-clicked(); }
+                        }
+                    }
+                }
+
+                // Ocultar apenas o widget (sem parar a gravação)
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 26px;
+                        height: 26px;
+                        border-radius: 6px;
+                        background: hide-ta.has-hover ? Tokens.bg-hover : Tokens.transparent;
+                        animate background { duration: 110ms; easing: ease-out; }
+
+                        Text {
+                            text: "×";
+                            color: Tokens.text-secondary;
+                            font-size: 14px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        hide-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.hide-clicked(); }
+                        }
+                    }
                 }
             }
         }

@@ -43,11 +43,14 @@ use deskrec::settings::{
 };
 use deskrec::shell::{self, DesktopIcons};
 use slint::{
-    ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode,
-    VecModel,
+    CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, PhysicalPosition, RenderingState,
+    Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel, WindowPosition,
 };
 
-use crate::{AppWindow, DesktopIconItem, MonitorItem};
+use crate::{AppWindow, DesktopIconItem, FloatingWidget, MonitorItem, TrayIcon};
+
+/// Largura lógica configurada no `FloatingWidget` (`ui/app.slint`).
+const FLOATING_WIDGET_WIDTH: f32 = 540.0;
 
 /// Frames por segundo da sessão de preview (a gravação usa o fps escolhido).
 ///
@@ -126,6 +129,12 @@ impl DeviceScan {
 
 pub fn run() -> Result<()> {
     let ui = AppWindow::new().context("falha ao criar a janela do Slint")?;
+    let tray = TrayIcon::new().context("falha ao criar o ícone da bandeja do sistema")?;
+    let floating = FloatingWidget::new().context("falha ao criar o widget flutuante")?;
+    let window_visible = Rc::new(Cell::new(true));
+    let floating_visible = Rc::new(Cell::new(false));
+    let floating_positioned = Rc::new(Cell::new(false));
+    let stopping = Arc::new(AtomicBool::new(false));
 
     // Backend nativo da plataforma (Windows: Windows.Graphics.Capture).
     let mut capturer = capture::create().ok();
@@ -181,14 +190,20 @@ pub fn run() -> Result<()> {
     ui.set_monitors(monitor_model(&displays));
     ui.set_window_items(window_model(&windows));
     ui.set_camera_items(camera_model(&cameras));
-    ui.set_layouts(layout_model(&layouts.borrow()));
-    ui.set_selected_layout(active.get() as i32);
+    sync_layouts(&ui, &tray, &floating, &layouts.borrow(), active.get());
+    tray.set_window_visible(true);
+    tray.set_recording(false);
+    tray.set_stopping(false);
+    tray.set_floating_widget_visible(false);
+    floating.set_elapsed_text("00:00:00".into());
+    floating.set_stopping(false);
     ui.set_layout_name(active_layout.name.clone().into());
     ui.set_backend_text(backend.into());
     ui.set_status_text(status.into());
     ui.set_output_dir(settings.output_dir.to_string_lossy().to_string().into());
     ui.set_hide_desktop_icons_on_record(settings.hide_desktop_icons_on_record);
     ui.set_hide_taskbar_on_record(settings.hide_taskbar_on_record);
+    ui.set_floating_widget_on_record(settings.floating_widget_on_record);
     ui.set_desktop_icons_view_mode(desktop_icons_view_index(settings.desktop_icons_view));
     refresh_desktop_icons(
         &ui,
@@ -249,6 +264,7 @@ pub fn run() -> Result<()> {
         let capture_worker = capture_worker.clone();
         let preview_dirty = preview_dirty.clone();
         let camera_scan = camera_scan.clone();
+        let window_visible = window_visible.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -262,10 +278,10 @@ pub fn run() -> Result<()> {
                 preview_dirty.store(true, Ordering::Relaxed);
             }
 
-            // Não consome o pedido enquanto a gravação não terminar (nem
-            // enquanto uma enumeração de câmeras estiver aberta): o preview
-            // volta assim que os arquivos forem fechados.
+            // Não consome o pedido enquanto a janela estiver na bandeja, a
+            // gravação não terminar ou uma enumeração de câmeras estiver aberta.
             if preview_dirty.load(Ordering::Relaxed)
+                && window_visible.get()
                 && !ui.get_recording()
                 && capture_worker.borrow().is_none()
                 && !camera_scan.is_running()
@@ -299,6 +315,8 @@ pub fn run() -> Result<()> {
 
     ui.on_start_clicked({
         let weak = ui.as_weak();
+        let weak_tray = tray.as_weak();
+        let weak_floating = floating.as_weak();
         let capturer = capturer.clone();
         let displays = displays.clone();
         let windows = windows.clone();
@@ -318,10 +336,13 @@ pub fn run() -> Result<()> {
         let ticker = ticker.clone();
         let desktop_icons = Arc::clone(&desktop_icons);
         let desktop_icon_entries = desktop_icon_entries.clone();
+        let floating_visible = floating_visible.clone();
+        let floating_positioned = floating_positioned.clone();
+        let stopping = stopping.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
-            if session.borrow().is_some() {
+            if session.borrow().is_some() || stopping.load(Ordering::Acquire) {
                 return;
             }
 
@@ -416,6 +437,21 @@ pub fn run() -> Result<()> {
                 }
             }
 
+            // Aplica WDA_EXCLUDEFROMCAPTURE e mostra o widget antes do início da
+            // captura para evitar qualquer vazamento no primeiro quadro gravado.
+            let mut floating_note = String::new();
+            if ui.get_floating_widget_on_record()
+                && let (Some(floating), Some(tray)) =
+                    (weak_floating.upgrade(), weak_tray.upgrade())
+            {
+                floating_note = show_floating_widget(
+                    &floating,
+                    &tray,
+                    &floating_visible,
+                    &floating_positioned,
+                );
+            }
+
             let mut sink: Box<dyn FrameSink> =
                 Box::new(PreviewTap::new(Some(Box::new(handle.sink())), buffer));
 
@@ -440,6 +476,11 @@ pub fn run() -> Result<()> {
             let source_camera = match start_capture(&target, &capturer, fps, live_sink.handle()) {
                 Ok(session) => session,
                 Err(err) => {
+                    if let (Some(floating), Some(tray)) =
+                        (weak_floating.upgrade(), weak_tray.upgrade())
+                    {
+                        hide_floating_widget(&floating, &tray, &floating_visible);
+                    }
                     if desktop_icons.is_hidden() {
                         let _ = desktop_icons.show();
                     }
@@ -480,6 +521,11 @@ pub fn run() -> Result<()> {
                 }) {
                 Ok(join) => join,
                 Err(err) => {
+                    if let (Some(floating), Some(tray)) =
+                        (weak_floating.upgrade(), weak_tray.upgrade())
+                    {
+                        hide_floating_widget(&floating, &tray, &floating_visible);
+                    }
                     if desktop_icons.is_hidden() {
                         let _ = desktop_icons.show();
                     }
@@ -561,12 +607,21 @@ pub fn run() -> Result<()> {
                 }
             }
 
+            stopping.store(false, Ordering::Release);
             ui.set_recording(true);
             ui.set_dropped_frames(0);
             ui.set_elapsed_text("00:00:00".into());
+            if let Some(tray) = weak_tray.upgrade() {
+                tray.set_recording(true);
+                tray.set_stopping(false);
+            }
+            if let Some(floating) = weak_floating.upgrade() {
+                floating.set_stopping(false);
+                floating.set_elapsed_text("00:00:00".into());
+            }
             ui.set_status_text(
                 format!(
-                    "Gravando · {} · {}×{} · {fps} fps · {} · {}{audio_note}{overlay_note}{icons_note}{taskbar_note} · {}",
+                    "Gravando · {} · {}×{} · {fps} fps · {} · {}{audio_note}{overlay_note}{icons_note}{taskbar_note}{floating_note} · {}",
                     target.label(),
                     target.width(),
                     target.height(),
@@ -579,9 +634,12 @@ pub fn run() -> Result<()> {
 
             ticker.start(TimerMode::Repeated, Duration::from_millis(200), {
                 let weak = weak.clone();
+                let weak_tray = weak_tray.clone();
+                let weak_floating = weak_floating.clone();
                 let session_start = session_start.clone();
                 let stats = stats.clone();
                 let capture_events = capture_events.clone();
+                let floating_visible = floating_visible.clone();
 
                 move || {
                     let Some(ui) = weak.upgrade() else { return };
@@ -589,7 +647,29 @@ pub fn run() -> Result<()> {
                         .borrow()
                         .map(|started| started.elapsed())
                         .unwrap_or_default();
-                    ui.set_elapsed_text(format_elapsed(elapsed).into());
+                    let elapsed_str = format_elapsed(elapsed);
+                    ui.set_elapsed_text(elapsed_str.clone().into());
+                    if let Some(floating) = weak_floating.upgrade() {
+                        floating.set_elapsed_text(elapsed_str.into());
+
+                        // Garante continuamente que o widget flutuante siga excluído
+                        // da captura; se falhar, oculta para não vazar no vídeo.
+                        if floating_visible.get()
+                            && let Some(hwnd) = native_hwnd(floating.window())
+                            && !shell::is_window_excluded_from_capture(hwnd).unwrap_or(false)
+                            && let Err(err) = shell::configure_floating_window(hwnd)
+                        {
+                            log::warn!(
+                                "widget flutuante perdeu exclusão da captura; ocultando: {err:#}"
+                            );
+                            if let Some(tray) = weak_tray.upgrade() {
+                                hide_floating_widget(&floating, &tray, &floating_visible);
+                            } else {
+                                let _ = floating.hide();
+                                floating_visible.set(false);
+                            }
+                        }
+                    }
 
                     if let Some(stats) = stats.borrow().as_ref() {
                         ui.set_dropped_frames(stats.dropped() as i32);
@@ -619,6 +699,8 @@ pub fn run() -> Result<()> {
 
     ui.on_stop_clicked({
         let weak = ui.as_weak();
+        let weak_tray = tray.as_weak();
+        let weak_floating = floating.as_weak();
         let capture_worker = capture_worker.clone();
         let recording_container = recording_container.clone();
         let recording_separate = recording_separate.clone();
@@ -629,12 +711,23 @@ pub fn run() -> Result<()> {
         let preview_dirty = preview_dirty.clone();
         let ticker = ticker.clone();
         let desktop_icons = Arc::clone(&desktop_icons);
+        let floating_visible = floating_visible.clone();
+        let stopping = stopping.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
             let Some(handle) = session.borrow_mut().take() else {
                 return;
             };
+
+            stopping.store(true, Ordering::Release);
+            if let (Some(floating), Some(tray)) = (weak_floating.upgrade(), weak_tray.upgrade()) {
+                tray.set_stopping(true);
+                floating.set_stopping(true);
+                hide_floating_widget(&floating, &tray, &floating_visible);
+            } else {
+                floating_visible.set(false);
+            }
 
             let preview_dirty = preview_dirty.clone();
             // A thread de captura fecha a fonte e a câmera antes do arquivo.
@@ -657,81 +750,31 @@ pub fn run() -> Result<()> {
             // Fechar stdin/wait do ffmpeg e o mux podem levar centenas de ms:
             // fora da thread da UI, voltando pelo event loop.
             let weak_ui = ui.as_weak();
+            let weak_tray = weak_tray.clone();
+            let weak_floating = weak_floating.clone();
             let desktop_icons = Arc::clone(&desktop_icons);
+            let stopping = stopping.clone();
             std::thread::spawn(move || {
-                if let Some(worker) = capture_worker {
-                    worker.stop_and_wait();
-                }
-
-                if desktop_icons.is_hidden()
-                    && let Err(err) = desktop_icons.show()
-                {
-                    log::warn!("falha ao restaurar os ícones após parar a gravação: {err:#}");
-                }
-                if desktop_icons.is_taskbar_hidden()
-                    && let Err(err) = desktop_icons.show_taskbar()
-                {
-                    log::warn!(
-                        "falha ao restaurar a barra de tarefas após parar a gravação: {err:#}"
-                    );
-                }
-
-                let audio_result = audio_session.map(|session| session.stop());
-                let video_result = handle.finish();
-
-                let mut message = String::new();
-                let mut error: Option<String> = None;
-
-                match video_result {
-                    Ok(summary) => {
-                        let output = summary.encoder.output.clone();
-                        let mut note = String::new();
-
-                        match audio_result {
-                            Some(Ok(audios)) if !audios.is_empty() => {
-                                let paths: Vec<PathBuf> =
-                                    audios.iter().map(|audio| audio.output.clone()).collect();
-
-                                if separate {
-                                    let names = paths
-                                        .iter()
-                                        .map(|path| path.display().to_string())
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    note = format!(" · áudio em {names}");
-                                } else {
-                                    match audio::mux_into_video(&output, &paths, container) {
-                                        Ok(_) => note = " · áudio junto ao vídeo".to_string(),
-                                        Err(err) => {
-                                            note = format!(" · áudio mantido separado ({err})")
-                                        }
-                                    }
-                                }
-                            }
-                            Some(Ok(_)) => {}
-                            Some(Err(err)) => note = format!(" · áudio com erro: {err:#}"),
-                            None => {}
-                        }
-
-                        // Tamanho final (muda quando o áudio é juntado).
-                        let bytes = std::fs::metadata(&output)
-                            .map(|meta| meta.len())
-                            .unwrap_or(summary.encoder.bytes);
-
-                        message = format!(
-                            "Salvo em {} · {} frames · {:.1} MB · {} descartados{note}",
-                            output.display(),
-                            summary.encoder.frames_written,
-                            bytes as f64 / 1_048_576.0,
-                            summary.frames_dropped
-                        );
-                    }
-                    Err(err) => {
-                        error = Some(format!("Falha ao finalizar a gravação: {err}"));
-                    }
-                }
+                let (message, error) = finalize_recording_files(
+                    capture_worker,
+                    &desktop_icons,
+                    audio_session,
+                    handle,
+                    separate,
+                    container,
+                );
 
                 let _ = slint::invoke_from_event_loop(move || {
+                    stopping.store(false, Ordering::Release);
+                    if let Some(tray) = weak_tray.upgrade() {
+                        tray.set_recording(false);
+                        tray.set_stopping(false);
+                        tray.set_floating_widget_visible(false);
+                    }
+                    if let Some(floating) = weak_floating.upgrade() {
+                        floating.set_stopping(false);
+                    }
+
                     let Some(ui) = weak_ui.upgrade() else { return };
                     ui.set_recording(false);
 
@@ -828,6 +871,8 @@ pub fn run() -> Result<()> {
 
     let apply_settings: Rc<dyn Fn()> = Rc::new({
         let weak = ui.as_weak();
+        let weak_tray = tray.as_weak();
+        let weak_floating = floating.as_weak();
         let capturer = capturer.clone();
         let displays = displays.clone();
         let windows = windows.clone();
@@ -866,7 +911,11 @@ pub fn run() -> Result<()> {
             store_active(
                 &ui, &layouts, &active, &displays, &windows, &cameras, &audio,
             );
-            ui.set_layouts(layout_model(&layouts.borrow()));
+            if let (Some(tray), Some(floating)) = (weak_tray.upgrade(), weak_floating.upgrade()) {
+                sync_layouts(&ui, &tray, &floating, &layouts.borrow(), active.get());
+            } else {
+                ui.set_layouts(layout_model(&layouts.borrow()));
+            }
             persist(&ui, &layouts, active.get(), &desktop_icon_entries);
             preview_dirty.store(true, Ordering::Relaxed);
         }
@@ -886,6 +935,8 @@ pub fn run() -> Result<()> {
 
     ui.on_layout_selected({
         let weak = ui.as_weak();
+        let weak_tray = tray.as_weak();
+        let weak_floating = floating.as_weak();
         let capturer = capturer.clone();
         let displays = displays.clone();
         let windows = windows.clone();
@@ -899,9 +950,13 @@ pub fn run() -> Result<()> {
         let capture_worker = capture_worker.clone();
         let preview_dirty = preview_dirty.clone();
         let desktop_icon_entries = desktop_icon_entries.clone();
+        let stopping = stopping.clone();
 
         move |index| {
             let Some(ui) = weak.upgrade() else { return };
+            if stopping.load(Ordering::Acquire) {
+                return;
+            }
 
             let target = index.max(0) as usize;
             if target >= layouts.borrow().len() || target == active.get() {
@@ -919,7 +974,11 @@ pub fn run() -> Result<()> {
             }
 
             active.set(target);
-            ui.set_selected_layout(target as i32);
+            if let (Some(tray), Some(floating)) = (weak_tray.upgrade(), weak_floating.upgrade()) {
+                sync_selected_layout(&ui, &tray, &floating, &layouts.borrow(), target);
+            } else {
+                ui.set_selected_layout(target as i32);
+            }
 
             let layout = layouts.borrow()[target].clone();
 
@@ -947,7 +1006,11 @@ pub fn run() -> Result<()> {
             let warnings = load_layout(
                 &ui, &layout, &capturer, &displays, &windows, &cameras, &audio,
             );
-            ui.set_layouts(layout_model(&layouts.borrow()));
+            if let (Some(tray), Some(floating)) = (weak_tray.upgrade(), weak_floating.upgrade()) {
+                sync_layouts(&ui, &tray, &floating, &layouts.borrow(), active.get());
+            } else {
+                ui.set_layouts(layout_model(&layouts.borrow()));
+            }
             persist(&ui, &layouts, active.get(), &desktop_icon_entries);
             ui.set_status_text(
                 format!(
@@ -963,6 +1026,8 @@ pub fn run() -> Result<()> {
 
     ui.on_layout_new_clicked({
         let weak = ui.as_weak();
+        let weak_tray = tray.as_weak();
+        let weak_floating = floating.as_weak();
         let capturer = capturer.clone();
         let displays = displays.clone();
         let windows = windows.clone();
@@ -994,13 +1059,17 @@ pub fn run() -> Result<()> {
 
             let index = layouts.borrow().len() - 1;
             active.set(index);
-            ui.set_selected_layout(index as i32);
 
             let layout = layouts.borrow()[index].clone();
             let warnings = load_layout(
                 &ui, &layout, &capturer, &displays, &windows, &cameras, &audio,
             );
-            ui.set_layouts(layout_model(&layouts.borrow()));
+            if let (Some(tray), Some(floating)) = (weak_tray.upgrade(), weak_floating.upgrade()) {
+                sync_layouts(&ui, &tray, &floating, &layouts.borrow(), index);
+            } else {
+                ui.set_selected_layout(index as i32);
+                ui.set_layouts(layout_model(&layouts.borrow()));
+            }
             persist(&ui, &layouts, active.get(), &desktop_icon_entries);
             ui.set_status_text(
                 format!("Layout «{name}» criado{}.", join_warnings(&warnings)).into(),
@@ -1011,6 +1080,8 @@ pub fn run() -> Result<()> {
 
     ui.on_layout_duplicate_clicked({
         let weak = ui.as_weak();
+        let weak_tray = tray.as_weak();
+        let weak_floating = floating.as_weak();
         let displays = displays.clone();
         let windows = windows.clone();
         let cameras = cameras.clone();
@@ -1041,9 +1112,13 @@ pub fn run() -> Result<()> {
 
             let index = layouts.borrow().len() - 1;
             active.set(index);
-            ui.set_selected_layout(index as i32);
             ui.set_layout_name(name.clone().into());
-            ui.set_layouts(layout_model(&layouts.borrow()));
+            if let (Some(tray), Some(floating)) = (weak_tray.upgrade(), weak_floating.upgrade()) {
+                sync_layouts(&ui, &tray, &floating, &layouts.borrow(), index);
+            } else {
+                ui.set_selected_layout(index as i32);
+                ui.set_layouts(layout_model(&layouts.borrow()));
+            }
             persist(&ui, &layouts, active.get(), &desktop_icon_entries);
             ui.set_status_text(format!("Layout «{name}» criado.").into());
         }
@@ -1051,6 +1126,8 @@ pub fn run() -> Result<()> {
 
     ui.on_layout_delete_clicked({
         let weak = ui.as_weak();
+        let weak_tray = tray.as_weak();
+        let weak_floating = floating.as_weak();
         let capturer = capturer.clone();
         let displays = displays.clone();
         let windows = windows.clone();
@@ -1080,13 +1157,17 @@ pub fn run() -> Result<()> {
             let index = index.min(layouts.borrow().len() - 1);
 
             active.set(index);
-            ui.set_selected_layout(index as i32);
 
             let layout = layouts.borrow()[index].clone();
             let warnings = load_layout(
                 &ui, &layout, &capturer, &displays, &windows, &cameras, &audio,
             );
-            ui.set_layouts(layout_model(&layouts.borrow()));
+            if let (Some(tray), Some(floating)) = (weak_tray.upgrade(), weak_floating.upgrade()) {
+                sync_layouts(&ui, &tray, &floating, &layouts.borrow(), index);
+            } else {
+                ui.set_selected_layout(index as i32);
+                ui.set_layouts(layout_model(&layouts.borrow()));
+            }
             persist(&ui, &layouts, active.get(), &desktop_icon_entries);
             ui.set_status_text(
                 format!(
@@ -1299,44 +1380,573 @@ pub fn run() -> Result<()> {
         }
     });
 
-    let result = ui.run().context("erro no loop de eventos do Slint");
+    ui.on_floating_widget_toggled({
+        let weak = ui.as_weak();
+        let weak_tray = tray.as_weak();
+        let weak_floating = floating.as_weak();
+        let layouts = layouts.clone();
+        let active = active.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
+        let floating_visible = floating_visible.clone();
+        let floating_positioned = floating_positioned.clone();
+        let stopping = stopping.clone();
+
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let enabled = ui.get_floating_widget_on_record();
+            persist(&ui, &layouts, active.get(), &desktop_icon_entries);
+
+            if ui.get_recording()
+                && !stopping.load(Ordering::Acquire)
+                && let (Some(floating), Some(tray)) = (weak_floating.upgrade(), weak_tray.upgrade())
+            {
+                if enabled {
+                    let note = show_floating_widget(
+                        &floating,
+                        &tray,
+                        &floating_visible,
+                        &floating_positioned,
+                    );
+                    if !note.is_empty() {
+                        ui.set_status_text(note.trim_start_matches(" · ").into());
+                        return;
+                    }
+                } else {
+                    hide_floating_widget(&floating, &tray, &floating_visible);
+                }
+            }
+
+            ui.set_status_text(
+                if enabled {
+                    "Widget flutuante será exibido ao gravar (fora da filmagem final)."
+                } else {
+                    "Widget flutuante ao gravar desativado."
+                }
+                .into(),
+            );
+        }
+    });
+
+    // Proteção antecipada do widget flutuante no setup do renderizador e logo
+    // após o início do loop de eventos, antes mesmo de ser exibido.
+    if let Err(err) = floating.window().set_rendering_notifier({
+        let weak_floating = floating.as_weak();
+        let weak_tray = tray.as_weak();
+        let floating_visible = floating_visible.clone();
+        move |state, _| {
+            if matches!(state, RenderingState::RenderingSetup)
+                && let Some(floating) = weak_floating.upgrade()
+                && let Err(err) = protect_floating_window(&floating)
+            {
+                log::warn!("falha ao excluir widget flutuante da captura no setup: {err:#}");
+                if let Some(tray) = weak_tray.upgrade() {
+                    hide_floating_widget(&floating, &tray, &floating_visible);
+                } else {
+                    let _ = floating.hide();
+                    floating_visible.set(false);
+                }
+            }
+        }
+    }) {
+        log::debug!("rendering notifier indisponível no backend atual: {err}");
+    }
+
+    let startup_protect = Timer::default();
+    startup_protect.start(TimerMode::SingleShot, Duration::ZERO, {
+        let weak_floating = floating.as_weak();
+        move || {
+            if let Some(floating) = weak_floating.upgrade()
+                && let Err(err) = protect_floating_window(&floating)
+            {
+                log::debug!("pré-proteção do widget flutuante adiada: {err:#}");
+            }
+        }
+    });
+
+    floating.on_layout_selected({
+        let weak = ui.as_weak();
+        move |index| {
+            if let Some(ui) = weak.upgrade() {
+                ui.invoke_layout_selected(index);
+            }
+        }
+    });
+
+    floating.on_stop_clicked({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.invoke_stop_clicked();
+            }
+        }
+    });
+
+    floating.on_hide_clicked({
+        let weak_floating = floating.as_weak();
+        let weak_tray = tray.as_weak();
+        let floating_visible = floating_visible.clone();
+        move || {
+            if let (Some(floating), Some(tray)) = (weak_floating.upgrade(), weak_tray.upgrade()) {
+                hide_floating_widget(&floating, &tray, &floating_visible);
+            }
+        }
+    });
+
+    floating.window().on_close_requested({
+        let weak_floating = floating.as_weak();
+        let weak_tray = tray.as_weak();
+        let floating_visible = floating_visible.clone();
+        move || {
+            if let (Some(floating), Some(tray)) = (weak_floating.upgrade(), weak_tray.upgrade()) {
+                hide_floating_widget(&floating, &tray, &floating_visible);
+            }
+            CloseRequestResponse::HideWindow
+        }
+    });
+
+    tray.on_icon_clicked({
+        let weak = ui.as_weak();
+        let weak_tray = tray.as_weak();
+        let window_visible = window_visible.clone();
+        let preview_dirty = preview_dirty.clone();
+        move || {
+            if let (Some(ui), Some(tray)) = (weak.upgrade(), weak_tray.upgrade()) {
+                show_main_window(&ui, &tray, &window_visible, &preview_dirty);
+            }
+        }
+    });
+
+    tray.on_toggle_window_clicked({
+        let weak = ui.as_weak();
+        let weak_tray = tray.as_weak();
+        let window_visible = window_visible.clone();
+        let preview_state = preview_state.clone();
+        let preview_dirty = preview_dirty.clone();
+        move || {
+            let (Some(ui), Some(tray)) = (weak.upgrade(), weak_tray.upgrade()) else {
+                return;
+            };
+            if window_visible.get() && !ui.window().is_minimized() {
+                hide_main_window(&ui, &tray, &window_visible, &preview_state);
+            } else {
+                show_main_window(&ui, &tray, &window_visible, &preview_dirty);
+            }
+        }
+    });
+
+    tray.on_start_clicked({
+        let weak = ui.as_weak();
+        let stopping = stopping.clone();
+        move || {
+            if let Some(ui) = weak.upgrade()
+                && !ui.get_recording()
+                && !stopping.load(Ordering::Acquire)
+            {
+                ui.invoke_start_clicked();
+            }
+        }
+    });
+
+    tray.on_stop_clicked({
+        let weak = ui.as_weak();
+        let stopping = stopping.clone();
+        move || {
+            if let Some(ui) = weak.upgrade()
+                && ui.get_recording()
+                && !stopping.load(Ordering::Acquire)
+            {
+                ui.invoke_stop_clicked();
+            }
+        }
+    });
+
+    tray.on_layout_selected({
+        let weak = ui.as_weak();
+        move |index| {
+            if let Some(ui) = weak.upgrade() {
+                ui.invoke_layout_selected(index);
+            }
+        }
+    });
+
+    tray.on_toggle_floating_widget_clicked({
+        let weak = ui.as_weak();
+        let weak_tray = tray.as_weak();
+        let weak_floating = floating.as_weak();
+        let floating_visible = floating_visible.clone();
+        let floating_positioned = floating_positioned.clone();
+        let stopping = stopping.clone();
+        move || {
+            let (Some(ui), Some(tray), Some(floating)) =
+                (weak.upgrade(), weak_tray.upgrade(), weak_floating.upgrade())
+            else {
+                return;
+            };
+            if !ui.get_recording() || stopping.load(Ordering::Acquire) {
+                return;
+            }
+            if floating_visible.get() {
+                hide_floating_widget(&floating, &tray, &floating_visible);
+            } else {
+                let note =
+                    show_floating_widget(&floating, &tray, &floating_visible, &floating_positioned);
+                if !note.is_empty() {
+                    ui.set_status_text(note.trim_start_matches(" · ").into());
+                }
+            }
+        }
+    });
+
+    tray.on_quit_clicked({
+        let weak = ui.as_weak();
+        let weak_tray = tray.as_weak();
+        let weak_floating = floating.as_weak();
+        move || {
+            if let Some(floating) = weak_floating.upgrade() {
+                let _ = floating.hide();
+            }
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.hide();
+            }
+            if let Some(tray) = weak_tray.upgrade() {
+                let _ = tray.hide();
+            }
+            let _ = slint::quit_event_loop();
+        }
+    });
+
+    // Fechar a janela principal oculta para o Systray (sem interromper a gravação);
+    // o encerramento definitivo acontece pelo item "Sair" da bandeja.
+    ui.window().on_close_requested({
+        let weak = ui.as_weak();
+        let weak_tray = tray.as_weak();
+        let window_visible = window_visible.clone();
+        let preview_state = preview_state.clone();
+        move || {
+            if let (Some(ui), Some(tray)) = (weak.upgrade(), weak_tray.upgrade()) {
+                hide_main_window(&ui, &tray, &window_visible, &preview_state);
+            }
+            CloseRequestResponse::HideWindow
+        }
+    });
+
+    ui.show().context("falha ao exibir a janela principal")?;
+    tray.show()
+        .context("falha ao exibir o ícone na bandeja do sistema")?;
+    let result = slint::run_event_loop().context("erro no loop de eventos do Slint");
+
+    let _ = floating.hide();
+    let _ = ui.hide();
+    let _ = tray.hide();
 
     // Última gravação de preferências cobre texto digitado sem `edited` e o
     // que ainda estivesse esperando o debounce. Aqui a escrita é síncrona: um
     // thread destacado morreria junto com o processo.
-    (apply_settings)();
+    if !ui.get_recording() {
+        (apply_settings)();
+    }
     persist_now(&ui, &layouts, active.get(), &desktop_icon_entries);
 
-    // Fechar a janela durante a gravação também precisa finalizar os arquivos.
-    if let Some(worker) = capture_worker.borrow_mut().take() {
-        worker.stop_and_wait();
-    }
-    if let Ok(mut capturer) = capturer.lock()
-        && let Some(capturer) = capturer.as_mut()
-    {
-        let _ = capturer.stop();
-    }
-    if desktop_icons.is_hidden()
-        && let Err(err) = desktop_icons.show()
-    {
-        log::warn!("falha ao restaurar os ícones ao fechar: {err:#}");
-    }
-    if desktop_icons.is_taskbar_hidden()
-        && let Err(err) = desktop_icons.show_taskbar()
-    {
-        log::warn!("falha ao restaurar a barra de tarefas ao fechar: {err:#}");
+    // Encerrar via "Sair" no Systray durante uma gravação também precisa
+    // finalizar vídeo, áudio e restaurar ícones/barra de tarefas.
+    let worker = capture_worker.borrow_mut().take();
+    let audio = audio_session.borrow_mut().take();
+    if let Some(handle) = session.borrow_mut().take() {
+        let separate = recording_separate.get();
+        let container = if recording_container.get() == 1 {
+            Container::Mp4
+        } else {
+            Container::Mkv
+        };
+        let _ =
+            finalize_recording_files(worker, &desktop_icons, audio, handle, separate, container);
+    } else {
+        if let Some(worker) = worker {
+            worker.stop_and_wait();
+        }
+        if let Ok(mut capturer) = capturer.lock()
+            && let Some(capturer) = capturer.as_mut()
+        {
+            let _ = capturer.stop();
+        }
+        if desktop_icons.is_hidden()
+            && let Err(err) = desktop_icons.show()
+        {
+            log::warn!("falha ao restaurar os ícones ao fechar: {err:#}");
+        }
+        if desktop_icons.is_taskbar_hidden()
+            && let Err(err) = desktop_icons.show_taskbar()
+        {
+            log::warn!("falha ao restaurar a barra de tarefas ao fechar: {err:#}");
+        }
+        if let Some(audio) = audio {
+            let _ = audio.stop();
+        }
     }
     preview_state.borrow_mut().stop();
-    if let Some(audio) = audio_session.borrow_mut().take() {
-        let _ = audio.stop();
-    }
-    if let Some(handle) = session.borrow_mut().take() {
-        let _ = handle.finish();
-    }
+    startup_protect.stop();
     ticker.stop();
     preview_tick.stop();
 
     result
+}
+
+#[cfg(windows)]
+fn native_hwnd(window: &slint::Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let handle = window.window_handle();
+    let raw = handle.window_handle().ok()?;
+    match raw.as_raw() {
+        RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn native_hwnd(_window: &slint::Window) -> Option<isize> {
+    None
+}
+
+fn floating_widget_initial_position(
+    work_area: (i32, i32, i32, i32),
+    widget_width: i32,
+) -> PhysicalPosition {
+    let (left, top, right, _bottom) = work_area;
+    let available = (right - left).max(0);
+    let x = left + ((available - widget_width.max(0)).max(0) / 2);
+    let y = top + 14;
+    PhysicalPosition::new(x, y)
+}
+
+fn protect_floating_window(floating: &FloatingWidget) -> Result<bool> {
+    let Some(hwnd) = native_hwnd(floating.window()) else {
+        return Ok(false);
+    };
+    shell::configure_floating_window(hwnd)?;
+    Ok(true)
+}
+
+fn show_floating_widget(
+    floating: &FloatingWidget,
+    tray: &TrayIcon,
+    floating_visible: &Rc<Cell<bool>>,
+    floating_positioned: &Rc<Cell<bool>>,
+) -> String {
+    if !floating_positioned.get() {
+        if let Some(area) = shell::primary_work_area() {
+            let scale = floating.window().scale_factor().max(1.0);
+            let width = (FLOATING_WIDGET_WIDTH * scale).round() as i32;
+            floating.window().set_position(WindowPosition::Physical(
+                floating_widget_initial_position(area, width),
+            ));
+        }
+        floating_positioned.set(true);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (floating, tray, floating_visible);
+        " · widget flutuante indisponível nesta plataforma".to_string()
+    }
+
+    #[cfg(windows)]
+    {
+        match protect_floating_window(floating) {
+            Ok(true) => {
+                if let Err(err) = floating.show() {
+                    log::warn!("falha ao exibir o widget flutuante: {err}");
+                    return " · widget flutuante indisponível".to_string();
+                }
+                floating_visible.set(true);
+                tray.set_floating_widget_visible(true);
+                String::new()
+            }
+            Ok(false) => {
+                if let Err(err) = floating.show() {
+                    log::warn!("falha ao exibir o widget flutuante: {err}");
+                    return " · widget flutuante indisponível".to_string();
+                }
+                match protect_floating_window(floating) {
+                    Ok(true) | Ok(false) => {
+                        floating_visible.set(true);
+                        tray.set_floating_widget_visible(true);
+                        String::new()
+                    }
+                    Err(err) => {
+                        let _ = floating.hide();
+                        floating_visible.set(false);
+                        tray.set_floating_widget_visible(false);
+                        log::warn!("widget flutuante ocultado por segurança: {err:#}");
+                        " · widget flutuante não exibido (falha ao excluir da captura)".to_string()
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = floating.hide();
+                floating_visible.set(false);
+                tray.set_floating_widget_visible(false);
+                log::warn!("widget flutuante não pôde ser excluído da captura: {err:#}");
+                " · widget flutuante não exibido (falha ao excluir da captura)".to_string()
+            }
+        }
+    }
+}
+
+fn hide_floating_widget(
+    floating: &FloatingWidget,
+    tray: &TrayIcon,
+    floating_visible: &Rc<Cell<bool>>,
+) {
+    let _ = floating.hide();
+    floating_visible.set(false);
+    tray.set_floating_widget_visible(false);
+}
+
+fn show_main_window(
+    ui: &AppWindow,
+    tray: &TrayIcon,
+    window_visible: &Rc<Cell<bool>>,
+    preview_dirty: &Arc<AtomicBool>,
+) {
+    if ui.window().is_minimized() {
+        ui.window().set_minimized(false);
+    }
+    if let Err(err) = ui.show() {
+        log::warn!("falha ao reexibir a janela principal: {err}");
+    }
+    if let Some(hwnd) = native_hwnd(ui.window()) {
+        shell::focus_window(hwnd);
+    }
+    window_visible.set(true);
+    tray.set_window_visible(true);
+    preview_dirty.store(true, Ordering::Relaxed);
+}
+
+fn hide_main_window(
+    ui: &AppWindow,
+    tray: &TrayIcon,
+    window_visible: &Rc<Cell<bool>>,
+    preview_state: &Rc<RefCell<Preview>>,
+) {
+    if let Err(err) = ui.hide() {
+        log::warn!("falha ao ocultar a janela principal: {err}");
+    }
+    window_visible.set(false);
+    tray.set_window_visible(false);
+    if !ui.get_recording() {
+        preview_state.borrow_mut().stop();
+        ui.set_preview_active(false);
+    }
+}
+
+fn sync_selected_layout(
+    ui: &AppWindow,
+    tray: &TrayIcon,
+    floating: &FloatingWidget,
+    layouts: &[RecordingLayout],
+    active: usize,
+) {
+    let idx = active_index(layouts, active);
+    let idx_i32 = idx as i32;
+    let active_name = layouts
+        .get(idx)
+        .map(|layout| layout.name.clone())
+        .unwrap_or_default();
+    ui.set_selected_layout(idx_i32);
+    tray.set_selected_layout(idx_i32);
+    floating.set_selected_layout(idx_i32);
+    floating.set_active_layout_name(active_name.into());
+}
+
+fn sync_layouts(
+    ui: &AppWindow,
+    tray: &TrayIcon,
+    floating: &FloatingWidget,
+    layouts: &[RecordingLayout],
+    active: usize,
+) {
+    let model = layout_model(layouts);
+    ui.set_layouts(model.clone());
+    tray.set_layouts(model.clone());
+    floating.set_layouts(model);
+    sync_selected_layout(ui, tray, floating, layouts, active);
+}
+
+fn finalize_recording_files(
+    capture_worker: Option<CaptureWorker>,
+    desktop_icons: &DesktopIcons,
+    audio_session: Option<AudioSession>,
+    handle: RecordingHandle,
+    separate: bool,
+    container: Container,
+) -> (String, Option<String>) {
+    if let Some(worker) = capture_worker {
+        worker.stop_and_wait();
+    }
+
+    if desktop_icons.is_hidden()
+        && let Err(err) = desktop_icons.show()
+    {
+        log::warn!("falha ao restaurar os ícones após parar a gravação: {err:#}");
+    }
+    if desktop_icons.is_taskbar_hidden()
+        && let Err(err) = desktop_icons.show_taskbar()
+    {
+        log::warn!("falha ao restaurar a barra de tarefas após parar a gravação: {err:#}");
+    }
+
+    let audio_result = audio_session.map(|session| session.stop());
+    let video_result = handle.finish();
+
+    match video_result {
+        Ok(summary) => {
+            let output = summary.encoder.output.clone();
+            let mut note = String::new();
+
+            match audio_result {
+                Some(Ok(audios)) if !audios.is_empty() => {
+                    let paths: Vec<PathBuf> =
+                        audios.iter().map(|audio| audio.output.clone()).collect();
+
+                    if separate {
+                        let names = paths
+                            .iter()
+                            .map(|path| path.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        note = format!(" · áudio em {names}");
+                    } else {
+                        match audio::mux_into_video(&output, &paths, container) {
+                            Ok(_) => note = " · áudio junto ao vídeo".to_string(),
+                            Err(err) => note = format!(" · áudio mantido separado ({err})"),
+                        }
+                    }
+                }
+                Some(Ok(_)) => {}
+                Some(Err(err)) => note = format!(" · áudio com erro: {err:#}"),
+                None => {}
+            }
+
+            // Tamanho final (muda quando o áudio é juntado).
+            let bytes = std::fs::metadata(&output)
+                .map(|meta| meta.len())
+                .unwrap_or(summary.encoder.bytes);
+
+            let message = format!(
+                "Salvo em {} · {} frames · {:.1} MB · {} descartados{note}",
+                output.display(),
+                summary.encoder.frames_written,
+                bytes as f64 / 1_048_576.0,
+                summary.frames_dropped
+            );
+            (message, None)
+        }
+        Err(err) => (
+            String::new(),
+            Some(format!("Falha ao finalizar a gravação: {err}")),
+        ),
+    }
 }
 
 /// Fonte escolhida para a gravação.
@@ -2617,6 +3227,7 @@ fn settings_from_ui(
         drop_frames: current.drop_frames,
         hide_desktop_icons_on_record: ui.get_hide_desktop_icons_on_record(),
         hide_taskbar_on_record: ui.get_hide_taskbar_on_record(),
+        floating_widget_on_record: ui.get_floating_widget_on_record(),
         visible_desktop_icons: selected_visible_icons(&desktop_icons.borrow()),
         desktop_icons_view: desktop_icons_view_from_index(ui.get_desktop_icons_view_mode()),
     })
@@ -2976,5 +3587,23 @@ mod tests {
         assert_eq!(desktop_icons_view_from_index(1), DesktopIconViewMode::Grid);
         assert_eq!(desktop_icons_view_from_index(99), DesktopIconViewMode::List);
         assert_eq!(desktop_icons_view_from_index(-1), DesktopIconViewMode::List);
+    }
+
+    #[test]
+    fn floating_widget_initial_position_centers_horizontally_near_top() {
+        assert_eq!(
+            floating_widget_initial_position((0, 0, 1920, 1080), 540),
+            PhysicalPosition::new(690, 14)
+        );
+        // Monitor secundário à esquerda ou com margem superior própria.
+        assert_eq!(
+            floating_widget_initial_position((-1920, 40, 0, 1080), 540),
+            PhysicalPosition::new(-1230, 54)
+        );
+        // Monitor estreito menor que o widget: ancora no canto esquerdo sem underflow.
+        assert_eq!(
+            floating_widget_initial_position((100, 20, 400, 500), 540),
+            PhysicalPosition::new(100, 34)
+        );
     }
 }
