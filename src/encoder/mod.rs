@@ -1,3 +1,4 @@
+
 //! Tipos compartilhados do encoder e o wrapper do processo FFmpeg.
 //!
 //! O encoder **não** converte pixels: os frames chegam no formato nativo do

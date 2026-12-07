@@ -241,6 +241,9 @@ pub struct AppSettings {
     /// `true` = oculta os ícones da área de trabalho ao iniciar a gravação e
     /// restaura ao parar.
     pub hide_desktop_icons_on_record: bool,
+    /// `true` = oculta a barra de tarefas em todos os monitores ao iniciar a
+    /// gravação e restaura ao parar.
+    pub hide_taskbar_on_record: bool,
     /// Nomes dos ícones da área de trabalho que continuam visíveis durante a
     /// gravação quando a ocultação estiver ativa.
     pub visible_desktop_icons: Vec<String>,
@@ -271,6 +274,7 @@ impl Default for AppSettings {
             audio_separate: true,
             drop_frames: true,
             hide_desktop_icons_on_record: false,
+            hide_taskbar_on_record: false,
             visible_desktop_icons: Vec::new(),
             desktop_icons_view: DesktopIconViewMode::List,
         }
@@ -436,6 +440,7 @@ mod tests {
             layouts: vec![layout.clone(), RecordingLayout::default()],
             active_layout: 0,
             hide_desktop_icons_on_record: true,
+            hide_taskbar_on_record: true,
             visible_desktop_icons: vec!["Lixeira".to_string(), "Este Computador".to_string()],
             desktop_icons_view: DesktopIconViewMode::Grid,
             ..AppSettings::default()

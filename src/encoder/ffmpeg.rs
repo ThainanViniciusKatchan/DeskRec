@@ -31,6 +31,24 @@ pub fn ffmpeg_bin() -> String {
     std::env::var("DESKREC_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string())
 }
 
+/// Cria um [`Command`] para o `ffmpeg` configurado para não abrir janela de
+/// terminal no Windows.
+///
+/// Quando o executável principal usa `windows_subsystem = "windows"`, processos
+/// de console filhos abrem uma janela própria de terminal caso
+/// `CREATE_NO_WINDOW` não seja informado.
+pub fn ffmpeg_command() -> Command {
+    let mut cmd = Command::new(ffmpeg_bin());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 pub struct FfmpegWriter {
     child: Child,
     stdin: Option<BufWriter<ChildStdin>>,
@@ -54,7 +72,7 @@ impl FfmpegWriter {
             bail!("fps inválido para o encoder: 0");
         }
 
-        let mut cmd = Command::new(ffmpeg_bin());
+        let mut cmd = ffmpeg_command();
         cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
             .args(["-f", "rawvideo", "-pixel_format", spec.format.ffmpeg_name()])
             .args(["-video_size", &format!("{}x{}", spec.width, spec.height)])
@@ -243,5 +261,25 @@ fn wait_timeout(child: &mut Child, timeout: Duration) -> Result<std::process::Ex
             bail!("ffmpeg não finalizou em {timeout:?} e foi encerrado ({status})");
         }
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffmpeg_command_targets_configured_binary() {
+        let cmd = ffmpeg_command();
+        assert_eq!(cmd.get_program(), std::ffi::OsStr::new(&ffmpeg_bin()));
+    }
+
+    #[test]
+    fn ffmpeg_command_runs_without_console() {
+        match ffmpeg_command().arg("-version").output() {
+            Ok(output) => assert!(output.status.success()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("falha inesperada ao executar ffmpeg: {err}"),
+        }
     }
 }

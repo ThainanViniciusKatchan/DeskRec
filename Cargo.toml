@@ -4,6 +4,9 @@ version = "0.10.0"
 edition = "2024"
 rust-version = "1.95"          # MSRV real: slint 1.19
 description = "Gravador de tela nativo (Windows/Linux), Rust puro + Slint + FFmpeg via stdin"
+authors = ["Thainan Vinícius"]
+license = "AGPL-3.0-only"
+repository = "https://codeberg.org/ThainanViniciusKatchan/DeskRec"
 
 [dependencies]
 slint = "1.19"                 # GUI nativa (winit + renderer), sem WebView
@@ -29,6 +32,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Memory",
     "Win32_System_Threading",
     "Win32_UI_Controls",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -46,3 +50,12 @@ slint-build = "1.19"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[package.metadata.wix]
+name = "DeskRec"
+upgrade-guid = "E2477AE1-3433-48E4-AF85-A96D6D4B33E6"
+path-guid = "896BC904-0DA0-4D86-B0E1-982B66149262"
+product-icon = "ui/icons/DeskRec.ico"
+license = false
+eula = false
+culture = "pt-BR"

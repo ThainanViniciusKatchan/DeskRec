@@ -1,3 +1,5 @@
+
+//!
 //! Pré-visualização ao vivo da fonte selecionada (tela, janela ou câmera).
 //!
 //! A captura de preview roda a poucos fps e escreve num `PreviewBuffer`

@@ -1,3 +1,4 @@
+
 //! Câmera sobreposta (picture-in-picture) sobre a gravação de tela/janela.
 //!
 //! A câmera roda em uma sessão própria e publica só o último frame; cada frame

@@ -743,6 +743,7 @@ component DesktopIconGridTile inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: "DeskRec — Gravador de tela";
+    icon: @image-url("icons/DeskRec.svg");
     width: 860px;
     height: 620px;
     background: Tokens.bg-app;
@@ -810,6 +811,7 @@ export component AppWindow inherits Window {
     in-out property <int> dropped-frames: 0;
     in-out property <string> backend-text: "mock";
     in-out property <bool> hide-desktop-icons-on-record: false;
+    in-out property <bool> hide-taskbar-on-record: false;
     in-out property <[DesktopIconItem]> desktop-icon-items: [];
     in-out property <int> desktop-icons-visible-count: 0;
     in-out property <int> desktop-icons-total-count: 0;
@@ -828,6 +830,7 @@ export component AppWindow inherits Window {
     callback layout-duplicate-clicked();
     callback layout-delete-clicked();
     callback desktop-icons-toggled();
+    callback taskbar-hide-toggled();
     callback desktop-icon-item-toggled(int);
     callback desktop-icons-refresh-clicked();
     callback desktop-icons-clear-clicked();
@@ -1995,6 +1998,37 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Tokens.border-subtle;
+                            }
+
+                            HorizontalLayout {
+                                height: 26px;
+                                spacing: 10px;
+
+                                Text {
+                                    text: "Ocultar barra de tarefas ao gravar";
+                                    color: Tokens.text-primary;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+
+                                ToggleSwitch {
+                                    checked <=> root.hide-taskbar-on-record;
+                                    interactive: !root.recording;
+                                    toggled => { root.taskbar-hide-toggled(); }
+                                }
+                            }
+
+                            Text {
+                                text: "Oculta a barra de tarefas em todos os monitores ao iniciar a gravação e restaura automaticamente ao parar.";
+                                color: Tokens.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
                             }
                         }
                     }

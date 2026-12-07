@@ -12,7 +12,7 @@
 //! ```
 
 use std::io::{Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::capture::{Frame, FrameSink};
-use crate::encoder::ffmpeg::ffmpeg_bin;
+use crate::encoder::ffmpeg::{ffmpeg_bin, ffmpeg_command};
 
 /// Resolução usada quando o dispositivo não informa os modos disponíveis.
 const FALLBACK_WIDTH: u32 = 1280;
@@ -204,7 +204,7 @@ pub fn start(camera: &CameraInfo, fps: u32, sink: Box<dyn FrameSink>) -> Result<
     let fps = fps.min(camera.fps.max(1)).max(1);
     let input_fps = camera.fps.max(1);
 
-    let mut cmd = Command::new(ffmpeg_bin());
+    let mut cmd = ffmpeg_command();
     cmd.args(["-hide_banner", "-loglevel", "error"])
         .args(["-f", "dshow", "-rtbufsize", "256M"]);
 
@@ -325,7 +325,7 @@ pub fn start(_camera: &CameraInfo, _fps: u32, _sink: Box<dyn FrameSink>) -> Resu
 
 #[cfg(windows)]
 fn list_devices() -> Result<Vec<String>> {
-    let output = Command::new(ffmpeg_bin())
+    let output = ffmpeg_command()
         .args([
             "-hide_banner",
             "-list_devices",
@@ -346,7 +346,7 @@ fn list_devices() -> Result<Vec<String>> {
 
 #[cfg(windows)]
 fn probe_mode(name: &str) -> Option<(u32, u32, u32)> {
-    let output = Command::new(ffmpeg_bin())
+    let output = ffmpeg_command()
         .args(["-hide_banner", "-list_options", "true", "-f", "dshow", "-i"])
         .arg(format!("video={name}"))
         .stdin(Stdio::null())

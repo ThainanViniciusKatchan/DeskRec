@@ -47,6 +47,9 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Controls::{
     LVIR_BOUNDS, LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMTEXTW,
 };
+use windows_sys::Win32::UI::Shell::{
+    ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GA_PARENT, GetAncestor, GetClassNameW, GetWindowRect,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_HIDE,
@@ -59,6 +62,8 @@ const PROGMAN_CLASS: &str = "Progman";
 const WORKERW_CLASS: &str = "WorkerW";
 const SHELL_VIEW_CLASS: &str = "SHELLDLL_DefView";
 const LIST_VIEW_CLASS: &str = "SysListView32";
+const PRIMARY_TASKBAR_CLASS: &str = "Shell_TrayWnd";
+const SECONDARY_TASKBAR_CLASS: &str = "Shell_SecondaryTrayWnd";
 
 /// Comando interno do `CDefView` (`SHELLDLL_DefView`) equivalente a
 /// *Área de trabalho → Exibir → Mostrar ícones da área de trabalho*.
@@ -78,6 +83,26 @@ const MAX_DESKTOP_ICONS: usize = 4096;
 /// Serializa leituras+alterações entre o watcher e chamadas diretas da UI,
 /// impedindo que dois `WM_COMMAND 0x7402` simultâneos se anulem.
 static TOGGLE_LOCK: Mutex<()> = Mutex::new(());
+/// Serializa ocultação e restauração da barra de tarefas entre UI e watcher.
+static TASKBAR_LOCK: Mutex<()> = Mutex::new(());
+
+/// Handle da barra de tarefas primária (`Shell_TrayWnd`) mantido em cache pelo watcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskbarHandle(HWND);
+
+/// Estado original da barra de tarefas capturado antes de ocultar ao gravar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskbarSnapshot {
+    pub appbar_state: Option<u32>,
+    pub primary_visible: bool,
+}
+
+pub fn default_visible_taskbar_snapshot() -> TaskbarSnapshot {
+    TaskbarSnapshot {
+        appbar_state: None,
+        primary_visible: true,
+    }
+}
 
 /// Par de handles da área de trabalho mantidos em cache pelo watcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -859,6 +884,195 @@ pub fn enforce_hidden(
     Ok(())
 }
 
+fn is_taskbar_class_name(class: &[u16]) -> bool {
+    class_matches(class, PRIMARY_TASKBAR_CLASS) || class_matches(class, SECONDARY_TASKBAR_CLASS)
+}
+
+fn with_autohide(state: u32) -> u32 {
+    state | ABS_AUTOHIDE
+}
+
+fn make_appbar_data(hwnd: HWND) -> APPBARDATA {
+    APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
+        hWnd: hwnd,
+        ..Default::default()
+    }
+}
+
+fn get_taskbar_appbar_state(primary: HWND) -> u32 {
+    let mut data = make_appbar_data(primary);
+    // SAFETY: `data.cbSize` e `data.hWnd` estão preenchidos para `ABM_GETSTATE`.
+    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) as u32 }
+}
+
+fn set_taskbar_appbar_state(primary: HWND, state: u32) {
+    let mut data = make_appbar_data(primary);
+    data.lParam = state as LPARAM;
+    // SAFETY: `data.cbSize`, `data.hWnd` e `data.lParam` estão preenchidos para `ABM_SETSTATE`.
+    unsafe {
+        SHAppBarMessage(ABM_SETSTATE, &mut data);
+    }
+}
+
+fn window_class_is_taskbar(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+
+    // SAFETY: `hwnd` é validada antes de ler o nome da classe.
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return false;
+    }
+
+    let mut buffer = [0u16; 64];
+    // SAFETY: `buffer` possui espaço para `buffer.len()` elementos `u16`.
+    let len = unsafe { GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+
+    len > 0 && is_taskbar_class_name(&buffer[..len as usize])
+}
+
+unsafe extern "system" fn collect_taskbar_windows(hwnd: HWND, param: LPARAM) -> BOOL {
+    if window_class_is_taskbar(hwnd) {
+        // SAFETY: `param` aponta para o `&mut Vec<HWND>` vivo em `find_taskbar_windows`.
+        let list = unsafe { &mut *(param as *mut Vec<HWND>) };
+        if !list.contains(&hwnd) {
+            list.push(hwnd);
+        }
+    }
+    1
+}
+
+/// Localiza a barra primária (`Shell_TrayWnd`) e todas as secundárias
+/// (`Shell_SecondaryTrayWnd`) em múltiplos monitores.
+fn find_taskbar_windows() -> (HWND, Vec<HWND>) {
+    // SAFETY: `w!("Shell_TrayWnd")` é um literal UTF-16 terminado em NUL.
+    let primary = unsafe { FindWindowW(w!("Shell_TrayWnd"), std::ptr::null()) };
+    let mut windows = Vec::new();
+    if !primary.is_null() {
+        windows.push(primary);
+    }
+
+    // SAFETY: `windows` permanece vivo durante toda a execução síncrona de `EnumWindows`.
+    unsafe {
+        EnumWindows(
+            Some(collect_taskbar_windows),
+            std::ptr::from_mut(&mut windows) as LPARAM,
+        );
+    }
+
+    (primary, windows)
+}
+
+fn missing_taskbar() -> anyhow::Error {
+    anyhow::anyhow!("barra de tarefas (Shell_TrayWnd) não encontrada; o Explorer está rodando?")
+}
+
+/// `true` se alguma barra de tarefas (primária ou secundária) estiver visível.
+pub fn is_taskbar_visible() -> Result<bool> {
+    let (_primary, windows) = find_taskbar_windows();
+    if windows.is_empty() {
+        return Err(missing_taskbar());
+    }
+    Ok(windows.into_iter().any(is_window_visible))
+}
+
+/// Oculta a barra de tarefas em todos os monitores e devolve o estado original
+/// para restauração ao parar a gravação.
+pub fn hide_taskbar() -> Result<TaskbarSnapshot> {
+    let _guard = TASKBAR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (primary, windows) = find_taskbar_windows();
+    if windows.is_empty() {
+        return Err(missing_taskbar());
+    }
+
+    let appbar_state = (!primary.is_null()).then(|| get_taskbar_appbar_state(primary));
+    let primary_visible = if !primary.is_null() {
+        is_window_visible(primary)
+    } else {
+        windows.iter().copied().any(is_window_visible)
+    };
+
+    if let Some(prev) = appbar_state
+        && (prev & ABS_AUTOHIDE) == 0
+    {
+        set_taskbar_appbar_state(primary, with_autohide(prev));
+    }
+
+    for hwnd in windows {
+        if is_window_visible(hwnd) {
+            // SAFETY: `hwnd` pertence a uma barra de tarefas (`Shell_TrayWnd` ou
+            // `Shell_SecondaryTrayWnd`); `SW_HIDE` remove a linha residual do auto-hide.
+            unsafe {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    Ok(TaskbarSnapshot {
+        appbar_state,
+        primary_visible,
+    })
+}
+
+/// Restaura a visibilidade e o estado AppBar anteriores da barra de tarefas.
+pub fn restore_taskbar(snapshot: TaskbarSnapshot) -> Result<()> {
+    let _guard = TASKBAR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (primary, windows) = find_taskbar_windows();
+    if windows.is_empty() {
+        return Err(missing_taskbar());
+    }
+
+    if snapshot.primary_visible {
+        for hwnd in windows {
+            if !is_window_visible(hwnd) {
+                // SAFETY: `SW_SHOWNOACTIVATE` reexibe a barra sem roubar o foco.
+                unsafe {
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+        }
+    }
+
+    if let Some(prev_state) = snapshot.appbar_state
+        && !primary.is_null()
+    {
+        set_taskbar_appbar_state(primary, prev_state);
+    }
+
+    Ok(())
+}
+
+/// Tick do watcher para manter a barra de tarefas oculta durante a gravação
+/// mesmo que o `explorer.exe` reinicie ou um evento tente reexibi-la.
+pub fn enforce_taskbar_hidden(cached_primary: &mut Option<TaskbarHandle>) -> Result<()> {
+    let _guard = TASKBAR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (primary, windows) = find_taskbar_windows();
+    if windows.is_empty() {
+        *cached_primary = None;
+        return Err(missing_taskbar());
+    }
+
+    if !primary.is_null() && cached_primary.is_none_or(|prev| prev.0 != primary) {
+        *cached_primary = Some(TaskbarHandle(primary));
+        let current = get_taskbar_appbar_state(primary);
+        if (current & ABS_AUTOHIDE) == 0 {
+            set_taskbar_appbar_state(primary, with_autohide(current));
+        }
+    }
+
+    for hwnd in windows {
+        if is_window_visible(hwnd) {
+            // SAFETY: `hwnd` é uma janela de barra de tarefas válida e visível.
+            unsafe {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -897,6 +1111,41 @@ mod tests {
     #[test]
     fn toggle_command_constant_matches_explorer_id() {
         assert_eq!(TOGGLE_DESKTOP_ICONS_CMD, 0x7402);
+    }
+
+    #[test]
+    fn with_autohide_preserves_existing_appbar_flags() {
+        use windows_sys::Win32::UI::Shell::ABS_ALWAYSONTOP;
+
+        assert_eq!(with_autohide(0), ABS_AUTOHIDE);
+        assert_eq!(
+            with_autohide(ABS_ALWAYSONTOP),
+            ABS_ALWAYSONTOP | ABS_AUTOHIDE
+        );
+        assert_eq!(
+            with_autohide(ABS_ALWAYSONTOP | ABS_AUTOHIDE),
+            ABS_ALWAYSONTOP | ABS_AUTOHIDE
+        );
+    }
+
+    #[test]
+    fn make_appbar_data_sets_cbsize_and_hwnd() {
+        let fake_hwnd = 0x1234usize as HWND;
+        let data = make_appbar_data(fake_hwnd);
+        assert_eq!(data.cbSize, size_of::<APPBARDATA>() as u32);
+        assert_eq!(data.hWnd, fake_hwnd);
+    }
+
+    #[test]
+    fn taskbar_class_matching_recognizes_primary_and_secondary() {
+        let primary: Vec<u16> = "Shell_TrayWnd".encode_utf16().collect();
+        let secondary: Vec<u16> = "Shell_SecondaryTrayWnd".encode_utf16().collect();
+        let other: Vec<u16> = "Progman".encode_utf16().collect();
+
+        assert!(is_taskbar_class_name(&primary));
+        assert!(is_taskbar_class_name(&secondary));
+        assert!(!is_taskbar_class_name(&other));
+        assert!(!is_taskbar_class_name(&[]));
     }
 
     #[test]
@@ -1175,5 +1424,49 @@ mod tests {
         let final_state = icons_visible().expect("estado final");
         println!("estado final: icons_visible() = {final_state}");
         assert!(final_state, "o desktop não pode terminar sem ícones");
+    }
+
+    struct RestoreTaskbar(Option<TaskbarSnapshot>);
+
+    impl Drop for RestoreTaskbar {
+        fn drop(&mut self) {
+            if let Some(snapshot) = self.0.take()
+                && let Err(err) = restore_taskbar(snapshot)
+            {
+                eprintln!("guarda: falha ao restaurar a barra de tarefas: {err:#}");
+            }
+        }
+    }
+
+    /// Ocultação e restauração real da barra de tarefas na sessão ativa.
+    #[test]
+    #[ignore = "oculta e restaura a barra de tarefas real; rode com --ignored"]
+    fn real_taskbar_hide_and_restore() {
+        let mut guard = RestoreTaskbar(None);
+        let snapshot = hide_taskbar().expect("ocultar barra de tarefas");
+        guard.0 = Some(snapshot);
+
+        assert!(
+            !is_taskbar_visible().expect("ler visibilidade da barra após ocultar"),
+            "a barra de tarefas deveria estar oculta"
+        );
+
+        let icons = DesktopIcons::spawn(Duration::from_millis(100));
+        icons.hide_taskbar().expect("DesktopIcons::hide_taskbar");
+        assert!(icons.is_taskbar_hidden());
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(!is_taskbar_visible().expect("barra mantida oculta pelo watcher"));
+
+        icons.show_taskbar().expect("DesktopIcons::show_taskbar");
+        assert!(!icons.is_taskbar_hidden());
+        drop(icons);
+
+        if let Some(snap) = guard.0.take() {
+            restore_taskbar(snap).expect("restaurar barra de tarefas");
+        }
+        assert!(
+            is_taskbar_visible().expect("barra restaurada"),
+            "a barra de tarefas não foi restaurada"
+        );
     }
 }

@@ -1,3 +1,6 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+
 //! Núcleo do DeskRec sem UI: configuração, captura, encoder FFmpeg e pipeline.
 //!
 //! A UI (`src/ui`) consome `capture` + `pipeline`; nada aqui depende do Slint.

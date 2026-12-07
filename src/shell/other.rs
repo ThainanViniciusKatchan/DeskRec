@@ -10,8 +10,20 @@ pub struct DesktopHandles;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IconRect;
 
+/// Handle da barra de tarefas (nunca usado fora do Windows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskbarHandle;
+
+/// Estado salvo da barra de tarefas (nunca usado fora do Windows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskbarSnapshot;
+
+pub fn default_visible_taskbar_snapshot() -> TaskbarSnapshot {
+    TaskbarSnapshot
+}
+
 fn unsupported() -> anyhow::Error {
-    anyhow::anyhow!("ícones da área de trabalho: recurso exclusivo do Windows")
+    anyhow::anyhow!("ícones e barra de tarefas: recurso exclusivo do Windows")
 }
 
 pub fn list_icons() -> Result<Vec<String>> {
@@ -43,5 +55,21 @@ pub fn enforce_hidden(
     _keep_visible: &[String],
     _last_rects: &mut Vec<IconRect>,
 ) -> Result<()> {
+    Err(unsupported())
+}
+
+pub fn is_taskbar_visible() -> Result<bool> {
+    Err(unsupported())
+}
+
+pub fn hide_taskbar() -> Result<TaskbarSnapshot> {
+    Err(unsupported())
+}
+
+pub fn restore_taskbar(_snapshot: TaskbarSnapshot) -> Result<()> {
+    Err(unsupported())
+}
+
+pub fn enforce_taskbar_hidden(_cached_primary: &mut Option<TaskbarHandle>) -> Result<()> {
     Err(unsupported())
 }

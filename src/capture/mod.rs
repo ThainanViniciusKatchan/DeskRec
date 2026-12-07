@@ -1,3 +1,4 @@
+
 //! Camada de captura: contrato único e backends por sistema operacional.
 //!
 //! A UI e o pipeline só conhecem este módulo (`ScreenCapturer`, `FrameSink`);

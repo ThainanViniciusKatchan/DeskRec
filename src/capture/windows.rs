@@ -362,6 +362,7 @@ impl WindowsCapturer {
         height: u32,
         fps: u32,
         sink: Box<dyn FrameSink>,
+        label: &str,
     ) -> Result<()>
     where
         T: TryInto<windows_capture::settings::GraphicsCaptureItemType> + Send + 'static,
@@ -371,10 +372,11 @@ impl WindowsCapturer {
             "geometria inválida: {width}x{height}"
         );
 
+        // Tanto tela inteira quanto janelas são capturadas sem a borda amarela do sistema.
         let settings = Settings::new(
             item,
             CursorCaptureSettings::Default,
-            DrawBorderSettings::Default,
+            DrawBorderSettings::WithoutBorder,
             SecondaryWindowSettings::Default,
             MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(1.0 / fps as f64)),
             DirtyRegionSettings::Default,
@@ -392,7 +394,7 @@ impl WindowsCapturer {
 
         self.pacer = Some(spawn_pacer(&control, fps));
         self.control = Some(control);
-        log::info!("captura iniciada ({width}x{height} @ {fps} fps)");
+        log::info!("captura iniciada em {label} ({width}x{height} @ {fps} fps)");
 
         Ok(())
     }
@@ -501,8 +503,15 @@ impl ScreenCapturer for WindowsCapturer {
                 let height = monitor.height().context("altura do monitor")?;
 
                 // BGRA é o formato nativo do WGC/D3D11; o encoder já o aceita direto.
-                self.begin(monitor, width, height, fps, sink)
-                    .with_context(|| format!("monitor {index}"))?;
+                self.begin(
+                    monitor,
+                    width,
+                    height,
+                    fps,
+                    sink,
+                    &format!("monitor {index}"),
+                )
+                .with_context(|| format!("monitor {index}"))?;
             }
 
             CaptureTarget::Window(target) => {
@@ -516,36 +525,14 @@ impl ScreenCapturer for WindowsCapturer {
                 let height = window.height().unwrap_or(0).max(0) as u32;
                 let title = window.title().unwrap_or_else(|_| "janela".to_string());
 
-                // Janelas são capturadas sem a borda amarela do sistema.
                 anyhow::ensure!(
                     width > 0 && height > 0,
                     "a janela selecionada está minimizada ou sem área visível"
                 );
 
-                let settings = Settings::new(
-                    window,
-                    CursorCaptureSettings::Default,
-                    DrawBorderSettings::WithoutBorder,
-                    SecondaryWindowSettings::Default,
-                    MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(
-                        1.0 / fps as f64,
-                    )),
-                    DirtyRegionSettings::Default,
-                    ColorFormat::Bgra8,
-                    HandlerFlags {
-                        width,
-                        height,
-                        fps,
-                        sink,
-                    },
-                );
-
-                let control = WindowsHandler::start_free_threaded(settings)
-                    .map_err(|err| anyhow!("falha ao iniciar a captura: {err}"))?;
-
-                self.pacer = Some(spawn_pacer(&control, fps));
-                self.control = Some(control);
-                log::info!("captura iniciada na janela \"{title}\" ({width}x{height} @ {fps} fps)");
+                let label = format!("janela \"{title}\"");
+                self.begin(window, width, height, fps, sink, &label)
+                    .with_context(|| label)?;
             }
         }
 

@@ -188,6 +188,7 @@ pub fn run() -> Result<()> {
     ui.set_status_text(status.into());
     ui.set_output_dir(settings.output_dir.to_string_lossy().to_string().into());
     ui.set_hide_desktop_icons_on_record(settings.hide_desktop_icons_on_record);
+    ui.set_hide_taskbar_on_record(settings.hide_taskbar_on_record);
     ui.set_desktop_icons_view_mode(desktop_icons_view_index(settings.desktop_icons_view));
     refresh_desktop_icons(
         &ui,
@@ -382,7 +383,8 @@ pub fn run() -> Result<()> {
                 buffer
             };
 
-            // Os ícones só são ocultados ao iniciar a gravação e voltam ao parar.
+            // Os ícones e a barra de tarefas só são ocultados ao iniciar a
+            // gravação e voltam ao parar.
             let mut icons_note = String::new();
             if ui.get_hide_desktop_icons_on_record() {
                 let keep_visible = selected_visible_icons(&desktop_icon_entries.borrow());
@@ -397,6 +399,19 @@ pub fn run() -> Result<()> {
                     Err(err) => {
                         log::warn!("falha ao ocultar os ícones ao gravar: {err:#}");
                         icons_note = format!(" · ícones não ocultos ({err:#})");
+                    }
+                }
+            }
+
+            let mut taskbar_note = String::new();
+            if ui.get_hide_taskbar_on_record() {
+                match desktop_icons.hide_taskbar() {
+                    Ok(()) => {
+                        taskbar_note = " · barra oculta".to_string();
+                    }
+                    Err(err) => {
+                        log::warn!("falha ao ocultar a barra de tarefas ao gravar: {err:#}");
+                        taskbar_note = format!(" · barra não oculta ({err:#})");
                     }
                 }
             }
@@ -427,6 +442,9 @@ pub fn run() -> Result<()> {
                 Err(err) => {
                     if desktop_icons.is_hidden() {
                         let _ = desktop_icons.show();
+                    }
+                    if desktop_icons.is_taskbar_hidden() {
+                        let _ = desktop_icons.show_taskbar();
                     }
                     let _ = handle.abort();
                     overlay.stop();
@@ -464,6 +482,9 @@ pub fn run() -> Result<()> {
                 Err(err) => {
                     if desktop_icons.is_hidden() {
                         let _ = desktop_icons.show();
+                    }
+                    if desktop_icons.is_taskbar_hidden() {
+                        let _ = desktop_icons.show_taskbar();
                     }
                     if let Some(handle) = session.borrow_mut().take() {
                         let _ = handle.abort();
@@ -545,7 +566,7 @@ pub fn run() -> Result<()> {
             ui.set_elapsed_text("00:00:00".into());
             ui.set_status_text(
                 format!(
-                    "Gravando · {} · {}×{} · {fps} fps · {} · {}{audio_note}{overlay_note}{icons_note} · {}",
+                    "Gravando · {} · {}×{} · {fps} fps · {} · {}{audio_note}{overlay_note}{icons_note}{taskbar_note} · {}",
                     target.label(),
                     target.width(),
                     target.height(),
@@ -646,6 +667,13 @@ pub fn run() -> Result<()> {
                     && let Err(err) = desktop_icons.show()
                 {
                     log::warn!("falha ao restaurar os ícones após parar a gravação: {err:#}");
+                }
+                if desktop_icons.is_taskbar_hidden()
+                    && let Err(err) = desktop_icons.show_taskbar()
+                {
+                    log::warn!(
+                        "falha ao restaurar a barra de tarefas após parar a gravação: {err:#}"
+                    );
                 }
 
                 let audio_result = audio_session.map(|session| session.stop());
@@ -1129,6 +1157,31 @@ pub fn run() -> Result<()> {
         }
     });
 
+    ui.on_taskbar_hide_toggled({
+        let weak = ui.as_weak();
+        let layouts = layouts.clone();
+        let active = active.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
+
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_recording() {
+                return;
+            }
+
+            let enabled = ui.get_hide_taskbar_on_record();
+            persist(&ui, &layouts, active.get(), &desktop_icon_entries);
+            ui.set_status_text(
+                if enabled {
+                    "A barra de tarefas será ocultada ao iniciar a gravação."
+                } else {
+                    "Ocultação automática da barra de tarefas ao gravar desativada."
+                }
+                .into(),
+            );
+        }
+    });
+
     ui.on_desktop_icon_item_toggled({
         let weak = ui.as_weak();
         let layouts = layouts.clone();
@@ -1267,6 +1320,11 @@ pub fn run() -> Result<()> {
         && let Err(err) = desktop_icons.show()
     {
         log::warn!("falha ao restaurar os ícones ao fechar: {err:#}");
+    }
+    if desktop_icons.is_taskbar_hidden()
+        && let Err(err) = desktop_icons.show_taskbar()
+    {
+        log::warn!("falha ao restaurar a barra de tarefas ao fechar: {err:#}");
     }
     preview_state.borrow_mut().stop();
     if let Some(audio) = audio_session.borrow_mut().take() {
@@ -2558,6 +2616,7 @@ fn settings_from_ui(
         audio_separate: current.audio_separate,
         drop_frames: current.drop_frames,
         hide_desktop_icons_on_record: ui.get_hide_desktop_icons_on_record(),
+        hide_taskbar_on_record: ui.get_hide_taskbar_on_record(),
         visible_desktop_icons: selected_visible_icons(&desktop_icons.borrow()),
         desktop_icons_view: desktop_icons_view_from_index(ui.get_desktop_icons_view_mode()),
     })

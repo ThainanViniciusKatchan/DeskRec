@@ -1,3 +1,4 @@
+
 //! Pipeline de gravação: canal limitado entre a captura e o encoder.
 //!
 //! Garantias:

@@ -15,7 +15,7 @@
 
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -30,7 +30,7 @@ use super::{
     AudioDevice, AudioHandle, AudioRequest, AudioRole, AudioSession, AudioSource, AudioSummary,
     audio_path_for, wait_timeout,
 };
-use crate::encoder::ffmpeg::ffmpeg_bin;
+use crate::encoder::ffmpeg::{ffmpeg_bin, ffmpeg_command};
 
 const QUEUE_BLOCKS: usize = 8;
 /// Dispositivos Bluetooth podem levar segundos para abrir o endpoint.
@@ -365,7 +365,7 @@ fn write_aac(
     stats: Arc<Stats>,
     gain: f32,
 ) -> Result<AudioSummary> {
-    let mut child = Command::new(ffmpeg_bin())
+    let mut child = ffmpeg_command()
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .args(["-f", "f32le"])
         .args(["-ar", &spec.sample_rate.to_string()])

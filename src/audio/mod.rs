@@ -13,7 +13,7 @@
 //! dispositivo de **saída** vira loopback WASAPI automaticamente.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use crossbeam_channel::Sender;
 use serde::{Deserialize, Serialize};
 
 use crate::encoder::Container;
-use crate::encoder::ffmpeg::ffmpeg_bin;
+use crate::encoder::ffmpeg::{ffmpeg_bin, ffmpeg_command};
 
 #[cfg(windows)]
 mod cpal_backend;
@@ -298,7 +298,7 @@ pub fn mux_into_video(video: &Path, audios: &[PathBuf], container: Container) ->
         .unwrap_or_else(|| "deskrec".to_string());
     let temp = video.with_file_name(format!("{stem}.muxing.{}", container.extension()));
 
-    let mut cmd = Command::new(ffmpeg_bin());
+    let mut cmd = ffmpeg_command();
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
         .arg("-i")
         .arg(video);

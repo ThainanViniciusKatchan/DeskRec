@@ -1,0 +1,167 @@
+<?xml version='1.0' encoding='utf-8'?>
+<!--
+  Manifesto do instalador Windows (MSI) para o DeskRec via cargo-wix / WiX v3.
+-->
+<?if $(sys.BUILDARCH) = x64 or $(sys.BUILDARCH) = arm64 ?>
+    <?define PlatformProgramFilesFolder = "ProgramFiles64Folder" ?>
+<?else ?>
+    <?define PlatformProgramFilesFolder = "ProgramFilesFolder" ?>
+<?endif ?>
+
+<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
+
+    <Product
+        Id='*'
+        Name='DeskRec'
+        UpgradeCode='E2477AE1-3433-48E4-AF85-A96D6D4B33E6'
+        Manufacturer='Thainan Vinícius'
+        Language='1046'
+        Codepage='1252'
+        Version='$(var.Version)'>
+
+        <Package
+            Id='*'
+            Keywords='Installer'
+            Description='Gravador de tela nativo (Windows/Linux), Rust puro + Slint + FFmpeg via stdin'
+            Manufacturer='Thainan Vinícius'
+            InstallerVersion='450'
+            Languages='1046'
+            Compressed='yes'
+            InstallScope='perMachine'
+            SummaryCodepage='1252'/>
+
+        <MajorUpgrade
+            Schedule='afterInstallInitialize'
+            DowngradeErrorMessage='Uma versão mais recente do [ProductName] já está instalada. A instalação será encerrada.'/>
+
+        <Media Id='1' Cabinet='media1.cab' EmbedCab='yes' DiskPrompt='DeskRec'/>
+        <Property Id='DiskPrompt' Value='Instalação do DeskRec'/>
+
+        <Directory Id='TARGETDIR' Name='SourceDir'>
+            <Directory Id='$(var.PlatformProgramFilesFolder)' Name='PFiles'>
+                <Directory Id='APPLICATIONFOLDER' Name='DeskRec'>
+                    <Component Id='License' Guid='*'>
+                        <File
+                            Id='LicenseFile'
+                            Name='LICENSE.txt'
+                            DiskId='1'
+                            Source='LICENSE'
+                            KeyPath='yes'/>
+                    </Component>
+
+                    <Component Id='binary0' Guid='*'>
+                        <File
+                            Id='exe0'
+                            Name='deskrec.exe'
+                            DiskId='1'
+                            Source='$(var.CargoTargetBinDir)\deskrec.exe'
+                            KeyPath='yes'/>
+                    </Component>
+
+                    <Component Id='Path' Guid='896BC904-0DA0-4D86-B0E1-982B66149262' KeyPath='yes'>
+                        <Environment
+                            Id='PATH'
+                            Name='PATH'
+                            Value='[APPLICATIONFOLDER]'
+                            Permanent='no'
+                            Part='last'
+                            Action='set'
+                            System='yes'/>
+                    </Component>
+                </Directory>
+            </Directory>
+
+            <Directory Id='ProgramMenuFolder'>
+                <Directory Id='ApplicationProgramsFolder' Name='DeskRec'>
+                    <Component Id='StartMenuShortcut' Guid='28C61D3E-26F4-4A74-BC9D-6D0F7B069CC9'>
+                        <Shortcut
+                            Id='ApplicationStartMenuShortcut'
+                            Name='DeskRec'
+                            Description='Gravador de tela nativo'
+                            Target='[APPLICATIONFOLDER]deskrec.exe'
+                            WorkingDirectory='APPLICATIONFOLDER'
+                            Icon='DeskRec.ico'/>
+                        <RemoveFolder
+                            Id='CleanApplicationProgramsFolder'
+                            Directory='ApplicationProgramsFolder'
+                            On='uninstall'/>
+                        <RegistryValue
+                            Root='HKCU'
+                            Key='Software\DeskRec'
+                            Name='StartMenuShortcut'
+                            Type='integer'
+                            Value='1'
+                            KeyPath='yes'/>
+                    </Component>
+                </Directory>
+            </Directory>
+
+            <Directory Id='DesktopFolder' Name='Desktop'>
+                <Component Id='DesktopShortcut' Guid='61435CBF-6537-43AF-9D7E-38B38DC8BE47'>
+                    <Shortcut
+                        Id='ApplicationDesktopShortcut'
+                        Name='DeskRec'
+                        Description='Gravador de tela nativo'
+                        Target='[APPLICATIONFOLDER]deskrec.exe'
+                        WorkingDirectory='APPLICATIONFOLDER'
+                        Icon='DeskRec.ico'/>
+                    <RegistryValue
+                        Root='HKCU'
+                        Key='Software\DeskRec'
+                        Name='DesktopShortcut'
+                        Type='integer'
+                        Value='1'
+                        KeyPath='yes'/>
+                </Component>
+            </Directory>
+        </Directory>
+
+        <Feature
+            Id='Binaries'
+            Title='DeskRec'
+            Description='Instala o executável do DeskRec, a licença e o atalho no Menu Iniciar.'
+            Level='1'
+            ConfigurableDirectory='APPLICATIONFOLDER'
+            AllowAdvertise='no'
+            Display='expand'
+            Absent='disallow'>
+
+            <ComponentRef Id='License'/>
+            <ComponentRef Id='binary0'/>
+            <ComponentRef Id='StartMenuShortcut'/>
+
+            <Feature
+                Id='DesktopShortcutFeature'
+                Title='Atalho na Área de Trabalho'
+                Description='Cria um atalho do DeskRec na Área de Trabalho.'
+                Level='1'
+                Absent='allow'>
+                <ComponentRef Id='DesktopShortcut'/>
+            </Feature>
+
+            <Feature
+                Id='Environment'
+                Title='Adicionar ao PATH'
+                Description='Adiciona a pasta de instalação do [ProductName] à variável de ambiente PATH do sistema.'
+                Level='1'
+                Absent='allow'>
+                <ComponentRef Id='Path'/>
+            </Feature>
+        </Feature>
+
+        <SetProperty Id='ARPINSTALLLOCATION' Value='[APPLICATIONFOLDER]' After='CostFinalize'/>
+        <Icon Id='DeskRec.ico' SourceFile='ui\icons\DeskRec.ico'/>
+        <Property Id='ARPPRODUCTICON' Value='DeskRec.ico'/>
+        <Property Id='ARPHELPLINK' Value='https://codeberg.org/ThainanViniciusKatchan/DeskRec'/>
+
+        <UI>
+            <UIRef Id='WixUI_FeatureTree'/>
+
+            <!-- Pula o diálogo de EULA, mantendo Welcome -> Customize -> Install -->
+            <Publish Dialog='WelcomeDlg' Control='Next' Event='NewDialog' Value='CustomizeDlg' Order='99'>1</Publish>
+            <Publish Dialog='CustomizeDlg' Control='Back' Event='NewDialog' Value='WelcomeDlg' Order='99'>1</Publish>
+        </UI>
+
+    </Product>
+
+</Wix>

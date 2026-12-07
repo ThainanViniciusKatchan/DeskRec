@@ -100,6 +100,11 @@ pub fn icons_visible() -> Result<bool> {
     backend::is_visible()
 }
 
+/// `true` se alguma barra de tarefas estiver visível agora.
+pub fn taskbar_visible() -> Result<bool> {
+    backend::is_taskbar_visible()
+}
+
 struct WatcherState {
     hidden: bool,
     stop: bool,
@@ -109,18 +114,21 @@ struct WatcherState {
     keep_visible: Vec<String>,
     /// Incrementado quando a configuração ativa muda, invalidando o cache do watcher.
     generation: u64,
+    taskbar_hidden: bool,
+    taskbar_snapshot: Option<backend::TaskbarSnapshot>,
 }
 
-/// Controle dos ícones com watcher que reaplica o estado oculto durante a
-/// gravação e restaura o desktop ao parar ou fechar.
+/// Controle dos ícones e da barra de tarefas com watcher que reaplica o estado
+/// oculto durante a gravação e restaura o desktop ao parar ou fechar.
 ///
 /// O watcher roda em uma thread própria sincronizada por `Mutex` + `Condvar`
-/// para evitar condições de corrida com `hide`/`hide_except`/`show` e responder
-/// imediatamente ao `drop`.
+/// para evitar condições de corrida com `hide`/`hide_except`/`show`/`hide_taskbar`
+/// e responder imediatamente ao `drop`.
 pub struct DesktopIcons {
     shared: Arc<(Mutex<WatcherState>, Condvar)>,
     /// Espelho atômico do estado pedido pelo aplicativo para leitura imediata.
     hidden_flag: Arc<AtomicBool>,
+    taskbar_hidden_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -135,10 +143,13 @@ impl DesktopIcons {
                 visible_before_hide: None,
                 keep_visible: Vec::new(),
                 generation: 0,
+                taskbar_hidden: false,
+                taskbar_snapshot: None,
             }),
             Condvar::new(),
         ));
         let hidden_flag = Arc::new(AtomicBool::new(false));
+        let taskbar_hidden_flag = Arc::new(AtomicBool::new(false));
 
         let worker = {
             let shared = Arc::clone(&shared);
@@ -160,6 +171,7 @@ impl DesktopIcons {
         Self {
             shared,
             hidden_flag,
+            taskbar_hidden_flag,
             worker,
         }
     }
@@ -221,23 +233,71 @@ impl DesktopIcons {
     pub fn visible(&self) -> Result<bool> {
         backend::is_visible()
     }
+
+    /// Oculta a barra de tarefas em todos os monitores durante a gravação.
+    pub fn hide_taskbar(&self) -> Result<()> {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let snapshot = backend::hide_taskbar()?;
+        if state.taskbar_snapshot.is_none() {
+            state.taskbar_snapshot = Some(snapshot);
+        }
+        state.taskbar_hidden = true;
+        self.taskbar_hidden_flag.store(true, Ordering::Release);
+        cvar.notify_all();
+        Ok(())
+    }
+
+    /// Restaura a barra de tarefas para o estado anterior à gravação.
+    pub fn show_taskbar(&self) -> Result<()> {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let snapshot = state
+            .taskbar_snapshot
+            .take()
+            .unwrap_or_else(backend::default_visible_taskbar_snapshot);
+        state.taskbar_hidden = false;
+        self.taskbar_hidden_flag.store(false, Ordering::Release);
+        cvar.notify_all();
+        backend::restore_taskbar(snapshot)
+    }
+
+    /// Estado pedido pelo aplicativo para a barra de tarefas.
+    pub fn is_taskbar_hidden(&self) -> bool {
+        self.taskbar_hidden_flag.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for DesktopIcons {
-    /// Para o watcher e restaura os ícones se ainda estiverem ocultos: um
-    /// processo que termina não deve deixar o desktop oculto.
+    /// Para o watcher e restaura os ícones e a barra de tarefas se ainda
+    /// estiverem ocultos: um processo que termina não deve deixar o desktop alterado.
     fn drop(&mut self) {
         let (lock, cvar) = &*self.shared;
-        let (was_hidden, restore_visible) = {
+        let (was_hidden, restore_visible, was_taskbar_hidden, taskbar_snapshot) = {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             let was_hidden = state.hidden;
             let restore_visible = state.visible_before_hide.take().unwrap_or(true);
+            let was_taskbar_hidden = state.taskbar_hidden;
+            let taskbar_snapshot = state
+                .taskbar_snapshot
+                .take()
+                .unwrap_or_else(backend::default_visible_taskbar_snapshot);
+
             state.hidden = false;
+            state.taskbar_hidden = false;
             state.stop = true;
             state.keep_visible.clear();
             self.hidden_flag.store(false, Ordering::Release);
+            self.taskbar_hidden_flag.store(false, Ordering::Release);
             cvar.notify_all();
-            (was_hidden, restore_visible)
+            (
+                was_hidden,
+                restore_visible,
+                was_taskbar_hidden,
+                taskbar_snapshot,
+            )
         };
 
         if let Some(handle) = self.worker.take() {
@@ -247,16 +307,20 @@ impl Drop for DesktopIcons {
         if was_hidden && let Err(err) = backend::restore(restore_visible) {
             log::warn!("não foi possível restaurar os ícones da área de trabalho: {err:#}");
         }
+        if was_taskbar_hidden && let Err(err) = backend::restore_taskbar(taskbar_snapshot) {
+            log::warn!("não foi possível restaurar a barra de tarefas: {err:#}");
+        }
     }
 }
 
-/// Thread do watcher: reaplica a ocultação total ou o recorte seletivo quando o
-/// Explorer reinicia, recria janelas ou reposiciona ícones.
+/// Thread do watcher: reaplica a ocultação de ícones e da barra de tarefas
+/// quando o Explorer reinicia, recria janelas ou reposiciona ícones.
 fn watch(shared: Arc<(Mutex<WatcherState>, Condvar)>, interval: Duration) {
     // Handles e retângulos ficam locais nesta thread (`HWND` é `!Send`).
     let mut handles: Option<backend::DesktopHandles> = None;
     let mut last_rects: Vec<backend::IconRect> = Vec::new();
     let mut seen_generation: u64 = 0;
+    let mut taskbar_primary: Option<backend::TaskbarHandle> = None;
 
     let (lock, cvar) = &*shared;
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -273,6 +337,14 @@ fn watch(shared: Arc<(Mutex<WatcherState>, Condvar)>, interval: Duration) {
         {
             // Esperado enquanto o shell sobe/desce; o próximo ciclo tenta de novo.
             log::debug!("watcher dos ícones: {err:#}");
+        }
+
+        if state.taskbar_hidden {
+            if let Err(err) = backend::enforce_taskbar_hidden(&mut taskbar_primary) {
+                log::debug!("watcher da barra de tarefas: {err:#}");
+            }
+        } else {
+            taskbar_primary = None;
         }
 
         if state.stop {
@@ -304,13 +376,17 @@ mod tests {
                     visible_before_hide: None,
                     keep_visible: Vec::new(),
                     generation: 0,
+                    taskbar_hidden: false,
+                    taskbar_snapshot: None,
                 }),
                 Condvar::new(),
             )),
             hidden_flag: Arc::new(AtomicBool::new(false)),
+            taskbar_hidden_flag: Arc::new(AtomicBool::new(false)),
             worker: None,
         };
         assert!(!icons.is_hidden());
+        assert!(!icons.is_taskbar_hidden());
         drop(icons);
     }
 
@@ -319,6 +395,7 @@ mod tests {
         let started = Instant::now();
         let icons = DesktopIcons::spawn(Duration::from_secs(30));
         assert!(!icons.is_hidden());
+        assert!(!icons.is_taskbar_hidden());
         drop(icons);
         assert!(
             started.elapsed() < Duration::from_millis(500),
