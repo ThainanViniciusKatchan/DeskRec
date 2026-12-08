@@ -252,6 +252,9 @@ pub struct AppSettings {
     /// `true` = exibe o widget flutuante sobre a tela durante a gravação
     /// (excluído da captura de vídeo).
     pub floating_widget_on_record: bool,
+    /// `true` = bloqueia notificações do sistema (Não Perturbe / toasts) ao
+    /// iniciar a gravação e restaura ao parar.
+    pub block_notifications_on_record: bool,
     /// Nomes dos ícones da área de trabalho que continuam visíveis durante a
     /// gravação quando a ocultação estiver ativa.
     pub visible_desktop_icons: Vec<String>,
@@ -285,6 +288,7 @@ impl Default for AppSettings {
             hide_desktop_icons_on_record: false,
             hide_taskbar_on_record: false,
             floating_widget_on_record: false,
+            block_notifications_on_record: false,
             visible_desktop_icons: Vec::new(),
             desktop_icons_view: DesktopIconViewMode::List,
         }
@@ -455,6 +459,7 @@ mod tests {
             hide_desktop_icons_on_record: true,
             hide_taskbar_on_record: true,
             floating_widget_on_record: true,
+            block_notifications_on_record: true,
             visible_desktop_icons: vec!["Lixeira".to_string(), "Este Computador".to_string()],
             desktop_icons_view: DesktopIconViewMode::Grid,
             ..AppSettings::default()
@@ -497,6 +502,10 @@ mod tests {
         assert!(
             !partial.floating_widget_on_record,
             "widget flutuante deve ser opcional (desligado por padrão)"
+        );
+        assert!(
+            !partial.block_notifications_on_record,
+            "bloqueio de notificações deve ser opcional (desligado por padrão)"
         );
         assert_eq!(
             partial.desktop_icons_view,

@@ -11,7 +11,7 @@
 //!        -vf fps=30,scale=1280:720 -pix_fmt bgra -f rawvideo -
 //! ```
 
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,15 @@ const EARLY_FAILURE_CHECK: Duration = Duration::from_millis(250);
 const EARLY_FAILURE_POLL: Duration = Duration::from_millis(15);
 /// Latência estimada da captura DirectShow + pipe até a chegada do quadro.
 const CAMERA_CAPTURE_LATENCY: Duration = Duration::from_millis(60);
+
+/// Tamanho do ring buffer DirectShow em função do formato de saída: fluxos
+/// comprimidos (`mjpeg`, `h264`) exigem menos memória que YUV/raw sem compressão.
+fn rtbufsize_for(format: &Option<CameraFormat>) -> &'static str {
+    match format {
+        Some(CameraFormat::VideoCodec(_)) => "8M",
+        Some(CameraFormat::PixelFormat(_)) | None => "32M",
+    }
+}
 
 /// Formato nativo anunciado pelo DirectShow (`vcodec` ou `pixel_format`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,7 +244,8 @@ pub fn start(camera: &CameraInfo, fps: u32, sink: Box<dyn FrameSink>) -> Result<
     let mut cmd = ffmpeg_command();
     cmd.args(["-hide_banner", "-loglevel", "error"])
         .args(["-fflags", "nobuffer", "-flags", "low_delay"])
-        .args(["-f", "dshow", "-rtbufsize", "64M"]);
+        .args(["-use_wallclock_as_timestamps", "1"])
+        .args(["-f", "dshow", "-rtbufsize", rtbufsize_for(&camera.format)]);
 
     match &camera.format {
         Some(CameraFormat::VideoCodec(codec)) => {
@@ -267,7 +277,8 @@ pub fn start(camera: &CameraInfo, fps: u32, sink: Box<dyn FrameSink>) -> Result<
         cmd.args(["-vf", &filters.join(",")]);
     }
 
-    cmd.args(["-pix_fmt", "bgra", "-f", "rawvideo", "-"])
+    cmd.args(["-fps_mode", "passthrough"])
+        .args(["-pix_fmt", "bgra", "-f", "rawvideo", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -280,10 +291,11 @@ pub fn start(camera: &CameraInfo, fps: u32, sink: Box<dyn FrameSink>) -> Result<
     })?;
 
     let stdin = child.stdin.take().context("stdin do ffmpeg indisponível")?;
-    let mut stdout = child
+    let stdout = child
         .stdout
         .take()
         .context("stdout do ffmpeg indisponível")?;
+    let mut stdout = BufReader::with_capacity(1 << 20, stdout);
 
     let stderr = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
@@ -686,5 +698,18 @@ mod tests {
     #[test]
     fn mode_without_options_falls_back_to_none() {
         assert_eq!(parse_mode("no relevant lines here"), None);
+    }
+
+    #[test]
+    fn rtbufsize_uses_smaller_ring_for_compressed_formats() {
+        assert_eq!(
+            rtbufsize_for(&Some(CameraFormat::VideoCodec("mjpeg".into()))),
+            "8M"
+        );
+        assert_eq!(
+            rtbufsize_for(&Some(CameraFormat::PixelFormat("yuyv422".into()))),
+            "32M"
+        );
+        assert_eq!(rtbufsize_for(&None), "32M");
     }
 }

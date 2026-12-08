@@ -137,6 +137,8 @@ struct WatcherState {
     generation: u64,
     taskbar_hidden: bool,
     taskbar_snapshot: Option<backend::TaskbarSnapshot>,
+    notifications_blocked: bool,
+    notifications_snapshot: Option<backend::NotificationsSnapshot>,
 }
 
 /// Controle dos ícones e da barra de tarefas com watcher que reaplica o estado
@@ -150,6 +152,7 @@ pub struct DesktopIcons {
     /// Espelho atômico do estado pedido pelo aplicativo para leitura imediata.
     hidden_flag: Arc<AtomicBool>,
     taskbar_hidden_flag: Arc<AtomicBool>,
+    notifications_blocked_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -166,11 +169,14 @@ impl DesktopIcons {
                 generation: 0,
                 taskbar_hidden: false,
                 taskbar_snapshot: None,
+                notifications_blocked: false,
+                notifications_snapshot: None,
             }),
             Condvar::new(),
         ));
         let hidden_flag = Arc::new(AtomicBool::new(false));
         let taskbar_hidden_flag = Arc::new(AtomicBool::new(false));
+        let notifications_blocked_flag = Arc::new(AtomicBool::new(false));
 
         let worker = {
             let shared = Arc::clone(&shared);
@@ -193,6 +199,7 @@ impl DesktopIcons {
             shared,
             hidden_flag,
             taskbar_hidden_flag,
+            notifications_blocked_flag,
             worker,
         }
     }
@@ -289,14 +296,66 @@ impl DesktopIcons {
     pub fn is_taskbar_hidden(&self) -> bool {
         self.taskbar_hidden_flag.load(Ordering::Acquire)
     }
+
+    /// Bloqueia notificações do sistema durante a gravação guardando o snapshot
+    /// original para restauração ao parar ou encerrar. Idempotente enquanto ativo.
+    pub fn block_notifications(&self) -> Result<()> {
+        let (lock, _) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.notifications_blocked {
+            return Ok(());
+        }
+
+        let snapshot = backend::block_notifications()?;
+        state.notifications_snapshot = Some(snapshot);
+        state.notifications_blocked = true;
+        self.notifications_blocked_flag
+            .store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Restaura o estado de notificações do sistema salvo antes da gravação.
+    pub fn restore_notifications(&self) -> Result<()> {
+        let (lock, _) = &*self.shared;
+        let snapshot = {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let was_blocked = state.notifications_blocked;
+            let snapshot = state.notifications_snapshot.take();
+            state.notifications_blocked = false;
+            self.notifications_blocked_flag
+                .store(false, Ordering::Release);
+            if was_blocked {
+                Some(snapshot.unwrap_or_else(backend::default_notifications_snapshot))
+            } else {
+                snapshot
+            }
+        };
+
+        match snapshot {
+            Some(snapshot) => backend::restore_notifications(snapshot),
+            None => Ok(()),
+        }
+    }
+
+    /// Estado pedido pelo aplicativo para o bloqueio de notificações.
+    pub fn is_notifications_blocked(&self) -> bool {
+        self.notifications_blocked_flag.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for DesktopIcons {
-    /// Para o watcher e restaura os ícones e a barra de tarefas se ainda
-    /// estiverem ocultos: um processo que termina não deve deixar o desktop alterado.
+    /// Para o watcher e restaura os ícones, a barra de tarefas e as notificações
+    /// se ainda estiverem alterados: um processo que termina não deve deixar o desktop alterado.
     fn drop(&mut self) {
         let (lock, cvar) = &*self.shared;
-        let (was_hidden, restore_visible, was_taskbar_hidden, taskbar_snapshot) = {
+        let (
+            was_hidden,
+            restore_visible,
+            was_taskbar_hidden,
+            taskbar_snapshot,
+            was_notifications_blocked,
+            notifications_snapshot,
+        ) = {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             let was_hidden = state.hidden;
             let restore_visible = state.visible_before_hide.take().unwrap_or(true);
@@ -305,19 +364,29 @@ impl Drop for DesktopIcons {
                 .taskbar_snapshot
                 .take()
                 .unwrap_or_else(backend::default_visible_taskbar_snapshot);
+            let was_notifications_blocked = state.notifications_blocked;
+            let notifications_snapshot = state
+                .notifications_snapshot
+                .take()
+                .unwrap_or_else(backend::default_notifications_snapshot);
 
             state.hidden = false;
             state.taskbar_hidden = false;
+            state.notifications_blocked = false;
             state.stop = true;
             state.keep_visible.clear();
             self.hidden_flag.store(false, Ordering::Release);
             self.taskbar_hidden_flag.store(false, Ordering::Release);
+            self.notifications_blocked_flag
+                .store(false, Ordering::Release);
             cvar.notify_all();
             (
                 was_hidden,
                 restore_visible,
                 was_taskbar_hidden,
                 taskbar_snapshot,
+                was_notifications_blocked,
+                notifications_snapshot,
             )
         };
 
@@ -331,6 +400,11 @@ impl Drop for DesktopIcons {
         if was_taskbar_hidden && let Err(err) = backend::restore_taskbar(taskbar_snapshot) {
             log::warn!("não foi possível restaurar a barra de tarefas: {err:#}");
         }
+        if was_notifications_blocked
+            && let Err(err) = backend::restore_notifications(notifications_snapshot)
+        {
+            log::warn!("não foi possível restaurar as notificações do sistema: {err:#}");
+        }
     }
 }
 
@@ -340,6 +414,7 @@ fn watch(shared: Arc<(Mutex<WatcherState>, Condvar)>, interval: Duration) {
     // Handles e retângulos ficam locais nesta thread (`HWND` é `!Send`).
     let mut handles: Option<backend::DesktopHandles> = None;
     let mut last_rects: Vec<backend::IconRect> = Vec::new();
+    let mut enforce_cache = backend::EnforceCache::default();
     let mut seen_generation: u64 = 0;
     let mut taskbar_primary: Option<backend::TaskbarHandle> = None;
 
@@ -349,12 +424,17 @@ fn watch(shared: Arc<(Mutex<WatcherState>, Condvar)>, interval: Duration) {
     while !state.stop {
         if seen_generation != state.generation {
             last_rects.clear();
+            enforce_cache.reset();
             seen_generation = state.generation;
         }
 
         if state.hidden
-            && let Err(err) =
-                backend::enforce_hidden(&mut handles, &state.keep_visible, &mut last_rects)
+            && let Err(err) = backend::enforce_hidden(
+                &mut handles,
+                &state.keep_visible,
+                &mut last_rects,
+                &mut enforce_cache,
+            )
         {
             // Esperado enquanto o shell sobe/desce; o próximo ciclo tenta de novo.
             log::debug!("watcher dos ícones: {err:#}");
@@ -399,15 +479,19 @@ mod tests {
                     generation: 0,
                     taskbar_hidden: false,
                     taskbar_snapshot: None,
+                    notifications_blocked: false,
+                    notifications_snapshot: None,
                 }),
                 Condvar::new(),
             )),
             hidden_flag: Arc::new(AtomicBool::new(false)),
             taskbar_hidden_flag: Arc::new(AtomicBool::new(false)),
+            notifications_blocked_flag: Arc::new(AtomicBool::new(false)),
             worker: None,
         };
         assert!(!icons.is_hidden());
         assert!(!icons.is_taskbar_hidden());
+        assert!(!icons.is_notifications_blocked());
         drop(icons);
     }
 
@@ -417,6 +501,7 @@ mod tests {
         let icons = DesktopIcons::spawn(Duration::from_secs(30));
         assert!(!icons.is_hidden());
         assert!(!icons.is_taskbar_hidden());
+        assert!(!icons.is_notifications_blocked());
         drop(icons);
         assert!(
             started.elapsed() < Duration::from_millis(500),

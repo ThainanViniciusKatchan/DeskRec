@@ -31,13 +31,13 @@ use anyhow::{Context, Result, bail};
 use deskrec::audio::{self, AudioDevice, AudioRequest, AudioRole, AudioSession, AudioSource};
 use deskrec::camera::{self, CameraInfo, CameraSession};
 use deskrec::capture::{
-    self, CaptureTarget, DisplayInfo, FrameSink, ScreenCapturer, SwitchSink, WindowInfo,
+    self, CaptureTarget, DisplayInfo, Frame, FrameSink, ScreenCapturer, SwitchSink, WindowInfo,
 };
 use deskrec::config;
 use deskrec::encoder::{self, Container, PixelFormat, VideoCodec};
 use deskrec::overlay::{CameraSlot, CameraTap, OverlaySink};
-use deskrec::pipeline::{self, PipelineStats, RecordingConfig, RecordingHandle};
-use deskrec::preview::{self, PreviewBuffer, PreviewTap};
+use deskrec::pipeline::{self, PipelineStats, RecordingClock, RecordingConfig, RecordingHandle};
+use deskrec::preview::{PreviewBuffer, PreviewTap};
 use deskrec::settings::{
     AppSettings, CameraCorner, CameraOverlay, CaptureSource, DesktopIconViewMode, RecordingLayout,
 };
@@ -104,12 +104,22 @@ impl DeviceScan {
     /// Inicia a enumeração em segundo plano; chamadas repetidas enquanto ela
     /// corre são ignoradas.
     fn start(&self) {
-        self.start_after(None);
+        self.spawn_scan(None, false);
+    }
+
+    /// Inicia a enumeração em segundo plano e, ao concluir, pré-aquece os
+    /// encoders de hardware para evitar disputa de driver no arranque.
+    fn start_with_encoder_warmup(&self) {
+        self.spawn_scan(None, true);
     }
 
     /// Inicia a enumeração após receber confirmação de `wait_before` (ex.:
     /// aguardar o preview soltar a câmera antes de enumerar o DirectShow).
     fn start_after(&self, wait_before: Option<Receiver<()>>) {
+        self.spawn_scan(wait_before, false);
+    }
+
+    fn spawn_scan(&self, wait_before: Option<Receiver<()>>, warm_encoders: bool) {
         if self.running.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -127,6 +137,9 @@ impl DeviceScan {
                     *slot = Some(result);
                 }
                 running.store(false, Ordering::Relaxed);
+                if warm_encoders {
+                    encoder::warm_up_hardware_encoders();
+                }
             })
         {
             log::warn!("falha ao iniciar varredura de câmeras: {err}");
@@ -151,19 +164,11 @@ struct AudioSlot {
 }
 
 pub fn run() -> Result<()> {
-    // Pré-aquece os encoders de hardware em segundo plano para a primeira
-    // gravação não pagar o custo de sondagem do ffmpeg.
-    if let Err(err) = std::thread::Builder::new()
-        .name("deskrec-encoder-warmup".into())
-        .spawn(encoder::warm_up_hardware_encoders)
-    {
-        log::debug!("não foi possível pré-aquecer encoders em segundo plano: {err}");
-    }
-
     let ui = AppWindow::new().context("falha ao criar a janela do Slint")?;
     let tray = TrayIcon::new().context("falha ao criar o ícone da bandeja do sistema")?;
     let floating = FloatingWidget::new().context("falha ao criar o widget flutuante")?;
     let window_visible = Rc::new(Cell::new(true));
+    let preview_enabled = Arc::new(AtomicBool::new(true));
     let floating_visible = Rc::new(Cell::new(false));
     let floating_positioned = Rc::new(Cell::new(false));
     let stopping = Arc::new(AtomicBool::new(false));
@@ -230,6 +235,7 @@ pub fn run() -> Result<()> {
     ui.set_hide_desktop_icons_on_record(settings.hide_desktop_icons_on_record);
     ui.set_hide_taskbar_on_record(settings.hide_taskbar_on_record);
     ui.set_floating_widget_on_record(settings.floating_widget_on_record);
+    ui.set_block_notifications_on_record(settings.block_notifications_on_record);
     ui.set_desktop_icons_view_mode(desktop_icons_view_index(settings.desktop_icons_view));
     refresh_desktop_icons(
         &ui,
@@ -268,7 +274,14 @@ pub fn run() -> Result<()> {
     let preview_dirty = Arc::new(AtomicBool::new(true));
     let camera_scan = Rc::new(DeviceScan::new());
     if needs_cameras_at_startup {
-        camera_scan.start();
+        // Quando a câmera também é enumerada no início, pré-aquece os encoders
+        // logo após o DirectShow para não disputar CPU/driver na sondagem.
+        camera_scan.start_with_encoder_warmup();
+    } else if let Err(err) = std::thread::Builder::new()
+        .name("deskrec-encoder-warmup".into())
+        .spawn(encoder::warm_up_hardware_encoders)
+    {
+        log::debug!("não foi possível pré-aquecer encoders em segundo plano: {err}");
     }
 
     // Seleções do layout ativo e lista inicial de dispositivos de áudio.
@@ -310,6 +323,7 @@ pub fn run() -> Result<()> {
         let preview_dirty = preview_dirty.clone();
         let camera_scan = camera_scan.clone();
         let window_visible = window_visible.clone();
+        let preview_enabled = preview_enabled.clone();
         let stopping = stopping.clone();
 
         move || {
@@ -353,10 +367,13 @@ pub fn run() -> Result<()> {
                 }
             }
 
+            let show_preview = window_visible.get() && !ui.window().is_minimized();
+            preview_enabled.store(show_preview, Ordering::Relaxed);
+
             // Não consome o pedido enquanto a janela estiver na bandeja, a
             // gravação não terminar ou uma enumeração de câmeras estiver aberta.
             if preview_dirty.load(Ordering::Relaxed)
-                && window_visible.get()
+                && show_preview
                 && !ui.get_recording()
                 && !stopping.load(Ordering::Acquire)
                 && capture_worker.borrow().is_none()
@@ -367,16 +384,17 @@ pub fn run() -> Result<()> {
                 preview_client.update(req);
             }
 
-            let sequence = preview_client.buffer.sequence();
-            if sequence != 0
-                && sequence != preview_shown.get()
-                && let Some(frame) = preview_client.buffer.snapshot()
-            {
-                preview_shown.set(sequence);
-                ui.set_preview_image(to_slint_image(&frame));
-                if window_visible.get() {
-                    ui.set_preview_loading(false);
-                    ui.set_preview_active(true);
+            if show_preview {
+                let sequence = preview_client.buffer.sequence();
+                if sequence != 0 && sequence != preview_shown.get() {
+                    let updated = preview_client.buffer.with_latest(|seq, w, h, rgba| {
+                        preview_shown.set(seq);
+                        ui.set_preview_image(to_slint_image(w, h, rgba));
+                    });
+                    if updated.is_some() {
+                        ui.set_preview_loading(false);
+                        ui.set_preview_active(true);
+                    }
                 }
             }
         }
@@ -402,6 +420,7 @@ pub fn run() -> Result<()> {
         let stats = stats.clone();
         let session_start = session_start.clone();
         let preview_client = preview_client.clone();
+        let preview_enabled = preview_enabled.clone();
         let preview_shown = preview_shown.clone();
         let preview_dirty = preview_dirty.clone();
         let ticker = ticker.clone();
@@ -464,7 +483,8 @@ pub fn run() -> Result<()> {
             recording.codec = codec;
             recording.container = container;
             recording.drop_frames = ui.get_drop_frames();
-            recording.fast_preset = matches!(target, RecordingTarget::Camera { .. });
+            recording.fast_preset =
+                matches!(target, RecordingTarget::Camera { .. }) || (!recording.drop_frames && fps >= 60);
 
             let handle = match pipeline::start(recording) {
                 Ok(handle) => handle,
@@ -474,46 +494,11 @@ pub fn run() -> Result<()> {
                 }
             };
 
-            // Para o preview de forma assíncrona; o `CaptureWorker` espera a
-            // confirmação antes de abrir o dispositivo para não disputar a câmera.
-            let preview_stopped = preview_client.stop_async();
+            let recording_clock = handle.clock();
             let buffer = preview_client.buffer.clone();
             buffer.clear();
             preview_shown.set(0);
             ui.set_preview_loading(matches!(target, RecordingTarget::Camera { .. }));
-
-            // Os ícones e a barra de tarefas só são ocultados ao iniciar a
-            // gravação e voltam ao parar.
-            let mut icons_note = String::new();
-            if ui.get_hide_desktop_icons_on_record() {
-                let keep_visible = selected_visible_icons(&desktop_icon_entries.borrow());
-                match desktop_icons.hide_except(&keep_visible) {
-                    Ok(()) => {
-                        icons_note = if keep_visible.is_empty() {
-                            " · ícones ocultos".to_string()
-                        } else {
-                            format!(" · ícones ocultos ({} visível(is))", keep_visible.len())
-                        };
-                    }
-                    Err(err) => {
-                        log::warn!("falha ao ocultar os ícones ao gravar: {err:#}");
-                        icons_note = format!(" · ícones não ocultos ({err:#})");
-                    }
-                }
-            }
-
-            let mut taskbar_note = String::new();
-            if ui.get_hide_taskbar_on_record() {
-                match desktop_icons.hide_taskbar() {
-                    Ok(()) => {
-                        taskbar_note = " · barra oculta".to_string();
-                    }
-                    Err(err) => {
-                        log::warn!("falha ao ocultar a barra de tarefas ao gravar: {err:#}");
-                        taskbar_note = format!(" · barra não oculta ({err:#})");
-                    }
-                }
-            }
 
             // Aplica WDA_EXCLUDEFROMCAPTURE e mostra o widget antes do início da
             // captura para evitar qualquer vazamento no primeiro quadro gravado.
@@ -530,8 +515,11 @@ pub fn run() -> Result<()> {
                 );
             }
 
-            let mut sink: Box<dyn FrameSink> =
-                Box::new(PreviewTap::new(Some(Box::new(handle.sink())), buffer));
+            let mut sink: Box<dyn FrameSink> = Box::new(PreviewTap::with_enabled(
+                Some(Box::new(handle.sink())),
+                buffer,
+                preview_enabled.clone(),
+            ));
 
             // Câmera sobreposta: o sink fica montado sempre (transparente
             // enquanto não há câmera), então ligar, mover ou desligar a
@@ -561,6 +549,28 @@ pub fn run() -> Result<()> {
                     .clone()
                     .or_else(|| find_any_layout_camera(&layouts.borrow(), &cameras.borrow())),
             };
+            let wanted_handover = warm_camera
+                .as_ref()
+                .map(|cam| (cam.name.clone(), fps.min(cam.fps.max(1)).max(1)));
+
+            // Solicita ao preview a liberação ou transferência da câmera já aberta.
+            let preview_stopped = preview_client.stop_for_recording(wanted_handover);
+
+            // Ocultar ícones/barra/notificações faz IPC no Explorer e Registro;
+            // roda fora da thread da UI antes de ancorar `t = 0` do arquivo.
+            let hide_icons = ui.get_hide_desktop_icons_on_record();
+            let env_prep = EnvPrep {
+                desktop_icons: Arc::clone(&desktop_icons),
+                hide_icons,
+                keep_visible: if hide_icons {
+                    selected_visible_icons(&desktop_icon_entries.borrow())
+                } else {
+                    Vec::new()
+                },
+                hide_taskbar: ui.get_hide_taskbar_on_record(),
+                block_notifications: ui.get_block_notifications_on_record(),
+            };
+
             let overlay_note = match (&target, &initial_overlay_cam) {
                 (RecordingTarget::Screen { .. }, Some(cam)) => {
                     format!(" · câmera sobreposta: {}", cam.name)
@@ -579,12 +589,19 @@ pub fn run() -> Result<()> {
                 camera: shared_camera,
             };
 
-            let pipeline_started = handle.started();
             *stats.borrow_mut() = Some(handle.stats());
             *session.borrow_mut() = Some(handle);
-            *session_start.borrow_mut() = Some(Instant::now());
+            *session_start.borrow_mut() = None;
             recording_container.set(if container == Container::Mp4 { 1 } else { 0 });
             recording_separate.set(ui.get_audio_separate());
+
+            let source = audio_source_from_index(ui.get_audio_mode());
+            let audio_channel = if source.is_enabled() {
+                Some(mpsc::channel::<Option<Instant>>())
+            } else {
+                None
+            };
+            let audio_anchor_tx = audio_channel.as_ref().map(|(tx, _)| tx.clone());
 
             let (commands_tx, commands_rx) = mpsc::channel();
             let (events_tx, events_rx) = mpsc::channel();
@@ -596,8 +613,11 @@ pub fn run() -> Result<()> {
                 .spawn(move || {
                     capture_loop(
                         live_recording,
+                        recording_clock,
                         worker_capturer,
                         preview_stopped,
+                        env_prep,
+                        audio_anchor_tx,
                         initial_overlay_cam,
                         initial_overlay_cfg,
                         warm_camera,
@@ -617,6 +637,9 @@ pub fn run() -> Result<()> {
                     }
                     if desktop_icons.is_taskbar_hidden() {
                         let _ = desktop_icons.show_taskbar();
+                    }
+                    if desktop_icons.is_notifications_blocked() {
+                        let _ = desktop_icons.restore_notifications();
                     }
                     if let Some(handle) = session.borrow_mut().take() {
                         let _ = handle.abort();
@@ -648,10 +671,9 @@ pub fn run() -> Result<()> {
                 .into(),
             );
 
-            // Áudio abre fora da thread da UI usando `pipeline_started` como
-            // âncora comum de tempo (alinha o Δ de inicialização ao vídeo).
-            let source = audio_source_from_index(ui.get_audio_mode());
-            if source.is_enabled() {
+            // Áudio aguarda a âncora definida pelo `capture_loop` após abrir a
+            // fonte e preparar o ambiente, alinhando `t = 0` com o vídeo.
+            if let Some((_, audio_anchor_rx)) = audio_channel {
                 let microphone = if source.wants_microphone() {
                     mic_devices
                         .borrow()
@@ -669,14 +691,14 @@ pub fn run() -> Result<()> {
                     None
                 };
 
-                let request = AudioRequest {
+                let mut request = AudioRequest {
                     video: path.clone(),
                     source,
                     microphone,
                     system,
                     mic_volume: ui.get_mic_volume() / 100.0,
                     system_volume: ui.get_sys_volume() / 100.0,
-                    session_start: Some(pipeline_started),
+                    session_start: None,
                     offset_ms: ui.get_audio_offset_ms().round().clamp(-500.0, 500.0) as i32,
                 };
 
@@ -687,6 +709,14 @@ pub fn run() -> Result<()> {
                 if let Err(err) = std::thread::Builder::new()
                     .name("deskrec-audio-init".into())
                     .spawn(move || {
+                        let Ok(Some(anchor)) = audio_anchor_rx.recv() else {
+                            return;
+                        };
+                        if slot.lock().map(|guard| guard.stopped).unwrap_or(true) {
+                            return;
+                        }
+                        request.session_start = Some(anchor);
+
                         let mut aborted_early = false;
                         let audio_note = match audio::start(&request) {
                             Ok(started) => {
@@ -746,7 +776,7 @@ pub fn run() -> Result<()> {
             }
             ui.set_status_text(
                 format!(
-                    "Gravando · {} · {}×{} · {fps} fps · {} · {}{overlay_note}{icons_note}{taskbar_note}{floating_note} · {}",
+                    "Gravando · {} · {}×{} · {fps} fps · {} · {}{overlay_note}{floating_note} · {}",
                     target.label(),
                     target.width(),
                     target.height(),
@@ -818,7 +848,12 @@ pub fn run() -> Result<()> {
 
                     for event in events_list {
                         match event {
-                            CaptureEvent::Started { label, note } => {
+                            CaptureEvent::Started {
+                                label,
+                                note,
+                                started_at,
+                            } => {
+                                *session_start.borrow_mut() = Some(started_at);
                                 ui.set_preview_label(label.into());
                                 if !note.is_empty() {
                                     let current = ui.get_status_text().to_string();
@@ -859,6 +894,9 @@ pub fn run() -> Result<()> {
                                     }
                                     if desktop_icons.is_taskbar_hidden() {
                                         let _ = desktop_icons.show_taskbar();
+                                    }
+                                    if desktop_icons.is_notifications_blocked() {
+                                        let _ = desktop_icons.restore_notifications();
                                     }
                                     if let Some(audio) = audio {
                                         audio.abort();
@@ -1522,6 +1560,31 @@ pub fn run() -> Result<()> {
         }
     });
 
+    ui.on_notifications_block_toggled({
+        let weak = ui.as_weak();
+        let layouts = layouts.clone();
+        let active = active.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
+
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_recording() {
+                return;
+            }
+
+            let enabled = ui.get_block_notifications_on_record();
+            persist(&ui, &layouts, active.get(), &desktop_icon_entries);
+            ui.set_status_text(
+                if enabled {
+                    "As notificações do Windows serão bloqueadas ao iniciar a gravação."
+                } else {
+                    "Bloqueio automático de notificações ao gravar desativado."
+                }
+                .into(),
+            );
+        }
+    });
+
     ui.on_desktop_icon_item_toggled({
         let weak = ui.as_weak();
         let layouts = layouts.clone();
@@ -1767,10 +1830,17 @@ pub fn run() -> Result<()> {
         let weak = ui.as_weak();
         let weak_tray = tray.as_weak();
         let window_visible = window_visible.clone();
+        let preview_enabled = preview_enabled.clone();
         let preview_dirty = preview_dirty.clone();
         move || {
             if let (Some(ui), Some(tray)) = (weak.upgrade(), weak_tray.upgrade()) {
-                show_main_window(&ui, &tray, &window_visible, &preview_dirty);
+                show_main_window(
+                    &ui,
+                    &tray,
+                    &window_visible,
+                    &preview_enabled,
+                    &preview_dirty,
+                );
             }
         }
     });
@@ -1779,6 +1849,7 @@ pub fn run() -> Result<()> {
         let weak = ui.as_weak();
         let weak_tray = tray.as_weak();
         let window_visible = window_visible.clone();
+        let preview_enabled = preview_enabled.clone();
         let preview_client = preview_client.clone();
         let preview_dirty = preview_dirty.clone();
         move || {
@@ -1786,9 +1857,21 @@ pub fn run() -> Result<()> {
                 return;
             };
             if window_visible.get() && !ui.window().is_minimized() {
-                hide_main_window(&ui, &tray, &window_visible, &preview_client);
+                hide_main_window(
+                    &ui,
+                    &tray,
+                    &window_visible,
+                    &preview_enabled,
+                    &preview_client,
+                );
             } else {
-                show_main_window(&ui, &tray, &window_visible, &preview_dirty);
+                show_main_window(
+                    &ui,
+                    &tray,
+                    &window_visible,
+                    &preview_enabled,
+                    &preview_dirty,
+                );
             }
         }
     });
@@ -1880,10 +1963,17 @@ pub fn run() -> Result<()> {
         let weak = ui.as_weak();
         let weak_tray = tray.as_weak();
         let window_visible = window_visible.clone();
+        let preview_enabled = preview_enabled.clone();
         let preview_client = preview_client.clone();
         move || {
             if let (Some(ui), Some(tray)) = (weak.upgrade(), weak_tray.upgrade()) {
-                hide_main_window(&ui, &tray, &window_visible, &preview_client);
+                hide_main_window(
+                    &ui,
+                    &tray,
+                    &window_visible,
+                    &preview_enabled,
+                    &preview_client,
+                );
             }
             CloseRequestResponse::HideWindow
         }
@@ -1952,6 +2042,11 @@ pub fn run() -> Result<()> {
             && let Err(err) = desktop_icons.show_taskbar()
         {
             log::warn!("falha ao restaurar a barra de tarefas ao fechar: {err:#}");
+        }
+        if desktop_icons.is_notifications_blocked()
+            && let Err(err) = desktop_icons.restore_notifications()
+        {
+            log::warn!("falha ao restaurar as notificações ao fechar: {err:#}");
         }
         if let Some(audio) = audio {
             let _ = audio.stop_at(Some(stop_at));
@@ -2081,6 +2176,7 @@ fn show_main_window(
     ui: &AppWindow,
     tray: &TrayIcon,
     window_visible: &Rc<Cell<bool>>,
+    preview_enabled: &Arc<AtomicBool>,
     preview_dirty: &Arc<AtomicBool>,
 ) {
     if ui.window().is_minimized() {
@@ -2093,6 +2189,7 @@ fn show_main_window(
         shell::focus_window(hwnd);
     }
     window_visible.set(true);
+    preview_enabled.store(true, Ordering::Relaxed);
     tray.set_window_visible(true);
     preview_dirty.store(true, Ordering::Relaxed);
 }
@@ -2101,12 +2198,14 @@ fn hide_main_window(
     ui: &AppWindow,
     tray: &TrayIcon,
     window_visible: &Rc<Cell<bool>>,
+    preview_enabled: &Arc<AtomicBool>,
     preview_client: &PreviewClient,
 ) {
     if let Err(err) = ui.hide() {
         log::warn!("falha ao ocultar a janela principal: {err}");
     }
     window_visible.set(false);
+    preview_enabled.store(false, Ordering::Relaxed);
     tray.set_window_visible(false);
     if !ui.get_recording() {
         preview_client.stop_background();
@@ -2184,6 +2283,11 @@ fn finalize_recording_files(
         && let Err(err) = desktop_icons.show_taskbar()
     {
         log::warn!("falha ao restaurar a barra de tarefas após parar a gravação: {err:#}");
+    }
+    if desktop_icons.is_notifications_blocked()
+        && let Err(err) = desktop_icons.restore_notifications()
+    {
+        log::warn!("falha ao restaurar as notificações após parar a gravação: {err:#}");
     }
 
     let audio_result = audio_session.map(|session| session.stop_at(Some(stop_at)));
@@ -2293,6 +2397,114 @@ impl RecordingTarget {
     }
 }
 
+/// Sink redirecionável em execução: permite transferir uma câmera já aberta
+/// no preview direto para a gravação sem fechar o dispositivo no DirectShow.
+#[derive(Clone)]
+struct RelaySink {
+    target: Arc<RwLock<Option<Box<dyn FrameSink>>>>,
+}
+
+impl RelaySink {
+    fn new(initial: Box<dyn FrameSink>) -> Self {
+        Self {
+            target: Arc::new(RwLock::new(Some(initial))),
+        }
+    }
+
+    fn swap(&self, next: Option<Box<dyn FrameSink>>) -> Option<Box<dyn FrameSink>> {
+        let mut guard = self.target.write().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *guard, next)
+    }
+}
+
+impl FrameSink for RelaySink {
+    fn acquire(&self) -> Vec<u8> {
+        if let Ok(guard) = self.target.read()
+            && let Some(target) = guard.as_ref()
+        {
+            return target.acquire();
+        }
+        Vec::new()
+    }
+
+    fn push(&self, frame: Frame) -> bool {
+        let Ok(guard) = self.target.read() else {
+            return false;
+        };
+        match guard.as_ref() {
+            Some(target) => target.push(frame),
+            None => true,
+        }
+    }
+}
+
+struct CameraHandover {
+    name: String,
+    session: CameraSession,
+    relay: RelaySink,
+}
+
+impl CameraHandover {
+    fn stop(self) {
+        drop(self.relay.swap(None));
+        if let Err(err) = self.session.stop() {
+            log::warn!("falha ao encerrar a câmera do preview: {err:#}");
+        }
+    }
+}
+
+/// Preparação de ambiente (ícones/barra/notificações) executada fora da UI.
+struct EnvPrep {
+    desktop_icons: Arc<DesktopIcons>,
+    hide_icons: bool,
+    keep_visible: Vec<String>,
+    hide_taskbar: bool,
+    block_notifications: bool,
+}
+
+impl EnvPrep {
+    fn apply(self) -> String {
+        let mut notes = String::new();
+        if self.hide_icons {
+            match self.desktop_icons.hide_except(&self.keep_visible) {
+                Ok(()) => {
+                    if self.keep_visible.is_empty() {
+                        notes.push_str(" · ícones ocultos");
+                    } else {
+                        notes.push_str(&format!(
+                            " · ícones ocultos ({} visível(is))",
+                            self.keep_visible.len()
+                        ));
+                    }
+                }
+                Err(err) => {
+                    log::warn!("falha ao ocultar os ícones ao gravar: {err:#}");
+                    notes.push_str(&format!(" · ícones não ocultos ({err:#})"));
+                }
+            }
+        }
+        if self.hide_taskbar {
+            match self.desktop_icons.hide_taskbar() {
+                Ok(()) => notes.push_str(" · barra oculta"),
+                Err(err) => {
+                    log::warn!("falha ao ocultar a barra de tarefas ao gravar: {err:#}");
+                    notes.push_str(&format!(" · barra não oculta ({err:#})"));
+                }
+            }
+        }
+        if self.block_notifications {
+            match self.desktop_icons.block_notifications() {
+                Ok(()) => notes.push_str(" · notificações bloqueadas"),
+                Err(err) => {
+                    log::warn!("falha ao bloquear as notificações ao gravar: {err:#}");
+                    notes.push_str(&format!(" · notificações não bloqueadas ({err:#})"));
+                }
+            }
+        }
+        notes
+    }
+}
+
 /// Câmera única compartilhada durante toda a gravação: alterna entre
 /// sobreposição (`CameraSlot`) e fonte principal (`SwitchSink`) sem reabrir
 /// o dispositivo ao trocar de layout.
@@ -2302,6 +2514,7 @@ struct SharedCamera {
     main_sink: Arc<SwitchSink>,
     forward_to_main: Arc<AtomicBool>,
     session: Option<CameraSession>,
+    relay: Option<RelaySink>,
     name: Option<String>,
 }
 
@@ -2317,8 +2530,35 @@ impl SharedCamera {
             main_sink,
             forward_to_main: Arc::new(AtomicBool::new(false)),
             session: None,
+            relay: None,
             name: None,
         }
+    }
+
+    fn adopt(&mut self, handover: CameraHandover) {
+        self.stop();
+        self.forward_to_main.store(false, Ordering::Release);
+        let tap = CameraTap::routed(
+            self.slot.clone(),
+            self.main_sink.handle(),
+            self.forward_to_main.clone(),
+        );
+        drop(handover.relay.swap(Some(Box::new(tap))));
+        self.session = Some(handover.session);
+        self.relay = Some(handover.relay);
+        self.name = Some(handover.name);
+    }
+
+    fn has_frame(&self) -> bool {
+        self.session.as_ref().is_some_and(CameraSession::has_frame)
+    }
+
+    fn is_running(&self) -> bool {
+        self.session.as_ref().is_some_and(CameraSession::is_running)
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.session.as_ref().and_then(CameraSession::last_error)
     }
 
     fn ensure_open(&mut self, camera: &CameraInfo, fps: u32) -> Result<()> {
@@ -2328,11 +2568,15 @@ impl SharedCamera {
             return Ok(());
         }
 
+        if let Some(relay) = self.relay.as_ref() {
+            drop(relay.swap(None));
+        }
         if let Some(previous) = self.session.take()
             && let Err(err) = previous.stop()
         {
             log::warn!("falha ao encerrar a câmera anterior: {err:#}");
         }
+        self.relay = None;
         self.name = None;
 
         let cam_fps = fps.min(camera.fps.max(1)).max(1);
@@ -2368,11 +2612,15 @@ impl SharedCamera {
 
     fn stop(&mut self) {
         self.forward_to_main.store(false, Ordering::Release);
+        if let Some(relay) = self.relay.as_ref() {
+            drop(relay.swap(None));
+        }
         if let Some(session) = self.session.take()
             && let Err(err) = session.stop()
         {
             log::warn!("falha ao encerrar a câmera da gravação: {err:#}");
         }
+        self.relay = None;
         self.slot.clear();
         self.name = None;
     }
@@ -2425,6 +2673,7 @@ enum CaptureEvent {
     Started {
         label: String,
         note: String,
+        started_at: Instant,
     },
     StartFailed(String),
     Switched {
@@ -2471,19 +2720,53 @@ impl CaptureWorker {
     }
 }
 
+fn send_audio_anchor(tx: &Option<Sender<Option<Instant>>>, anchor: Instant) {
+    if let Some(tx) = tx {
+        let _ = tx.send(Some(anchor));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_loop(
     mut recording: LiveRecording,
+    recording_clock: RecordingClock,
     capturer: Arc<Mutex<Option<Box<dyn ScreenCapturer>>>>,
-    preview_stopped: Receiver<()>,
+    preview_stopped: Receiver<Option<CameraHandover>>,
+    env_prep: EnvPrep,
+    audio_anchor_tx: Option<Sender<Option<Instant>>>,
     initial_overlay_cam: Option<CameraInfo>,
     initial_overlay_cfg: CameraOverlay,
     warm_camera: Option<CameraInfo>,
     commands: Receiver<CaptureCommand>,
     events: Sender<CaptureEvent>,
 ) {
-    // Aguarda o preview soltar a tela e a webcam antes de abrir os dispositivos.
-    let _ = preview_stopped.recv();
+    // Aguarda o preview encerrar ou transferir a câmera já aberta.
+    let mut handover = preview_stopped.recv().ok().flatten();
+
+    match commands.try_recv() {
+        Ok(CaptureCommand::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
+            if let Some(handover) = handover.take() {
+                handover.stop();
+            }
+            recording.stop(&capturer);
+            return;
+        }
+        _ => {}
+    }
+
+    let wanted_name = match &recording.target {
+        RecordingTarget::Camera { camera, .. } => Some(camera.name.as_str()),
+        RecordingTarget::Screen { .. } => warm_camera.as_ref().map(|cam| cam.name.as_str()),
+    };
+    if let Some(h) = handover.take() {
+        if wanted_name == Some(h.name.as_str()) {
+            recording.camera.adopt(h);
+        } else {
+            h.stop();
+        }
+    }
+
+    let env_note = env_prep.apply();
 
     match commands.try_recv() {
         Ok(CaptureCommand::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
@@ -2494,14 +2777,18 @@ fn capture_loop(
     }
 
     let mut start_note = String::new();
-    match &recording.target {
+    let started_at = match &recording.target {
         RecordingTarget::Screen { .. } => {
+            let anchor = recording_clock.anchor(Instant::now());
+            send_audio_anchor(&audio_anchor_tx, anchor);
+
             if let Err(err) = start_screen_capture(
                 &recording.target,
                 &capturer,
                 recording.fps,
                 recording.sink.handle(),
             ) {
+                recording.stop(&capturer);
                 let _ = events.send(CaptureEvent::StartFailed(format!("{err:#}")));
                 return;
             }
@@ -2542,19 +2829,57 @@ fn capture_loop(
                     }
                 }
             }
+            anchor
         }
         RecordingTarget::Camera { camera, .. } => {
-            recording.camera.set_mode(true, initial_overlay_cfg);
+            recording.camera.set_mode(
+                false,
+                CameraOverlay {
+                    enabled: false,
+                    camera: None,
+                    ..initial_overlay_cfg.clone()
+                },
+            );
             if let Err(err) = recording.camera.ensure_open(camera, recording.fps) {
+                recording.stop(&capturer);
                 let _ = events.send(CaptureEvent::StartFailed(format!("{err:#}")));
                 return;
             }
+
+            let wait_deadline = Instant::now() + Duration::from_millis(1500);
+            while !recording.camera.has_frame() {
+                match commands.try_recv() {
+                    Ok(CaptureCommand::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
+                        recording.stop(&capturer);
+                        return;
+                    }
+                    _ => {}
+                }
+                if !recording.camera.is_running() {
+                    let msg = recording.camera.last_error().unwrap_or_else(|| {
+                        "a câmera encerrou antes do primeiro quadro".to_string()
+                    });
+                    recording.stop(&capturer);
+                    let _ = events.send(CaptureEvent::StartFailed(msg));
+                    return;
+                }
+                if Instant::now() >= wait_deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            let anchor = recording_clock.anchor(Instant::now());
+            send_audio_anchor(&audio_anchor_tx, anchor);
+            recording.camera.set_mode(true, initial_overlay_cfg);
+            anchor
         }
-    }
+    };
 
     let _ = events.send(CaptureEvent::Started {
         label: recording.label(),
-        note: start_note,
+        note: format!("{env_note}{start_note}"),
+        started_at,
     });
 
     while let Ok(command) = commands.recv() {
@@ -2843,6 +3168,10 @@ struct PreviewRequest {
 enum PreviewCommand {
     Update(Option<Box<PreviewRequest>>),
     Stop(Option<Sender<()>>),
+    StopForRecording {
+        wanted_camera: Option<(String, u32)>,
+        reply: Sender<Option<CameraHandover>>,
+    },
     Shutdown,
 }
 
@@ -2872,6 +3201,26 @@ impl PreviewClient {
         if self.commands.send(PreviewCommand::Stop(Some(tx))).is_err() {
             let (done_tx, done_rx) = mpsc::channel();
             let _ = done_tx.send(());
+            return done_rx;
+        }
+        rx
+    }
+
+    fn stop_for_recording(
+        &self,
+        wanted_camera: Option<(String, u32)>,
+    ) -> Receiver<Option<CameraHandover>> {
+        let (tx, rx) = mpsc::channel();
+        if self
+            .commands
+            .send(PreviewCommand::StopForRecording {
+                wanted_camera,
+                reply: tx,
+            })
+            .is_err()
+        {
+            let (done_tx, done_rx) = mpsc::channel();
+            let _ = done_tx.send(None);
             return done_rx;
         }
         rx
@@ -2932,6 +3281,7 @@ struct PreviewRunner {
     screen_capturer: Option<Box<dyn ScreenCapturer>>,
     screen_target: Option<CaptureTarget>,
     camera_session: Option<CameraSession>,
+    camera_relay: Option<RelaySink>,
     camera_name: Option<String>,
     camera_slot: Arc<CameraSlot>,
     overlay_config: Arc<RwLock<CameraOverlay>>,
@@ -2946,6 +3296,7 @@ impl PreviewRunner {
             screen_capturer: None,
             screen_target: None,
             camera_session: None,
+            camera_relay: None,
             camera_name: None,
             camera_slot: CameraSlot::new(),
             overlay_config: Arc::new(RwLock::new(CameraOverlay::default())),
@@ -2965,11 +3316,15 @@ impl PreviewRunner {
 
     fn stop_camera(&mut self) {
         self.forward_camera.store(false, Ordering::Release);
+        if let Some(relay) = self.camera_relay.as_ref() {
+            drop(relay.swap(None));
+        }
         if let Some(session) = self.camera_session.take()
             && let Err(err) = session.stop()
         {
             log::warn!("falha ao encerrar o preview da câmera: {err:#}");
         }
+        self.camera_relay = None;
         self.camera_name = None;
         self.camera_slot.clear();
     }
@@ -2979,6 +3334,39 @@ impl PreviewRunner {
         self.stop_screen();
         self.last_request = None;
         self.buffer.clear();
+    }
+
+    fn stop_for_recording(&mut self, wanted: Option<&(String, u32)>) -> Option<CameraHandover> {
+        self.stop_screen();
+        self.last_request = None;
+        self.buffer.clear();
+
+        let matched = wanted.is_some_and(|(name, wanted_fps)| {
+            self.camera_name.as_deref() == Some(name.as_str())
+                && self
+                    .camera_session
+                    .as_ref()
+                    .is_some_and(|session| session.is_running() && session.fps() == *wanted_fps)
+                && self.camera_relay.is_some()
+        });
+
+        if !matched {
+            self.stop_camera();
+            return None;
+        }
+
+        self.forward_camera.store(false, Ordering::Release);
+        let name = self.camera_name.take()?;
+        let session = self.camera_session.take()?;
+        let relay = self.camera_relay.take()?;
+        drop(relay.swap(None));
+        self.camera_slot.clear();
+
+        Some(CameraHandover {
+            name,
+            session,
+            relay,
+        })
     }
 
     fn is_live(&self) -> bool {
@@ -3100,9 +3488,11 @@ impl PreviewRunner {
                         Box::new(PreviewTap::new(None, self.buffer.clone())),
                         self.forward_camera.clone(),
                     );
-                    match camera::start(camera, fps, Box::new(tap)) {
+                    let relay = RelaySink::new(Box::new(tap));
+                    match camera::start(camera, fps, Box::new(relay.clone())) {
                         Ok(session) => {
                             self.camera_session = Some(session);
+                            self.camera_relay = Some(relay);
                             self.camera_name = Some(camera.name.clone());
                         }
                         Err(err) => {
@@ -3179,9 +3569,11 @@ impl PreviewRunner {
                         Box::new(PreviewTap::new(None, self.buffer.clone())),
                         self.forward_camera.clone(),
                     );
-                    match camera::start(&camera, fps, Box::new(tap)) {
+                    let relay = RelaySink::new(Box::new(tap));
+                    match camera::start(&camera, fps, Box::new(relay.clone())) {
                         Ok(session) => {
                             self.camera_session = Some(session);
+                            self.camera_relay = Some(relay);
                             self.camera_name = Some(camera.name.clone());
                         }
                         Err(err) => {
@@ -3233,6 +3625,13 @@ fn preview_loop(
                 if let Some(tx) = ack {
                     let _ = tx.send(());
                 }
+            }
+            PreviewCommand::StopForRecording {
+                wanted_camera,
+                reply,
+            } => {
+                let handover = runner.stop_for_recording(wanted_camera.as_ref());
+                let _ = reply.send(handover);
             }
             PreviewCommand::Update(mut req) => {
                 // Coalescing: se houver atualizações mais novas na fila, pula as antigas.
@@ -3532,11 +3931,11 @@ fn displays_index(ui: &AppWindow, displays: &[DisplayInfo]) -> i32 {
     }
 }
 
-fn to_slint_image(frame: &preview::PreviewImage) -> Image {
-    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(frame.width, frame.height);
+fn to_slint_image(width: u32, height: u32, rgba: &[u8]) -> Image {
+    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
     let bytes = buffer.make_mut_bytes();
-    let len = bytes.len().min(frame.rgba.len());
-    bytes[..len].copy_from_slice(&frame.rgba[..len]);
+    let len = bytes.len().min(rgba.len());
+    bytes[..len].copy_from_slice(&rgba[..len]);
 
     Image::from_rgba8(buffer)
 }
@@ -3965,6 +4364,7 @@ fn settings_from_ui(
         hide_desktop_icons_on_record: ui.get_hide_desktop_icons_on_record(),
         hide_taskbar_on_record: ui.get_hide_taskbar_on_record(),
         floating_widget_on_record: ui.get_floating_widget_on_record(),
+        block_notifications_on_record: ui.get_block_notifications_on_record(),
         visible_desktop_icons: selected_visible_icons(&desktop_icons.borrow()),
         desktop_icons_view: desktop_icons_view_from_index(ui.get_desktop_icons_view_mode()),
     })

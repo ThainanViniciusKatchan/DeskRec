@@ -10,6 +10,7 @@
 //! O buffer já guarda a imagem reduzida (BGRA → RGBA, encaixada em
 //! `MAX_WIDTH`×`MAX_HEIGHT`), então a UI não faz nenhum trabalho por frame.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,7 @@ pub const MAX_HEIGHT: u32 = 270;
 /// A pré-visualização é o que o usuário vê enquanto grava: abaixo disso uma tela
 /// parada continua parecendo normal, mas a câmera (movimento) fica visivelmente
 /// travada, então o limite acompanha a cadência de uma webcam.
-const MIN_INTERVAL: Duration = Duration::from_millis(33);
+const MIN_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Cópia pronta para a UI: pixels RGBA empacotados.
 #[derive(Debug, Clone, Default)]
@@ -80,6 +81,15 @@ impl PreviewBuffer {
         })
     }
 
+    /// Lê o último frame diretamente sob o lock para evitar clonar o `Vec`.
+    pub fn with_latest<R>(&self, f: impl FnOnce(u64, u32, u32, &[u8]) -> R) -> Option<R> {
+        let slot = self.inner.lock().ok()?;
+        if slot.sequence == 0 || slot.width == 0 || slot.height == 0 {
+            return None;
+        }
+        Some(f(slot.sequence, slot.width, slot.height, &slot.rgba))
+    }
+
     fn update(&self, src_w: u32, src_h: u32, src_bgra: &[u8]) {
         if src_w == 0 || src_h == 0 {
             return;
@@ -103,21 +113,35 @@ pub struct PreviewTap {
     inner: Option<Box<dyn FrameSink>>,
     buffer: Arc<PreviewBuffer>,
     last_update: Mutex<Option<Instant>>,
+    /// Quando `false`, pula a conversão/cópia do preview (janela oculta ou minimizada).
+    enabled: Arc<AtomicBool>,
     /// Buffers reaproveitados quando não há sink de gravação por trás.
     pool: Mutex<Vec<Vec<u8>>>,
 }
 
 impl PreviewTap {
     pub fn new(inner: Option<Box<dyn FrameSink>>, buffer: Arc<PreviewBuffer>) -> Self {
+        Self::with_enabled(inner, buffer, Arc::new(AtomicBool::new(true)))
+    }
+
+    pub fn with_enabled(
+        inner: Option<Box<dyn FrameSink>>,
+        buffer: Arc<PreviewBuffer>,
+        enabled: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             inner,
             buffer,
             last_update: Mutex::new(None),
+            enabled,
             pool: Mutex::new(Vec::new()),
         }
     }
 
     fn tap(&self, frame: &Frame) {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
         let now = Instant::now();
         let due = {
             let mut last = match self.last_update.lock() {
@@ -206,19 +230,28 @@ fn downscale_bgra_to_rgba(
         return;
     }
 
+    let x_map: Vec<usize> = (0..dst_w as usize)
+        .map(|x| x * src_w as usize / dst_w as usize)
+        .collect();
+
+    let mut prev_sy: Option<usize> = None;
     for y in 0..dst_h as usize {
         let sy = y * src_h as usize / dst_h as usize;
+        let dst_start = y * dst_stride;
+        if prev_sy == Some(sy) && y > 0 {
+            let prev_start = (y - 1) * dst_stride;
+            dst.copy_within(prev_start..prev_start + dst_stride, dst_start);
+            continue;
+        }
+        prev_sy = Some(sy);
+
         let src_row = &src[sy * src_stride..sy * src_stride + src_stride];
-        let dst_row = &mut dst[y * dst_stride..(y + 1) * dst_stride];
-
-        for x in 0..dst_w as usize {
-            let sx = x * src_w as usize / dst_w as usize;
-            let src_px = &src_row[sx * 4..sx * 4 + 4];
-
-            dst_row[x * 4] = src_px[2];
-            dst_row[x * 4 + 1] = src_px[1];
-            dst_row[x * 4 + 2] = src_px[0];
-            dst_row[x * 4 + 3] = 255;
+        let dst_row = &mut dst[dst_start..dst_start + dst_stride];
+        let (src_px, _) = src_row.as_chunks::<4>();
+        let (dst_px, _) = dst_row.as_chunks_mut::<4>();
+        for (out_px, &sx) in dst_px.iter_mut().zip(&x_map) {
+            let px = src_px[sx];
+            *out_px = [px[2], px[1], px[0], 255];
         }
     }
 }
@@ -264,5 +297,37 @@ mod tests {
         buffer.clear();
         assert!(buffer.snapshot().is_none());
         assert_eq!(buffer.sequence(), 0);
+    }
+
+    #[test]
+    fn preview_tap_skips_updates_while_disabled() {
+        let buffer = PreviewBuffer::new();
+        let enabled = Arc::new(AtomicBool::new(false));
+        let tap = PreviewTap::with_enabled(None, buffer.clone(), enabled.clone());
+
+        tap.push(Frame::new(4, 4, Duration::ZERO, vec![1u8; 4 * 4 * 4]));
+        assert_eq!(
+            buffer.sequence(),
+            0,
+            "desabilitado não converte nem publica"
+        );
+
+        enabled.store(true, Ordering::Relaxed);
+        tap.push(Frame::new(4, 4, Duration::ZERO, vec![2u8; 4 * 4 * 4]));
+        assert_eq!(buffer.sequence(), 1);
+    }
+
+    #[test]
+    fn with_latest_reads_published_slice_without_snapshot_clone() {
+        let buffer = PreviewBuffer::new();
+        assert!(buffer.with_latest(|_, _, _, _| ()).is_none());
+
+        buffer.update(2, 1, &[255, 0, 0, 255, 0, 0, 255, 255]);
+        let seen = buffer
+            .with_latest(|seq, w, h, rgba| (seq, w, h, rgba.to_vec()))
+            .expect("frame disponível");
+        assert_eq!(seen.0, 1);
+        assert_eq!((seen.1, seen.2), (2, 1));
+        assert_eq!(&seen.3[..], &[0, 0, 255, 255, 255, 0, 0, 255]);
     }
 }

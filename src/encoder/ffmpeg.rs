@@ -27,11 +27,11 @@ use super::{Container, EncoderSummary, FrameView, VideoCodec, VideoSpec};
 const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const STDIN_BUFFER: usize = 1 << 20; // 1 MiB
 /// Dimensões mínimas aceitas de forma confiável por encoders de hardware.
-const MIN_HW_WIDTH: u32 = 1280;
-const MIN_HW_HEIGHT: u32 = 720;
+const MIN_HW_WIDTH: u32 = 640;
+const MIN_HW_HEIGHT: u32 = 360;
 /// Limite de tempo de inicialização na sondagem: acima disso, o encoder de
 /// hardware descarta frames iniciais (comum em GPUs híbridas de notebook).
-const MAX_HW_PROBE_LATENCY: Duration = Duration::from_millis(450);
+const MAX_HW_PROBE_LATENCY: Duration = Duration::from_millis(2000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HardwareEncoder {
@@ -129,6 +129,32 @@ fn encoder_args(codec: VideoCodec, backend: HardwareEncoder, fast_preset: bool) 
     }
 }
 
+fn probe_backend(codec: VideoCodec, backend: HardwareEncoder) -> Option<Duration> {
+    let started = Instant::now();
+    let mut cmd = ffmpeg_command();
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=black:s=256x144:d=0.1",
+        "-frames:v",
+        "1",
+    ])
+    .args(encoder_args(codec, backend, false))
+    .args(["-f", "null", "-"])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+
+    cmd.status()
+        .ok()
+        .filter(|status| status.success())
+        .map(|_| started.elapsed())
+}
+
 fn probe_hardware_encoder(codec: VideoCodec) -> HardwareEncoder {
     let force_hw = std::env::var_os("DESKREC_HW_ENCODER").is_some();
 
@@ -137,47 +163,37 @@ fn probe_hardware_encoder(codec: VideoCodec) -> HardwareEncoder {
         HardwareEncoder::Qsv,
         HardwareEncoder::Amf,
     ] {
-        let started = Instant::now();
-        let mut cmd = ffmpeg_command();
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=black:s=256x144:d=0.1",
-            "-frames:v",
-            "1",
-        ])
-        .args(encoder_args(codec, backend, false))
-        .args(["-f", "null", "-"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-        if let Ok(status) = cmd.status()
-            && status.success()
-        {
-            let elapsed = started.elapsed();
-            if force_hw || elapsed <= MAX_HW_PROBE_LATENCY {
-                return backend;
-            }
-            log::debug!(
-                "encoder {} descartado por inicialização lenta ({elapsed:?} > {MAX_HW_PROBE_LATENCY:?})",
-                encoder_name(codec, backend)
-            );
+        let Some(first_elapsed) = probe_backend(codec, backend) else {
+            continue;
+        };
+        if force_hw || first_elapsed <= MAX_HW_PROBE_LATENCY {
+            return backend;
         }
+        // Contenção inicial (driver/DirectShow) pode inflar a 1ª sondagem;
+        // revalida uma vez com o driver já carregado antes de descartar.
+        let retry_elapsed = probe_backend(codec, backend);
+        if let Some(elapsed) = retry_elapsed
+            && elapsed <= MAX_HW_PROBE_LATENCY
+        {
+            return backend;
+        }
+        log::warn!(
+            "encoder {} descartado por inicialização lenta (1ª={first_elapsed:?}, 2ª={retry_elapsed:?} > {MAX_HW_PROBE_LATENCY:?})",
+            encoder_name(codec, backend)
+        );
     }
 
     HardwareEncoder::Software
 }
 
+fn is_eligible_for_hardware(spec: VideoSpec) -> bool {
+    spec.width >= MIN_HW_WIDTH
+        && spec.height >= MIN_HW_HEIGHT
+        && std::env::var_os("DESKREC_SOFTWARE_ENCODER").is_none()
+}
+
 fn resolve_encoder(spec: VideoSpec) -> HardwareEncoder {
-    if spec.width < MIN_HW_WIDTH
-        || spec.height < MIN_HW_HEIGHT
-        || std::env::var_os("DESKREC_SOFTWARE_ENCODER").is_some()
-    {
+    if !is_eligible_for_hardware(spec) {
         return HardwareEncoder::Software;
     }
 
@@ -254,13 +270,17 @@ impl FfmpegWriter {
             spec.fps
         );
 
+        // Keyframe a cada 2 s garante limpeza do GOP e gravação rápida em MP4
+        // fragmentado (+frag_keyframe) mesmo quando a fonte entrega frames irregulares.
+        let gop_size = spec.fps.saturating_mul(2).max(1).to_string();
         let mut cmd = ffmpeg_command();
         cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
             .args(["-f", "rawvideo", "-pixel_format", spec.format.ffmpeg_name()])
             .args(["-video_size", &format!("{}x{}", spec.width, spec.height)])
             .args(["-framerate", &spec.fps.to_string()])
             .args(["-i", "-", "-an"])
-            .args(&enc_args);
+            .args(&enc_args)
+            .args(["-g", &gop_size]);
 
         // yuv420p exige dimensões pares; só aplica o ajuste quando necessário.
         if !spec.width.is_multiple_of(2) || !spec.height.is_multiple_of(2) {
@@ -539,12 +559,28 @@ mod tests {
             fast_preset: false,
         };
         assert_eq!(resolve_encoder(small), HardwareEncoder::Software);
+        assert!(!is_eligible_for_hardware(small));
+
+        let below_min = VideoSpec {
+            width: 640,
+            height: 240,
+            ..small
+        };
+        assert_eq!(resolve_encoder(below_min), HardwareEncoder::Software);
+        assert!(!is_eligible_for_hardware(below_min));
+
+        let qhd = VideoSpec {
+            width: 640,
+            height: 360,
+            ..small
+        };
+        assert!(is_eligible_for_hardware(qhd));
 
         let vga = VideoSpec {
             width: 640,
             height: 480,
             ..small
         };
-        assert_eq!(resolve_encoder(vga), HardwareEncoder::Software);
+        assert!(is_eligible_for_hardware(vga));
     }
 }

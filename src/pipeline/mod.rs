@@ -14,8 +14,8 @@
 //!   fecha o canal e junta a thread mesmo assim.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -28,8 +28,85 @@ use crate::encoder::{
     Container, EncoderSummary, FfmpegWriter, FrameView, PixelFormat, VideoCodec, VideoSpec,
 };
 
-/// Marca de fechamento ainda não definida em `RecordingHandle::end_ms`.
-const END_UNSET: u64 = u64::MAX;
+struct ClockState {
+    started: Instant,
+    anchored: bool,
+    end_at: Option<Instant>,
+}
+
+struct SessionClock {
+    state: Mutex<ClockState>,
+}
+
+impl SessionClock {
+    fn new(started: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ClockState {
+                started,
+                anchored: false,
+                end_at: None,
+            }),
+        })
+    }
+
+    fn anchor(&self, at: Instant) -> Instant {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.anchored {
+            state.started = at;
+            state.anchored = true;
+        }
+        state.started
+    }
+
+    fn started(&self) -> Instant {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).started
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.started().elapsed()
+    }
+
+    fn mark_end_at(&self, at: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.end_at.get_or_insert(at);
+    }
+
+    fn end_duration(&self) -> Option<Duration> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .end_at
+            .map(|end| end.saturating_duration_since(state.started))
+    }
+
+    fn duration_or_elapsed(&self) -> Duration {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match state.end_at {
+            Some(end) => end.saturating_duration_since(state.started),
+            None => state.started.elapsed(),
+        }
+    }
+}
+
+/// Alça compartilhada do relógio da sessão de gravação.
+///
+/// Permite ancorar `t = 0` quando a fonte de vídeo realmente entrega o
+/// primeiro quadro, alinhando vídeo e áudio sem congelamento inicial.
+#[derive(Clone)]
+pub struct RecordingClock {
+    inner: Arc<SessionClock>,
+}
+
+impl RecordingClock {
+    /// Fixa a origem da linha do tempo na primeira chamada; chamadas seguintes
+    /// são idempotentes e retornam a mesma âncora.
+    pub fn anchor(&self, at: Instant) -> Instant {
+        self.inner.anchor(at)
+    }
+
+    pub fn started(&self) -> Instant {
+        self.inner.started()
+    }
+}
 
 /// Configuração de uma sessão de gravação.
 #[derive(Debug, Clone)]
@@ -113,8 +190,8 @@ pub struct PipelineSink {
     buffer_len: usize,
     /// `false` = espera a fila abrir em vez de descartar.
     drop_when_full: bool,
-    /// Origem da linha do tempo do arquivo (a mesma do `RecordingHandle`).
-    started: Instant,
+    /// Relógio compartilhado da sessão (a mesma âncora do `RecordingHandle`).
+    clock: Arc<SessionClock>,
     stats: Arc<PipelineStats>,
 }
 
@@ -137,7 +214,7 @@ impl PipelineSink {
         // fonte pode ser trocada no meio da gravação e cada captura reinicia o
         // próprio `pts` em zero. Fontes com pipeline próprio (ex.: webcam via
         // DirectShow) informam `frame.latency` para alinhamento com o áudio.
-        frame.pts = self.started.elapsed().saturating_sub(frame.latency);
+        frame.pts = self.clock.elapsed().saturating_sub(frame.latency);
 
         if !self.drop_when_full {
             // Sem descarte: a captura para até o encoder abrir espaço. Se o
@@ -189,10 +266,7 @@ pub struct RecordingHandle {
     sink: PipelineSink,
     writer: Option<JoinHandle<Result<EncoderSummary>>>,
     output: PathBuf,
-    started: Instant,
-    /// Duração da sessão (ms) no instante do fechamento. O encoder lê isso para
-    /// preencher a cauda com o último frame até o ponto em que o usuário parou.
-    end_ms: Arc<AtomicU64>,
+    clock: Arc<SessionClock>,
 }
 
 impl RecordingHandle {
@@ -201,25 +275,29 @@ impl RecordingHandle {
         self.sink.clone()
     }
 
+    /// Relógio compartilhado da sessão, para ancorar `t = 0` ao iniciar a captura.
+    pub fn clock(&self) -> RecordingClock {
+        RecordingClock {
+            inner: self.clock.clone(),
+        }
+    }
+
     pub fn stats(&self) -> Arc<PipelineStats> {
         self.sink.stats()
     }
 
     pub fn started(&self) -> Instant {
-        self.started
+        self.clock.started()
     }
 
     pub fn elapsed(&self) -> Duration {
-        self.started.elapsed()
+        self.clock.elapsed()
     }
 
     /// Registra o instante em que o usuário pediu para encerrar a gravação,
     /// garantindo que a cauda de vídeo coincida com o encerramento do áudio.
     pub fn mark_end_at(&self, at: Instant) {
-        let ms = at.saturating_duration_since(self.started).as_millis() as u64;
-        let _ = self
-            .end_ms
-            .compare_exchange(END_UNSET, ms, Ordering::AcqRel, Ordering::Relaxed);
+        self.clock.mark_end_at(at);
     }
 
     /// Buffer pronto para preencher (reciclado do encoder quando possível).
@@ -235,12 +313,7 @@ impl RecordingHandle {
     /// Drena a fila, encerra o encoder e devolve o resumo do arquivo.
     pub fn finish(mut self) -> Result<RecordingSummary> {
         self.close();
-        let end_ms = self.end_ms.load(Ordering::Acquire);
-        let duration = if end_ms == END_UNSET {
-            self.started.elapsed()
-        } else {
-            Duration::from_millis(end_ms)
-        };
+        let duration = self.clock.duration_or_elapsed();
         self.join().map(|summary| RecordingSummary {
             encoder: summary,
             frames_dropped: self.sink.stats.dropped(),
@@ -328,12 +401,11 @@ pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
     let (recycle_tx, recycle_rx) = bounded::<Vec<u8>>(capacity);
     let thread_recycle_tx = recycle_tx.clone();
 
-    let started = Instant::now();
+    let clock = SessionClock::new(Instant::now());
     let stats = Arc::new(PipelineStats::default());
-    let end_ms = Arc::new(AtomicU64::new(END_UNSET));
 
     let thread_stats = stats.clone();
-    let thread_end_ms = end_ms.clone();
+    let thread_clock = clock.clone();
     let buffer_len = Frame::frame_bytes(config.width, config.height);
     let fps = config.fps;
 
@@ -416,30 +488,28 @@ pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
 
             // Cauda: do último frame até o instante em que a sessão foi
             // encerrada, senão uma tela parada no fim encurta o arquivo.
-            if last.len() >= buffer_len {
-                let end_ms = thread_end_ms.load(Ordering::Acquire);
-                if end_ms != END_UNSET {
-                    let session = Duration::from_millis(end_ms);
-                    let tail = due_frames(session, fps).saturating_sub(written);
+            if last.len() >= buffer_len
+                && let Some(session) = thread_clock.end_duration()
+            {
+                let tail = due_frames(session, fps).saturating_sub(written);
 
-                    if tail > 0 {
-                        let previous = FrameView {
-                            width: spec.width,
-                            height: spec.height,
-                            stride: spec.row_bytes(),
-                            format: spec.format,
-                            data: &last,
-                        };
+                if tail > 0 {
+                    let previous = FrameView {
+                        width: spec.width,
+                        height: spec.height,
+                        stride: spec.row_bytes(),
+                        format: spec.format,
+                        data: &last,
+                    };
 
-                        write_repeated(
-                            &mut writer,
-                            &previous,
-                            tail,
-                            &mut written,
-                            &thread_stats,
-                            &output_for_thread,
-                        )?;
-                    }
+                    write_repeated(
+                        &mut writer,
+                        &previous,
+                        tail,
+                        &mut written,
+                        &thread_stats,
+                        &output_for_thread,
+                    )?;
                 }
             }
 
@@ -454,13 +524,12 @@ pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
             recycle_tx,
             buffer_len,
             drop_when_full: config.drop_frames,
-            started,
+            clock: clock.clone(),
             stats,
         },
         writer: Some(handle),
         output,
-        started,
-        end_ms,
+        clock,
     })
 }
 
@@ -497,7 +566,7 @@ fn write_repeated(
 
 #[cfg(test)]
 mod tests {
-    use super::{Frame, PipelineSink, PipelineStats, RecordingConfig, due_frames};
+    use super::{Frame, PipelineSink, PipelineStats, RecordingConfig, SessionClock, due_frames};
     use crate::encoder::PixelFormat;
     use crossbeam_channel::bounded;
     use std::sync::Arc;
@@ -556,7 +625,7 @@ mod tests {
             recycle_tx,
             buffer_len: 4,
             drop_when_full: true,
-            started: Instant::now(),
+            clock: SessionClock::new(Instant::now()),
             stats: Arc::new(PipelineStats::default()),
         };
 
@@ -583,7 +652,7 @@ mod tests {
             recycle_tx,
             buffer_len: 4,
             drop_when_full: true,
-            started: Instant::now() - Duration::from_millis(500),
+            clock: SessionClock::new(Instant::now() - Duration::from_millis(500)),
             stats: Arc::new(PipelineStats::default()),
         };
 
@@ -602,6 +671,7 @@ mod tests {
     #[test]
     fn mark_end_at_preserves_initial_stop_timestamp() {
         let started = Instant::now() - Duration::from_millis(500);
+        let clock = SessionClock::new(started);
         let (frames_tx, _frames_rx) = bounded(1);
         let (recycle_tx, recycle_rx) = bounded(1);
         let handle = super::RecordingHandle {
@@ -611,19 +681,60 @@ mod tests {
                 recycle_tx,
                 buffer_len: 4,
                 drop_when_full: true,
-                started,
+                clock: clock.clone(),
                 stats: Arc::new(PipelineStats::default()),
             },
             writer: None,
             output: std::path::PathBuf::from("teste.mkv"),
-            started,
-            end_ms: Arc::new(super::AtomicU64::new(super::END_UNSET)),
+            clock,
         };
 
         let first_stop = started + Duration::from_millis(250);
         handle.mark_end_at(first_stop);
         handle.mark_end_at(started + Duration::from_millis(480));
 
-        assert_eq!(handle.end_ms.load(super::Ordering::Acquire), 250);
+        assert_eq!(
+            handle.clock.end_duration(),
+            Some(Duration::from_millis(250))
+        );
+    }
+
+    #[test]
+    fn anchoring_session_clock_shifts_pts_and_duration_without_initial_gap() {
+        let initial_started = Instant::now() - Duration::from_secs(2);
+        let clock = SessionClock::new(initial_started);
+        let handle_clock = super::RecordingClock {
+            inner: clock.clone(),
+        };
+        let (frames_tx, frames_rx) = bounded(1);
+        let (recycle_tx, recycle_rx) = bounded(1);
+        let sink = PipelineSink {
+            frames: Some(frames_tx),
+            recycled: recycle_rx,
+            recycle_tx,
+            buffer_len: 4,
+            drop_when_full: true,
+            clock: clock.clone(),
+            stats: Arc::new(PipelineStats::default()),
+        };
+
+        let anchored_at = Instant::now();
+        assert_eq!(handle_clock.anchor(anchored_at), anchored_at);
+        // Chamadas subsequentes não movem a âncora inicial.
+        assert_eq!(
+            handle_clock.anchor(anchored_at + Duration::from_millis(400)),
+            anchored_at
+        );
+
+        assert!(sink.push_frame(Frame::new(1, 1, Duration::ZERO, vec![1u8; 4])));
+        let pushed = frames_rx.try_recv().expect("frame na fila");
+        assert!(
+            pushed.pts < Duration::from_millis(100),
+            "pts deve começar perto de zero após ancorar, obtido {:?}",
+            pushed.pts
+        );
+
+        clock.mark_end_at(anchored_at + Duration::from_millis(350));
+        assert_eq!(clock.end_duration(), Some(Duration::from_millis(350)));
     }
 }

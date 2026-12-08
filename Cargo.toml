@@ -29,8 +29,10 @@ raw-window-handle = "0.6"      # extrai o HWND do widget flutuante para WDA_EXCL
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_System_Com",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Memory",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_Shell",

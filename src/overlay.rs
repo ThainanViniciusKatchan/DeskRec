@@ -11,7 +11,8 @@
 //! ```
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
 
 use crate::capture::{Frame, FrameSink};
 use crate::settings::CameraOverlay;
@@ -62,11 +63,90 @@ impl CameraSlot {
     }
 }
 
+#[derive(Default)]
+struct ForwardState {
+    latest: Option<Frame>,
+    closed: bool,
+}
+
+struct ForwardChannel {
+    state: Arc<Mutex<ForwardState>>,
+    wake: Arc<Condvar>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ForwardChannel {
+    fn spawn(main_sink: Arc<Box<dyn FrameSink>>) -> std::io::Result<Self> {
+        let state = Arc::new(Mutex::new(ForwardState::default()));
+        let wake = Arc::new(Condvar::new());
+        let worker_state = state.clone();
+        let worker_wake = wake.clone();
+
+        let worker = thread::Builder::new()
+            .name("deskrec-camera-forward".into())
+            .spawn(move || {
+                loop {
+                    let frame = {
+                        let Ok(mut guard) = worker_state.lock() else {
+                            break;
+                        };
+                        loop {
+                            if let Some(frame) = guard.latest.take() {
+                                break frame;
+                            }
+                            if guard.closed {
+                                return;
+                            }
+                            guard = match worker_wake.wait(guard) {
+                                Ok(guard) => guard,
+                                Err(_) => return,
+                            };
+                        }
+                    };
+                    main_sink.push(frame);
+                }
+            })?;
+
+        Ok(Self {
+            state,
+            wake,
+            worker: Some(worker),
+        })
+    }
+
+    fn publish(&self, frame: Frame) -> Option<Vec<u8>> {
+        let Ok(mut guard) = self.state.lock() else {
+            return Some(frame.data);
+        };
+        if guard.closed {
+            return Some(frame.data);
+        }
+        let stale = guard.latest.replace(frame);
+        self.wake.notify_one();
+        stale.map(|frame| frame.data)
+    }
+}
+
+impl Drop for ForwardChannel {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.closed = true;
+            guard.latest = None;
+            self.wake.notify_all();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// Sink da câmera compartilhada: publica no `CameraSlot` (para sobreposição)
-/// ou encaminha direto para `main_sink` quando a câmera é a fonte principal.
+/// ou encaminha de forma assíncrona ao `main_sink` (sem bloquear o leitor
+/// quando a câmera é a fonte principal).
 pub struct CameraTap {
     slot: Arc<CameraSlot>,
-    main_sink: Option<Box<dyn FrameSink>>,
+    main_sink: Option<Arc<Box<dyn FrameSink>>>,
+    forwarder: Option<ForwardChannel>,
     forward_to_main: Arc<AtomicBool>,
     /// Buffers devolvidos pela câmera quando o frame anterior já não é usado.
     recycled: Mutex<Vec<Vec<u8>>>,
@@ -77,6 +157,7 @@ impl CameraTap {
         Self {
             slot,
             main_sink: None,
+            forwarder: None,
             forward_to_main: Arc::new(AtomicBool::new(false)),
             recycled: Mutex::new(Vec::new()),
         }
@@ -87,9 +168,18 @@ impl CameraTap {
         main_sink: Box<dyn FrameSink>,
         forward_to_main: Arc<AtomicBool>,
     ) -> Self {
+        let shared_sink = Arc::new(main_sink);
+        let forwarder = match ForwardChannel::spawn(shared_sink.clone()) {
+            Ok(channel) => Some(channel),
+            Err(err) => {
+                log::warn!("falha ao iniciar worker assíncrono da câmera: {err}");
+                None
+            }
+        };
         Self {
             slot,
-            main_sink: Some(main_sink),
+            main_sink: Some(shared_sink),
+            forwarder,
             forward_to_main,
             recycled: Mutex::new(Vec::new()),
         }
@@ -98,24 +188,35 @@ impl CameraTap {
 
 impl FrameSink for CameraTap {
     fn acquire(&self) -> Vec<u8> {
+        if let Ok(mut pool) = self.recycled.lock()
+            && let Some(buf) = pool.pop()
+        {
+            return buf;
+        }
+
         if self.forward_to_main.load(Ordering::Acquire)
             && let Some(main_sink) = &self.main_sink
         {
             return main_sink.acquire();
         }
 
-        self.recycled
-            .lock()
-            .ok()
-            .and_then(|mut pool| pool.pop())
-            .unwrap_or_default()
+        Vec::new()
     }
 
     fn push(&self, frame: Frame) -> bool {
-        if self.forward_to_main.load(Ordering::Acquire)
-            && let Some(main_sink) = &self.main_sink
-        {
-            return main_sink.push(frame);
+        if self.forward_to_main.load(Ordering::Acquire) {
+            if let Some(forwarder) = &self.forwarder {
+                if let Some(stale) = forwarder.publish(frame)
+                    && let Ok(mut pool) = self.recycled.lock()
+                    && pool.len() < 3
+                {
+                    pool.push(stale);
+                }
+                return true;
+            }
+            if let Some(main_sink) = &self.main_sink {
+                return main_sink.push(frame);
+            }
         }
 
         let Some(previous) = self.slot.publish(frame.width, frame.height, frame.data) else {
@@ -126,7 +227,7 @@ impl FrameSink for CameraTap {
         if let Some(previous) = previous
             && let Ok(previous) = Arc::try_unwrap(previous)
             && let Ok(mut pool) = self.recycled.lock()
-            && pool.len() < 2
+            && pool.len() < 3
         {
             pool.push(previous.data);
         }
@@ -226,16 +327,28 @@ pub fn blit_bgra(
 
     let height = rect.height.min(out_h - rect.y);
     let width = rect.width.min(out_w - rect.x);
+    let x_map: Vec<usize> = (0..width as usize)
+        .map(|col| col * cam_w as usize / rect.width as usize)
+        .collect();
+    let row_bytes = width as usize * 4;
 
+    let mut prev_sy: Option<usize> = None;
     for row in 0..height as usize {
         let sy = row * cam_h as usize / rect.height as usize;
-        let cam_row = &camera[sy * cam_stride..sy * cam_stride + cam_stride];
         let out_start = (rect.y as usize + row) * out_stride + rect.x as usize * 4;
-        let out_row = &mut out[out_start..out_start + width as usize * 4];
+        if prev_sy == Some(sy) && row > 0 {
+            let prev_start = (rect.y as usize + row - 1) * out_stride + rect.x as usize * 4;
+            out.copy_within(prev_start..prev_start + row_bytes, out_start);
+            continue;
+        }
+        prev_sy = Some(sy);
 
-        for col in 0..width as usize {
-            let sx = col * cam_w as usize / rect.width as usize;
-            out_row[col * 4..col * 4 + 4].copy_from_slice(&cam_row[sx * 4..sx * 4 + 4]);
+        let cam_row = &camera[sy * cam_stride..sy * cam_stride + cam_stride];
+        let out_row = &mut out[out_start..out_start + row_bytes];
+        let (cam_px, _) = cam_row.as_chunks::<4>();
+        let (out_px, _) = out_row.as_chunks_mut::<4>();
+        for (dst_px, &sx) in out_px.iter_mut().zip(&x_map) {
+            *dst_px = cam_px[sx];
         }
     }
 }
@@ -294,10 +407,12 @@ impl FrameSink for OverlaySink {
         let config = self
             .config
             .read()
-            .map(|config| config.clone())
-            .unwrap_or_default();
+            .ok()
+            .filter(|config| config.enabled)
+            .map(|config| config.clone());
 
-        if let Some(camera) = self.slot.latest().filter(|_| config.enabled)
+        if let Some(config) = config
+            && let Some(camera) = self.slot.latest()
             && let Some(rect) = OverlayRect::calculate(
                 frame.width,
                 frame.height,
@@ -407,6 +522,44 @@ mod tests {
     }
 
     #[test]
+    fn blit_matches_nearest_neighbor_with_clipped_upscale() {
+        let cam_w = 3u32;
+        let cam_h = 2u32;
+        let mut camera = vec![0u8; cam_w as usize * cam_h as usize * 4];
+        let (pixels, _) = camera.as_chunks_mut::<4>();
+        for (i, px) in pixels.iter_mut().enumerate() {
+            *px = [(i * 29) as u8, (i * 47) as u8, (i * 71) as u8, 255];
+        }
+
+        let out_w = 6u32;
+        let out_h = 5u32;
+        let rect = OverlayRect {
+            x: 2,
+            y: 1,
+            width: 5,
+            height: 4,
+        };
+        let mut out = vec![11u8; out_w as usize * out_h as usize * 4];
+        let mut expected = out.clone();
+
+        blit_bgra(cam_w, cam_h, &camera, out_w, out_h, &mut out, rect);
+
+        let height = rect.height.min(out_h - rect.y);
+        let width = rect.width.min(out_w - rect.x);
+        for row in 0..height as usize {
+            let sy = row * cam_h as usize / rect.height as usize;
+            for col in 0..width as usize {
+                let sx = col * cam_w as usize / rect.width as usize;
+                let src_idx = (sy * cam_w as usize + sx) * 4;
+                let dst_idx =
+                    ((rect.y as usize + row) * out_w as usize + rect.x as usize + col) * 4;
+                expected[dst_idx..dst_idx + 4].copy_from_slice(&camera[src_idx..src_idx + 4]);
+            }
+        }
+        assert_eq!(out, expected);
+    }
+
+    #[test]
     fn disabled_config_leaves_the_frame_untouched() {
         let slot = CameraSlot::new();
         let tap = CameraTap::new(slot.clone());
@@ -439,6 +592,7 @@ mod tests {
     #[derive(Default)]
     struct MainCollector {
         frames: Mutex<Vec<Vec<u8>>>,
+        wake: Condvar,
     }
 
     impl FrameSink for Arc<MainCollector> {
@@ -449,6 +603,7 @@ mod tests {
         fn push(&self, frame: Frame) -> bool {
             if let Ok(mut guard) = self.frames.lock() {
                 guard.push(frame.data);
+                self.wake.notify_all();
             }
             true
         }
@@ -472,13 +627,105 @@ mod tests {
         forward.store(true, Ordering::Release);
         assert_eq!(tap.acquire(), vec![42u8; 4]);
         assert!(tap.push(Frame::new(1, 1, Default::default(), vec![9, 8, 7, 255])));
-        assert_eq!(
-            *collector.frames.lock().expect("frames"),
-            vec![vec![9, 8, 7, 255]]
-        );
+
+        let mut frames = collector.frames.lock().expect("frames");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while frames.is_empty() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "frame não chegou ao main_sink");
+            let (guard, _) = collector
+                .wake
+                .wait_timeout(frames, remaining)
+                .expect("wait");
+            frames = guard;
+        }
+        assert_eq!(*frames, vec![vec![9, 8, 7, 255]]);
         assert_eq!(
             slot.latest().expect("slot preservado").data,
             vec![1, 2, 3, 255]
+        );
+    }
+
+    struct BlockingSink {
+        gate: Mutex<(bool, bool, Vec<Vec<u8>>)>,
+        wake: Condvar,
+    }
+
+    impl BlockingSink {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                gate: Mutex::new((false, false, Vec::new())),
+                wake: Condvar::new(),
+            })
+        }
+    }
+
+    impl FrameSink for Arc<BlockingSink> {
+        fn acquire(&self) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn push(&self, frame: Frame) -> bool {
+            let mut guard = self.gate.lock().expect("gate");
+            guard.0 = true;
+            self.wake.notify_all();
+            while !guard.1 {
+                guard = self.wake.wait(guard).expect("wait");
+            }
+            guard.2.push(frame.data);
+            self.wake.notify_all();
+            true
+        }
+    }
+
+    #[test]
+    fn camera_tap_never_blocks_and_drops_stale_frames_when_main_sink_is_slow() {
+        let slot = CameraSlot::new();
+        let sink = BlockingSink::new();
+        let forward = Arc::new(AtomicBool::new(true));
+        let tap = CameraTap::routed(slot, Box::new(sink.clone()), forward);
+
+        let started = std::time::Instant::now();
+        assert!(tap.push(Frame::new(1, 1, Default::default(), vec![1, 0, 0, 255])));
+
+        // Espera o worker entrar no sink lento antes de enviar os próximos frames.
+        {
+            let mut guard = sink.gate.lock().expect("gate");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !guard.0 {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!remaining.is_zero(), "worker não iniciou push");
+                let (next, _) = sink.wake.wait_timeout(guard, remaining).expect("wait");
+                guard = next;
+            }
+        }
+
+        for id in 2..=5u8 {
+            assert!(tap.push(Frame::new(1, 1, Default::default(), vec![id, 0, 0, 255])));
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "push do CameraTap bloqueou com sink lento"
+        );
+
+        // Os frames descartados (2, 3, 4) voltam ao pool reciclado sem bloquear.
+        assert!(!tap.acquire().is_empty());
+
+        // Libera o sink e confirma que só o frame em voo (1) e o mais recente (5) chegam.
+        let mut guard = sink.gate.lock().expect("gate");
+        guard.1 = true;
+        sink.wake.notify_all();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while guard.2.len() < 2 {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "segundo frame não chegou");
+            let (next, _) = sink.wake.wait_timeout(guard, remaining).expect("wait");
+            guard = next;
+        }
+        assert_eq!(
+            guard.2,
+            vec![vec![1, 0, 0, 255], vec![5, 0, 0, 255]],
+            "frames antigos intermediários devem ser substituídos pelo mais recente"
         );
     }
 }

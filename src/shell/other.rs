@@ -22,8 +22,16 @@ pub fn default_visible_taskbar_snapshot() -> TaskbarSnapshot {
     TaskbarSnapshot
 }
 
+/// Estado salvo das notificações do sistema (nunca usado fora do Windows).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NotificationsSnapshot;
+
+pub fn default_notifications_snapshot() -> NotificationsSnapshot {
+    NotificationsSnapshot
+}
+
 fn unsupported() -> anyhow::Error {
-    anyhow::anyhow!("ícones e barra de tarefas: recurso exclusivo do Windows")
+    anyhow::anyhow!("ícones, barra de tarefas e notificações: recurso exclusivo do Windows")
 }
 
 pub fn list_icons() -> Result<Vec<String>> {
@@ -50,10 +58,18 @@ pub fn restore(_visible_before: bool) -> Result<()> {
     Err(unsupported())
 }
 
+#[derive(Default)]
+pub struct EnforceCache;
+
+impl EnforceCache {
+    pub fn reset(&mut self) {}
+}
+
 pub fn enforce_hidden(
     _handles: &mut Option<DesktopHandles>,
     _keep_visible: &[String],
     _last_rects: &mut Vec<IconRect>,
+    _enforce_cache: &mut EnforceCache,
 ) -> Result<()> {
     Err(unsupported())
 }
@@ -86,4 +102,12 @@ pub fn focus_window(_hwnd: isize) {}
 
 pub fn primary_work_area() -> Option<(i32, i32, i32, i32)> {
     None
+}
+
+pub fn block_notifications() -> Result<NotificationsSnapshot> {
+    Err(unsupported())
+}
+
+pub fn restore_notifications(_snapshot: NotificationsSnapshot) -> Result<()> {
+    Err(unsupported())
 }

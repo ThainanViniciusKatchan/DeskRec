@@ -99,7 +99,7 @@ impl Frame {
 ///
 /// `acquire` devolve um buffer reaproveitado e `push` nunca bloqueia: se a
 /// codificação estiver atrasada, o frame é descartado e contabilizado.
-pub trait FrameSink: Send {
+pub trait FrameSink: Send + Sync {
     fn acquire(&self) -> Vec<u8>;
     fn push(&self, frame: Frame) -> bool;
 }
@@ -128,6 +128,11 @@ pub trait ScreenCapturer: Send {
     fn is_capturing(&self) -> bool;
 }
 
+struct CachedXMap {
+    dims: (u32, u32),
+    map: Arc<Vec<usize>>,
+}
+
 /// Sink estável durante uma gravação.
 ///
 /// Várias fontes podem compartilhá-lo, então trocar de monitor, janela ou
@@ -135,27 +140,47 @@ pub trait ScreenCapturer: Send {
 /// em escrita continuam os mesmos. Como a gravação tem geometria fixa, frames
 /// de outra resolução são reamostrados antes de seguir adiante.
 pub struct SwitchSink {
-    inner: Mutex<Box<dyn FrameSink>>,
+    inner: Box<dyn FrameSink>,
     width: u32,
     height: u32,
     /// Buffers de origem devolvidos pela reamostragem (geometria diferente da
     /// gravação), para não alocar um frame novo a cada troca de fonte.
     pool: Mutex<Vec<Vec<u8>>>,
+    /// Mapeamento horizontal em cache (`(src_w, dst_w) -> índices sx`).
+    x_map_cache: Mutex<CachedXMap>,
 }
 
 impl SwitchSink {
     pub fn new(inner: Box<dyn FrameSink>, width: u32, height: u32) -> Arc<Self> {
         Arc::new(Self {
-            inner: Mutex::new(inner),
+            inner,
             width,
             height,
             pool: Mutex::new(Vec::new()),
+            x_map_cache: Mutex::new(CachedXMap {
+                dims: (0, 0),
+                map: Arc::new(Vec::new()),
+            }),
         })
     }
 
     /// Handle a ser entregue a uma fonte (todas apontam para o mesmo destino).
     pub fn handle(self: &Arc<Self>) -> Box<dyn FrameSink> {
         Box::new(self.clone())
+    }
+
+    fn x_map_for(&self, src_w: u32, dst_w: u32) -> Arc<Vec<usize>> {
+        let key = (src_w, dst_w);
+        if let Ok(mut cache) = self.x_map_cache.lock() {
+            if cache.dims != key {
+                *cache = CachedXMap {
+                    dims: key,
+                    map: Arc::new(build_x_map(src_w, dst_w)),
+                };
+            }
+            return cache.map.clone();
+        }
+        Arc::new(build_x_map(src_w, dst_w))
     }
 }
 
@@ -169,53 +194,105 @@ impl FrameSink for Arc<SwitchSink> {
             return buffer;
         }
 
-        match self.inner.lock() {
-            Ok(sink) => sink.acquire(),
-            Err(_) => Vec::new(),
-        }
+        self.inner.acquire()
     }
 
     fn push(&self, frame: Frame) -> bool {
-        let frame = if frame.width == self.width && frame.height == self.height {
-            frame
+        if frame.width == self.width && frame.height == self.height {
+            return self.inner.push(frame);
+        }
+
+        // A gravação tem geometria fixa: reamostra em vez de recusar o frame.
+        // O destino vem do pool do pipeline e o buffer de origem volta ao
+        // pool local para ser reutilizado na próxima captura.
+        let mut data = self.inner.acquire();
+        data.resize(Frame::frame_bytes(self.width, self.height), 0);
+        let x_map = self.x_map_for(frame.width, self.width);
+        resample_bgra_with_x_map(
+            frame.width,
+            frame.height,
+            &frame.data,
+            self.width,
+            self.height,
+            &mut data,
+            &x_map,
+        );
+
+        let source = frame.data;
+        let result =
+            Frame::new(self.width, self.height, frame.pts, data).with_latency(frame.latency);
+        let pushed = self.inner.push(result);
+
+        if let Ok(mut pool) = self.pool.lock()
+            && pool.len() < 2
+        {
+            pool.push(source);
+        }
+
+        pushed
+    }
+}
+
+fn build_x_map(src_w: u32, dst_w: u32) -> Vec<usize> {
+    if src_w == 0 || dst_w == 0 {
+        return Vec::new();
+    }
+    (0..dst_w as usize)
+        .map(|x| x * src_w as usize / dst_w as usize)
+        .collect()
+}
+
+fn resample_bgra_with_x_map(
+    src_w: u32,
+    src_h: u32,
+    src: &[u8],
+    dst_w: u32,
+    dst_h: u32,
+    dst: &mut [u8],
+    x_map: &[usize],
+) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+
+    let src_stride = src_w as usize * 4;
+    let dst_stride = dst_w as usize * 4;
+    let src_bytes = src_stride * src_h as usize;
+    let dst_bytes = dst_stride * dst_h as usize;
+    if src.len() < src_bytes || dst.len() < dst_bytes {
+        return;
+    }
+
+    if src_w == dst_w && src_h == dst_h {
+        dst[..dst_bytes].copy_from_slice(&src[..dst_bytes]);
+        return;
+    }
+
+    if src_w != dst_w && x_map.len() < dst_w as usize {
+        return;
+    }
+
+    let mut prev_sy: Option<usize> = None;
+    for y in 0..dst_h as usize {
+        let sy = y * src_h as usize / dst_h as usize;
+        let dst_start = y * dst_stride;
+        if prev_sy == Some(sy) && y > 0 {
+            let prev_start = (y - 1) * dst_stride;
+            dst.copy_within(prev_start..prev_start + dst_stride, dst_start);
+            continue;
+        }
+        prev_sy = Some(sy);
+
+        let src_row = &src[sy * src_stride..sy * src_stride + src_stride];
+        let dst_row = &mut dst[dst_start..dst_start + dst_stride];
+        if src_w == dst_w {
+            dst_row.copy_from_slice(src_row);
         } else {
-            // A gravação tem geometria fixa: reamostra em vez de recusar o frame.
-            // O destino vem do pool do pipeline e o buffer de origem volta ao
-            // pool local para ser reutilizado na próxima captura.
-            let mut data = match self.inner.lock() {
-                Ok(sink) => sink.acquire(),
-                Err(_) => return false,
-            };
-            data.resize(Frame::frame_bytes(self.width, self.height), 0);
-            resample_bgra(
-                frame.width,
-                frame.height,
-                &frame.data,
-                self.width,
-                self.height,
-                &mut data,
-            );
-
-            let source = frame.data;
-            let result =
-                Frame::new(self.width, self.height, frame.pts, data).with_latency(frame.latency);
-            let pushed = match self.inner.lock() {
-                Ok(sink) => sink.push(result),
-                Err(_) => false,
-            };
-
-            if let Ok(mut pool) = self.pool.lock()
-                && pool.len() < 2
-            {
-                pool.push(source);
+            let (src_px, _) = src_row.as_chunks::<4>();
+            let (dst_px, _) = dst_row.as_chunks_mut::<4>();
+            for (out_px, &sx) in dst_px.iter_mut().zip(&x_map[..dst_w as usize]) {
+                *out_px = src_px[sx];
             }
-
-            return pushed;
-        };
-
-        match self.inner.lock() {
-            Ok(sink) => sink.push(frame),
-            Err(_) => false,
         }
     }
 }
@@ -229,23 +306,8 @@ pub fn resample_bgra(src_w: u32, src_h: u32, src: &[u8], dst_w: u32, dst_h: u32,
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return;
     }
-
-    let src_stride = src_w as usize * 4;
-    let dst_stride = dst_w as usize * 4;
-    if src.len() < src_stride * src_h as usize || dst.len() < dst_stride * dst_h as usize {
-        return;
-    }
-
-    for y in 0..dst_h as usize {
-        let sy = y * src_h as usize / dst_h as usize;
-        let src_row = &src[sy * src_stride..sy * src_stride + src_stride];
-        let dst_row = &mut dst[y * dst_stride..(y + 1) * dst_stride];
-
-        for x in 0..dst_w as usize {
-            let sx = x * src_w as usize / dst_w as usize;
-            dst_row[x * 4..x * 4 + 4].copy_from_slice(&src_row[sx * 4..sx * 4 + 4]);
-        }
-    }
+    let x_map = build_x_map(src_w, dst_w);
+    resample_bgra_with_x_map(src_w, src_h, src, dst_w, dst_h, dst, &x_map);
 }
 
 /// Backend nativo da plataforma atual.
@@ -356,5 +418,33 @@ mod tests {
             dst.iter().all(|byte| *byte == 7),
             "buffer inválido não pode ser tocado"
         );
+    }
+
+    #[test]
+    fn resample_bgra_matches_nearest_neighbor_upscale_and_downscale() {
+        let src_w = 4u32;
+        let src_h = 3u32;
+        let mut src = vec![0u8; src_w as usize * src_h as usize * 4];
+        let (pixels, _) = src.as_chunks_mut::<4>();
+        for (i, px) in pixels.iter_mut().enumerate() {
+            *px = [(i * 17) as u8, (i * 31) as u8, (i * 53) as u8, 255];
+        }
+
+        for (dst_w, dst_h) in [(6u32, 5u32), (3u32, 2u32), (4u32, 5u32), (4u32, 3u32)] {
+            let mut dst = vec![0u8; dst_w as usize * dst_h as usize * 4];
+            resample_bgra(src_w, src_h, &src, dst_w, dst_h, &mut dst);
+
+            let mut expected = vec![0u8; dst_w as usize * dst_h as usize * 4];
+            for y in 0..dst_h as usize {
+                let sy = y * src_h as usize / dst_h as usize;
+                for x in 0..dst_w as usize {
+                    let sx = x * src_w as usize / dst_w as usize;
+                    let src_idx = (sy * src_w as usize + sx) * 4;
+                    let dst_idx = (y * dst_w as usize + x) * 4;
+                    expected[dst_idx..dst_idx + 4].copy_from_slice(&src[src_idx..src_idx + 4]);
+                }
+            }
+            assert_eq!(dst, expected, "geometria {dst_w}x{dst_h}");
+        }
     }
 }

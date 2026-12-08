@@ -21,6 +21,11 @@ component Card inherits Rectangle {
     clip: true;
 }
 
+component Divider inherits Rectangle {
+    height: 1px;
+    background: Tokens.border-subtle;
+}
+
 component SectionTitle inherits Text {
     color: Tokens.text-primary;
     font-size: 13px;
@@ -45,10 +50,8 @@ component ActionButton inherits Rectangle {
     height: 32px;
     min-width: 68px;
     border-radius: 7px;
-    // Desabilitado continua legível no fundo escuro: 0.45 sumia com o rótulo.
     opacity: root.enabled ? 1.0 : 0.55;
     border-width: root.variant == 1 || root.variant == 2 ? 0px : 1px;
-    // O discreto (variant 3) também tem borda: sem ela parecia texto solto.
     border-color: root.variant == 3 ? Tokens.border-subtle : Tokens.border;
     background: root.variant == 1 ? (ta.has-hover && root.enabled ? Tokens.accent-hover : Tokens.accent)
               : root.variant == 2 ? (ta.has-hover && root.enabled ? Tokens.danger-hover : Tokens.danger)
@@ -150,6 +153,49 @@ component ToggleSwitch inherits Rectangle {
     }
 }
 
+// Linha padronizada de configuração (título + descrição + switch)
+component SettingToggleRow inherits Rectangle {
+    in property <string> title: "";
+    in property <string> description: "";
+    in-out property <bool> checked: false;
+    in property <bool> interactive: true;
+    callback toggled();
+
+    HorizontalLayout {
+        spacing: 12px;
+
+        VerticalLayout {
+            spacing: 2px;
+            horizontal-stretch: 1;
+            alignment: center;
+
+            Text {
+                text: root.title;
+                color: Tokens.text-primary;
+                font-size: 12px;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+
+            if root.description != "" : Text {
+                text: root.description;
+                color: Tokens.text-muted;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            ToggleSwitch {
+                checked <=> root.checked;
+                interactive: root.interactive;
+                toggled => { root.toggled(); }
+            }
+        }
+    }
+}
+
 component TabButton inherits Rectangle {
     in property <string> label: "";
     in property <bool> active: false;
@@ -161,7 +207,7 @@ component TabButton inherits Rectangle {
     border-width: 1px;
     border-color: root.active ? Tokens.border : Tokens.transparent;
 
-    animate background { duration: 120ms; easing: ease-out; }
+    animate background, border-color { duration: 120ms; easing: ease-out; }
 
     HorizontalLayout {
         padding-left: 14px;
@@ -170,10 +216,124 @@ component TabButton inherits Rectangle {
         Text {
             text: root.label;
             color: root.active ? Tokens.text-primary : Tokens.text-secondary;
-            font-size: 13px;
+            font-size: 12px;
             font-weight: root.active ? 600 : 500;
             horizontal-alignment: center;
             vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Sub-aba com badge de resumo ao vivo (ex.: Vídeo · Tela, Áudio · Mic, Codificação · 60 fps)
+component SubTabButton inherits Rectangle {
+    in property <string> label: "";
+    in property <string> badge: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 32px;
+    border-radius: 7px;
+    background: root.active ? Tokens.accent-soft
+              : (ta.has-hover ? Tokens.bg-hover : Tokens.transparent);
+    border-width: 1px;
+    border-color: root.active ? Tokens.accent-border : Tokens.transparent;
+
+    animate background, border-color { duration: 120ms; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: root.active ? Tokens.on-accent : Tokens.text-secondary;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+        }
+
+        if root.badge != "" : VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                height: 18px;
+                border-radius: 5px;
+                background: root.active ? Tokens.bg-app : Tokens.bg-elevated;
+
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+
+                    Text {
+                        text: root.badge;
+                        color: root.active ? Tokens.selected-detail : Tokens.text-muted;
+                        font-size: 10px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Item de navegação lateral na aba Geral e Saída
+component SidebarNavItem inherits Rectangle {
+    in property <string> title: "";
+    in property <string> subtitle: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 48px;
+    border-radius: 8px;
+    background: root.active ? Tokens.accent-soft
+              : (ta.has-hover ? Tokens.bg-hover : Tokens.transparent);
+    border-width: 1px;
+    border-color: root.active ? Tokens.accent-border : Tokens.transparent;
+
+    animate background, border-color { duration: 110ms; easing: ease-out; }
+
+    Rectangle {
+        visible: root.active;
+        x: 4px;
+        y: 10px;
+        width: 3px;
+        height: parent.height - 20px;
+        border-radius: 2px;
+        background: Tokens.accent;
+    }
+
+    VerticalLayout {
+        padding-left: 14px;
+        padding-right: 10px;
+        alignment: center;
+        spacing: 2px;
+
+        Text {
+            text: root.title;
+            color: root.active ? Tokens.on-accent : Tokens.text-primary;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 500;
+            overflow: elide;
+        }
+
+        if root.subtitle != "" : Text {
+            text: root.subtitle;
+            color: root.active ? Tokens.selected-detail : Tokens.text-muted;
+            font-size: 10px;
+            overflow: elide;
         }
     }
 
@@ -414,7 +574,7 @@ component CornerPicker inherits Rectangle {
     }
 }
 
-// Bloco compacto de dispositivo de áudio (encaixado dentro do card de Áudio)
+// Bloco compacto de dispositivo de áudio (clicar na % reseta pra 100%)
 component AudioSourceBox inherits Rectangle {
     in property <string> title: "";
     in property <[string]> devices: [];
@@ -457,24 +617,37 @@ component AudioSourceBox inherits Rectangle {
             }
 
             Rectangle {
-                width: 44px;
+                property <bool> modified: Math.round(root.volume) != 100;
+                width: 48px;
                 height: 22px;
                 border-radius: 5px;
-                background: Tokens.bg-elevated;
+                border-width: 1px;
+                border-color: self.modified && root.interactive ? Tokens.accent-border : Tokens.transparent;
+                background: self.modified && vol-ta.has-hover && root.interactive ? Tokens.bg-hover
+                          : (self.modified ? Tokens.accent-soft : Tokens.bg-elevated);
 
                 Text {
                     text: Math.round(root.volume) + "%";
-                    color: Tokens.text-secondary;
+                    color: parent.modified ? Tokens.on-accent : Tokens.text-secondary;
                     font-size: 11px;
                     font-weight: 600;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
+
+                vol-ta := TouchArea {
+                    enabled: root.interactive && parent.modified;
+                    mouse-cursor: self.enabled ? pointer : default;
+                    clicked => {
+                        root.volume = 100;
+                        root.settings-changed();
+                    }
+                }
             }
         }
 
         ScrollView {
-            height: root.devices.length == 0 ? 28px : Math.min(30px * root.devices.length + 4px, 88px);
+            height: root.devices.length == 0 ? 30px : Math.min(30px * root.devices.length + 4px, 96px);
 
             VerticalLayout {
                 alignment: start;
@@ -756,8 +929,6 @@ export component AppWindow inherits Window {
     default-font-size: 13px;
 
     init => {
-        // Os widgets padrão (LineEdit, Slider, ScrollView) seguem o tema do
-        // sistema; o fundo é fixo escuro, então força o esquema escuro.
         Palette.color-scheme = ColorScheme.dark;
     }
 
@@ -766,6 +937,10 @@ export component AppWindow inherits Window {
 
     // 0 = editor completo de layout, 1 = geral e pasta de saída
     in-out property <int> settings-tab: 0;
+
+    // Navegação interna da tela de configurações (somente UI)
+    private property <int> layout-section: 0;   // 0 = Vídeo, 1 = Áudio, 2 = Codificação
+    private property <int> general-section: 0;  // 0 = Saída, 1 = Ambiente ao gravar, 2 = Controles e sistema
 
     // ---------- layouts de gravação ----------
     in-out property <[MonitorItem]> layouts: [];
@@ -821,6 +996,7 @@ export component AppWindow inherits Window {
     in-out property <bool> hide-desktop-icons-on-record: false;
     in-out property <bool> hide-taskbar-on-record: false;
     in-out property <bool> floating-widget-on-record: false;
+    in-out property <bool> block-notifications-on-record: false;
     in-out property <[DesktopIconItem]> desktop-icon-items: [];
     in-out property <int> desktop-icons-visible-count: 0;
     in-out property <int> desktop-icons-total-count: 0;
@@ -841,6 +1017,7 @@ export component AppWindow inherits Window {
     callback desktop-icons-toggled();
     callback taskbar-hide-toggled();
     callback floating-widget-toggled();
+    callback notifications-block-toggled();
     callback desktop-icon-item-toggled(int);
     callback desktop-icons-refresh-clicked();
     callback desktop-icons-clear-clicked();
@@ -1075,7 +1252,7 @@ export component AppWindow inherits Window {
         if root.page == 1 : VerticalLayout {
             spacing: 12px;
 
-            // Cabeçalho com abas integradas (economiza espaço vertical)
+            // Cabeçalho com voltar, seletor principal de abas e aviso de gravação
             HorizontalLayout {
                 height: 36px;
                 spacing: 12px;
@@ -1083,11 +1260,12 @@ export component AppWindow inherits Window {
                 ActionButton {
                     text: "← Voltar";
                     width: 88px;
+                    height: 36px;
                     clicked => { root.page = 0; }
                 }
 
                 Rectangle {
-                    width: 290px;
+                    width: 296px;
                     height: 36px;
                     border-radius: 9px;
                     background: Tokens.bg-card;
@@ -1118,35 +1296,52 @@ export component AppWindow inherits Window {
                 if root.recording : VerticalLayout {
                     alignment: center;
                     Rectangle {
-                        width: 204px;
                         height: 26px;
                         border-radius: 13px;
                         background: Tokens.danger-soft;
+                        border-width: 1px;
+                        border-color: Tokens.danger;
 
-                        Text {
-                            text: "Gravando — edição bloqueada";
-                            color: Tokens.danger;
-                            font-size: 11px;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 6px;
+                            alignment: center;
+
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: Tokens.danger;
+                                }
+                            }
+
+                            Text {
+                                text: "Gravando — edição bloqueada";
+                                color: Tokens.danger-text;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
                         }
                     }
                 }
             }
 
-            // ========== ABA ÚNICA DE LAYOUT (MASTER-DETAIL) ==========
+            // ========== ABA 0: EDITOR DE LAYOUT (MASTER-DETAIL + SUB-ABAS) ==========
             if root.settings-tab != 1 : HorizontalLayout {
                 vertical-stretch: 1;
                 spacing: 14px;
 
-                // COLUNA ESQUERDA FIXA: Preview ao vivo + Lista de Perfis
+                // COLUNA ESQUERDA FIXA: Preview ao vivo + Perfis salvos
                 VerticalLayout {
-                    width: 278px;
+                    width: 272px;
                     spacing: 12px;
 
                     PreviewPanel {
-                        height: 174px;
+                        height: 168px;
                         preview-image: root.preview-image;
                         preview-active: root.preview-active;
                         preview-loading: root.preview-loading;
@@ -1166,7 +1361,7 @@ export component AppWindow inherits Window {
                                 SectionTitle { text: "Perfis salvos"; }
                                 Rectangle { horizontal-stretch: 1; }
                                 Text {
-                                    text: root.layouts.length + " layout(s)";
+                                    text: root.layouts.length == 1 ? "1 layout" : root.layouts.length + " layouts";
                                     color: Tokens.text-muted;
                                     font-size: 11px;
                                     vertical-alignment: center;
@@ -1226,557 +1421,672 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // COLUNA DIREITA ROLÁVEL: Todas as configurações do layout selecionado
-                ScrollView {
+                // COLUNA DIREITA: Cabeçalho fixo do perfil + Sub-abas (Vídeo / Áudio / Codificação)
+                VerticalLayout {
                     horizontal-stretch: 1;
+                    spacing: 10px;
 
-                    VerticalLayout {
-                        alignment: start;
-                        spacing: 12px;
-                        padding-right: 6px;
+                    // Barra superior do layout: Nome + Sub-abas com resumo ao vivo
+                    Card {
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 10px;
 
-                        // 1. IDENTIFICAÇÃO
-                        Card {
-                            VerticalLayout {
-                                padding: 12px;
-                                spacing: 8px;
+                            HorizontalLayout {
+                                height: 34px;
+                                spacing: 10px;
+
+                                FieldLabel { text: "Nome"; width: 44px; }
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    text <=> root.layout-name;
+                                    placeholder-text: "Ex.: Aula, Gameplay, Reunião…";
+                                    enabled: !root.recording;
+                                    edited(text) => { root.settings-changed(); }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 38px;
+                                border-radius: 8px;
+                                background: Tokens.bg-app;
+                                border-width: 1px;
+                                border-color: Tokens.border-subtle;
 
                                 HorizontalLayout {
-                                    height: 34px;
-                                    spacing: 10px;
+                                    padding: 3px;
+                                    spacing: 4px;
 
-                                    FieldLabel { text: "Nome"; width: 48px; }
-                                    LineEdit {
+                                    SubTabButton {
                                         horizontal-stretch: 1;
-                                        text <=> root.layout-name;
-                                        placeholder-text: "Ex.: Aula, Gameplay, Reunião…";
-                                        enabled: !root.recording;
-                                        edited(text) => { root.settings-changed(); }
+                                        label: "Vídeo";
+                                        badge: root.video-source == 0
+                                            ? (root.overlay-enabled ? "Tela+PiP" : "Tela")
+                                            : (root.video-source == 1
+                                                ? (root.overlay-enabled ? "Jan.+PiP" : "Janela")
+                                                : "Câmera");
+                                        active: root.layout-section == 0;
+                                        clicked => { root.layout-section = 0; }
+                                    }
+
+                                    SubTabButton {
+                                        horizontal-stretch: 1;
+                                        label: "Áudio";
+                                        badge: root.audio-mode == 0 ? "Off"
+                                             : (root.audio-mode == 1 ? "Mic"
+                                             : (root.audio-mode == 2 ? "Sistema" : "Ambos"));
+                                        active: root.layout-section == 1;
+                                        clicked => { root.layout-section = 1; }
+                                    }
+
+                                    SubTabButton {
+                                        horizontal-stretch: 1;
+                                        label: "Codificação";
+                                        badge: root.fps + " fps";
+                                        active: root.layout-section == 2;
+                                        clicked => { root.layout-section = 2; }
                                     }
                                 }
                             }
                         }
+                    }
 
-                        // 2. VÍDEO
-                        Card {
-                            VerticalLayout {
-                                padding: 12px;
-                                spacing: 10px;
+                    // Conteúdo da sub-aba ativa
+                    ScrollView {
+                        vertical-stretch: 1;
 
-                                HorizontalLayout {
-                                    height: 30px;
-                                    spacing: 6px;
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 12px;
+                            padding-right: 6px;
 
-                                    SectionTitle { text: "Vídeo"; }
-                                    Rectangle { width: 8px; }
+                            // ---------- SUB-ABA 0: VÍDEO E PiP ----------
+                            if root.layout-section == 0 : VerticalLayout {
+                                spacing: 12px;
 
-                                    Chip {
-                                        label: "Tela toda";
-                                        active: root.video-source == 0;
-                                        interactive: !root.recording;
-                                        clicked => { root.video-source = 0; root.settings-changed(); }
-                                    }
-                                    Chip {
-                                        label: "Janela";
-                                        active: root.video-source == 1;
-                                        interactive: !root.recording;
-                                        clicked => { root.video-source = 1; root.settings-changed(); }
-                                    }
-                                    Chip {
-                                        label: "Câmera";
-                                        active: root.video-source == 2;
-                                        interactive: !root.recording;
-                                        clicked => { root.video-source = 2; root.settings-changed(); }
-                                    }
-
-                                    Rectangle { horizontal-stretch: 1; }
-
-                                    ActionButton {
-                                        text: "Atualizar";
-                                        height: 30px;
-                                        enabled: !root.recording;
-                                        clicked => { root.refresh-targets-clicked(); }
-                                    }
-                                }
-
-                                Rectangle {
-                                    background: Tokens.bg-app;
-                                    border-radius: 8px;
-                                    border-width: 1px;
-                                    border-color: Tokens.border-subtle;
-                                    height: 112px;
-                                    clip: true;
-
-                                    ScrollView {
-                                        x: 6px;
-                                        y: 6px;
-                                        width: parent.width - 12px;
-                                        height: parent.height - 12px;
-
-                                        VerticalLayout {
-                                            alignment: start;
-                                            spacing: 2px;
-
-                                            if root.video-source == 0 : VerticalLayout {
-                                                alignment: start;
-                                                spacing: 2px;
-
-                                                if root.monitors.length == 0 : Text {
-                                                    text: "Nenhum monitor detectado.";
-                                                    color: Tokens.text-muted;
-                                                    font-size: 12px;
-                                                    height: 32px;
-                                                    horizontal-alignment: center;
-                                                    vertical-alignment: center;
-                                                }
-                                                for monitor[index] in root.monitors : SourceRow {
-                                                    height: 30px;
-                                                    name: monitor.name;
-                                                    details: monitor.details;
-                                                    selected: root.selected-monitor == index;
-                                                    interactive: !root.recording;
-                                                    clicked => { root.selected-monitor = index; root.settings-changed(); }
-                                                }
-                                            }
-
-                                            if root.video-source == 1 : VerticalLayout {
-                                                alignment: start;
-                                                spacing: 2px;
-
-                                                if root.window-items.length == 0 : Text {
-                                                    text: "Nenhuma janela ativa no momento. Janelas minimizadas não são listadas.";
-                                                    color: Tokens.text-muted;
-                                                    font-size: 12px;
-                                                    height: 32px;
-                                                    horizontal-alignment: center;
-                                                    vertical-alignment: center;
-                                                }
-                                                for item[index] in root.window-items : SourceRow {
-                                                    height: 30px;
-                                                    name: item.name;
-                                                    details: item.details;
-                                                    selected: root.selected-window == index;
-                                                    interactive: !root.recording;
-                                                    clicked => { root.selected-window = index; root.settings-changed(); }
-                                                }
-                                            }
-
-                                            if root.video-source == 2 : VerticalLayout {
-                                                alignment: start;
-                                                spacing: 2px;
-
-                                                if root.camera-items.length == 0 : Text {
-                                                    text: "Nenhuma câmera encontrada.";
-                                                    color: Tokens.text-muted;
-                                                    font-size: 12px;
-                                                    height: 32px;
-                                                    horizontal-alignment: center;
-                                                    vertical-alignment: center;
-                                                }
-                                                for item[index] in root.camera-items : SourceRow {
-                                                    height: 30px;
-                                                    name: item.name;
-                                                    details: item.details;
-                                                    selected: root.selected-camera == index;
-                                                    interactive: !root.recording;
-                                                    clicked => { root.selected-camera = index; root.settings-changed(); }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Subseção: Câmera sobreposta (PiP)
-                                Rectangle {
-                                    height: 1px;
-                                    background: Tokens.border-subtle;
-                                }
-
-                                HorizontalLayout {
-                                    spacing: 10px;
-
+                                Card {
                                     VerticalLayout {
-                                        spacing: 2px;
-                                        horizontal-stretch: 1;
+                                        padding: 14px;
+                                        spacing: 10px;
 
-                                        Text {
-                                            text: "Câmera sobreposta (PiP)";
-                                            color: Tokens.text-primary;
-                                            font-size: 12px;
-                                            font-weight: 600;
+                                        HorizontalLayout {
+                                            height: 30px;
+                                            spacing: 6px;
+
+                                            SectionTitle { text: "Fonte principal"; }
+                                            Rectangle { horizontal-stretch: 1; }
+
+                                            ActionButton {
+                                                text: "Atualizar lista";
+                                                height: 28px;
+                                                variant: 3;
+                                                enabled: !root.recording;
+                                                clicked => { root.refresh-targets-clicked(); }
+                                            }
                                         }
-                                        Text {
-                                            text: root.video-source == 2
+
+                                        HorizontalLayout {
+                                            height: 30px;
+                                            spacing: 6px;
+
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Tela toda";
+                                                active: root.video-source == 0;
+                                                interactive: !root.recording;
+                                                clicked => { root.video-source = 0; root.settings-changed(); }
+                                            }
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Janela";
+                                                active: root.video-source == 1;
+                                                interactive: !root.recording;
+                                                clicked => { root.video-source = 1; root.settings-changed(); }
+                                            }
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Câmera";
+                                                active: root.video-source == 2;
+                                                interactive: !root.recording;
+                                                clicked => { root.video-source = 2; root.settings-changed(); }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            background: Tokens.bg-app;
+                                            border-radius: 8px;
+                                            border-width: 1px;
+                                            border-color: Tokens.border-subtle;
+                                            height: 128px;
+                                            clip: true;
+
+                                            ScrollView {
+                                                x: 6px;
+                                                y: 6px;
+                                                width: parent.width - 12px;
+                                                height: parent.height - 12px;
+
+                                                VerticalLayout {
+                                                    alignment: start;
+                                                    spacing: 2px;
+
+                                                    if root.video-source == 0 : VerticalLayout {
+                                                        alignment: start;
+                                                        spacing: 2px;
+
+                                                        if root.monitors.length == 0 : Text {
+                                                            text: "Nenhum monitor detectado.";
+                                                            color: Tokens.text-muted;
+                                                            font-size: 12px;
+                                                            height: 44px;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        for monitor[index] in root.monitors : SourceRow {
+                                                            height: 30px;
+                                                            name: monitor.name;
+                                                            details: monitor.details;
+                                                            selected: root.selected-monitor == index;
+                                                            interactive: !root.recording;
+                                                            clicked => { root.selected-monitor = index; root.settings-changed(); }
+                                                        }
+                                                    }
+
+                                                    if root.video-source == 1 : VerticalLayout {
+                                                        alignment: start;
+                                                        spacing: 2px;
+
+                                                        if root.window-items.length == 0 : Text {
+                                                            text: "Nenhuma janela ativa no momento. Janelas minimizadas não são listadas.";
+                                                            color: Tokens.text-muted;
+                                                            font-size: 12px;
+                                                            height: 44px;
+                                                            wrap: word-wrap;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        for item[index] in root.window-items : SourceRow {
+                                                            height: 30px;
+                                                            name: item.name;
+                                                            details: item.details;
+                                                            selected: root.selected-window == index;
+                                                            interactive: !root.recording;
+                                                            clicked => { root.selected-window = index; root.settings-changed(); }
+                                                        }
+                                                    }
+
+                                                    if root.video-source == 2 : VerticalLayout {
+                                                        alignment: start;
+                                                        spacing: 2px;
+
+                                                        if root.camera-items.length == 0 : Text {
+                                                            text: "Nenhuma câmera encontrada.";
+                                                            color: Tokens.text-muted;
+                                                            font-size: 12px;
+                                                            height: 44px;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        for item[index] in root.camera-items : SourceRow {
+                                                            height: 30px;
+                                                            name: item.name;
+                                                            details: item.details;
+                                                            selected: root.selected-camera == index;
+                                                            interactive: !root.recording;
+                                                            clicked => { root.selected-camera = index; root.settings-changed(); }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Card dedicado à Câmera sobreposta (PiP)
+                                Card {
+                                    VerticalLayout {
+                                        padding: 14px;
+                                        spacing: 12px;
+
+                                        SettingToggleRow {
+                                            title: "Câmera sobreposta (PiP)";
+                                            description: root.video-source == 2
                                                 ? "Disponível apenas ao gravar Tela toda ou Janela."
                                                 : "Mostra sua webcam no canto da tela gravada.";
-                                            color: Tokens.text-muted;
-                                            font-size: 11px;
-                                        }
-                                    }
-
-                                    VerticalLayout {
-                                        alignment: center;
-                                        ToggleSwitch {
                                             checked <=> root.overlay-enabled;
                                             interactive: !root.recording && root.video-source != 2;
                                             toggled => { root.settings-changed(); }
                                         }
-                                    }
-                                }
 
-                                if root.overlay-enabled && root.video-source != 2 : VerticalLayout {
-                                    spacing: 10px;
+                                        if root.overlay-enabled && root.video-source != 2 : VerticalLayout {
+                                            spacing: 12px;
 
-                                    HorizontalLayout {
-                                        spacing: 14px;
-
-                                        VerticalLayout {
-                                            spacing: 4px;
-                                            alignment: center;
-
-                                            Text {
-                                                text: "Canto";
-                                                color: Tokens.text-secondary;
-                                                font-size: 11px;
-                                                horizontal-alignment: center;
-                                            }
-                                            CornerPicker {
-                                                corner <=> root.overlay-corner;
-                                                interactive: !root.recording;
-                                                changed => { root.settings-changed(); }
-                                            }
-                                        }
-
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            alignment: center;
-                                            spacing: 8px;
+                                            Divider {}
 
                                             HorizontalLayout {
-                                                height: 24px;
-                                                spacing: 8px;
+                                                spacing: 16px;
 
-                                                FieldLabel { text: "Tamanho"; width: 58px; }
-                                                Slider {
-                                                    horizontal-stretch: 1;
-                                                    minimum: 5;
-                                                    maximum: 60;
-                                                    step: 1;
-                                                    enabled: !root.recording;
-                                                    value <=> root.overlay-size;
-                                                    changed(value) => { root.settings-changed(); }
+                                                VerticalLayout {
+                                                    spacing: 4px;
+                                                    alignment: center;
+
+                                                    CornerPicker {
+                                                        corner <=> root.overlay-corner;
+                                                        interactive: !root.recording;
+                                                        changed => { root.settings-changed(); }
+                                                    }
+
+                                                    Text {
+                                                        text: root.overlay-corner == 0 ? "Sup. esquerdo"
+                                                            : root.overlay-corner == 1 ? "Sup. direito"
+                                                            : root.overlay-corner == 2 ? "Inf. esquerdo"
+                                                            : "Inf. direito";
+                                                        color: Tokens.text-secondary;
+                                                        font-size: 11px;
+                                                        horizontal-alignment: center;
+                                                    }
                                                 }
-                                                Text {
-                                                    text: Math.round(root.overlay-size) + "%";
-                                                    color: Tokens.text-secondary;
-                                                    font-size: 11px;
-                                                    width: 34px;
-                                                    horizontal-alignment: right;
-                                                    vertical-alignment: center;
+
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    alignment: center;
+                                                    spacing: 10px;
+
+                                                    HorizontalLayout {
+                                                        height: 24px;
+                                                        spacing: 8px;
+
+                                                        FieldLabel { text: "Tamanho"; width: 58px; }
+                                                        Slider {
+                                                            horizontal-stretch: 1;
+                                                            minimum: 5;
+                                                            maximum: 60;
+                                                            step: 1;
+                                                            enabled: !root.recording;
+                                                            value <=> root.overlay-size;
+                                                            changed(value) => { root.settings-changed(); }
+                                                        }
+                                                        Rectangle {
+                                                            width: 42px;
+                                                            height: 22px;
+                                                            border-radius: 5px;
+                                                            background: Tokens.bg-elevated;
+
+                                                            Text {
+                                                                text: Math.round(root.overlay-size) + "%";
+                                                                color: Tokens.text-secondary;
+                                                                font-size: 11px;
+                                                                font-weight: 600;
+                                                                horizontal-alignment: center;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                    }
+
+                                                    HorizontalLayout {
+                                                        height: 24px;
+                                                        spacing: 8px;
+
+                                                        FieldLabel { text: "Margem"; width: 58px; }
+                                                        Slider {
+                                                            horizontal-stretch: 1;
+                                                            minimum: 0;
+                                                            maximum: 15;
+                                                            step: 1;
+                                                            enabled: !root.recording;
+                                                            value <=> root.overlay-margin;
+                                                            changed(value) => { root.settings-changed(); }
+                                                        }
+                                                        Rectangle {
+                                                            width: 42px;
+                                                            height: 22px;
+                                                            border-radius: 5px;
+                                                            background: Tokens.bg-elevated;
+
+                                                            Text {
+                                                                text: Math.round(root.overlay-margin) + "%";
+                                                                color: Tokens.text-secondary;
+                                                                font-size: 11px;
+                                                                font-weight: 600;
+                                                                horizontal-alignment: center;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
-
-                                            HorizontalLayout {
-                                                height: 24px;
-                                                spacing: 8px;
-
-                                                FieldLabel { text: "Margem"; width: 58px; }
-                                                Slider {
-                                                    horizontal-stretch: 1;
-                                                    minimum: 0;
-                                                    maximum: 15;
-                                                    step: 1;
-                                                    enabled: !root.recording;
-                                                    value <=> root.overlay-margin;
-                                                    changed(value) => { root.settings-changed(); }
-                                                }
-                                                Text {
-                                                    text: Math.round(root.overlay-margin) + "%";
-                                                    color: Tokens.text-secondary;
-                                                    font-size: 11px;
-                                                    width: 34px;
-                                                    horizontal-alignment: right;
-                                                    vertical-alignment: center;
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    Rectangle {
-                                        background: Tokens.bg-app;
-                                        border-radius: 8px;
-                                        border-width: 1px;
-                                        border-color: Tokens.border-subtle;
-                                        height: 76px;
-                                        clip: true;
-
-                                        ScrollView {
-                                            x: 6px;
-                                            y: 6px;
-                                            width: parent.width - 12px;
-                                            height: parent.height - 12px;
 
                                             VerticalLayout {
-                                                alignment: start;
-                                                spacing: 2px;
+                                                spacing: 6px;
 
-                                                if root.camera-items.length == 0 : Text {
-                                                    text: "Nenhuma câmera encontrada.";
-                                                    color: Tokens.text-muted;
+                                                Text {
+                                                    text: "Dispositivo da webcam";
+                                                    color: Tokens.text-secondary;
                                                     font-size: 11px;
-                                                    height: 28px;
-                                                    horizontal-alignment: center;
-                                                    vertical-alignment: center;
+                                                    font-weight: 500;
                                                 }
 
-                                                for item[index] in root.camera-items : SourceRow {
-                                                    height: 28px;
-                                                    name: item.name;
-                                                    details: item.details;
-                                                    selected: root.overlay-camera == index;
-                                                    interactive: !root.recording;
-                                                    clicked => { root.overlay-camera = index; root.settings-changed(); }
+                                                Rectangle {
+                                                    background: Tokens.bg-app;
+                                                    border-radius: 8px;
+                                                    border-width: 1px;
+                                                    border-color: Tokens.border-subtle;
+                                                    height: 76px;
+                                                    clip: true;
+
+                                                    ScrollView {
+                                                        x: 6px;
+                                                        y: 6px;
+                                                        width: parent.width - 12px;
+                                                        height: parent.height - 12px;
+
+                                                        VerticalLayout {
+                                                            alignment: start;
+                                                            spacing: 2px;
+
+                                                            if root.camera-items.length == 0 : Text {
+                                                                text: "Nenhuma câmera encontrada.";
+                                                                color: Tokens.text-muted;
+                                                                font-size: 11px;
+                                                                height: 28px;
+                                                                horizontal-alignment: center;
+                                                                vertical-alignment: center;
+                                                            }
+
+                                                            for item[index] in root.camera-items : SourceRow {
+                                                                height: 28px;
+                                                                name: item.name;
+                                                                details: item.details;
+                                                                selected: root.overlay-camera == index;
+                                                                interactive: !root.recording;
+                                                                clicked => { root.overlay-camera = index; root.settings-changed(); }
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        // 3. ÁUDIO
-                        Card {
-                            VerticalLayout {
-                                padding: 12px;
-                                spacing: 10px;
+                            // ---------- SUB-ABA 1: ÁUDIO ----------
+                            if root.layout-section == 1 : VerticalLayout {
+                                spacing: 12px;
 
-                                HorizontalLayout {
-                                    height: 30px;
-                                    spacing: 6px;
+                                Card {
+                                    VerticalLayout {
+                                        padding: 14px;
+                                        spacing: 12px;
 
-                                    SectionTitle { text: "Áudio"; }
-                                    Rectangle { width: 8px; }
+                                        SectionTitle { text: "Captura de áudio"; }
 
-                                    Chip {
-                                        label: "Sem áudio";
-                                        active: root.audio-mode == 0;
-                                        interactive: !root.recording;
-                                        clicked => { root.audio-mode = 0; root.audio-source-changed(); }
-                                    }
-                                    Chip {
-                                        label: "Microfone";
-                                        active: root.audio-mode == 1;
-                                        interactive: !root.recording;
-                                        clicked => { root.audio-mode = 1; root.audio-source-changed(); }
-                                    }
-                                    Chip {
-                                        label: "Sistema";
-                                        active: root.audio-mode == 2;
-                                        interactive: !root.recording;
-                                        clicked => { root.audio-mode = 2; root.audio-source-changed(); }
-                                    }
-                                    Chip {
-                                        label: "Ambos";
-                                        active: root.audio-mode == 3;
-                                        interactive: !root.recording;
-                                        clicked => { root.audio-mode = 3; root.audio-source-changed(); }
-                                    }
-                                    Rectangle { horizontal-stretch: 1; }
-                                }
+                                        HorizontalLayout {
+                                            height: 30px;
+                                            spacing: 6px;
 
-                                if root.audio-mode > 0 : VerticalLayout {
-                                    spacing: 10px;
-
-                                    HorizontalLayout {
-                                        spacing: 10px;
-
-                                        VerticalLayout {
-                                            spacing: 2px;
-                                            horizontal-stretch: 1;
-
-                                            Text {
-                                                text: "Faixas separadas (.m4a)";
-                                                color: Tokens.text-primary;
-                                                font-size: 12px;
-                                                font-weight: 500;
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Sem áudio";
+                                                active: root.audio-mode == 0;
+                                                interactive: !root.recording;
+                                                clicked => { root.audio-mode = 0; root.audio-source-changed(); }
                                             }
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Microfone";
+                                                active: root.audio-mode == 1;
+                                                interactive: !root.recording;
+                                                clicked => { root.audio-mode = 1; root.audio-source-changed(); }
+                                            }
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Sistema";
+                                                active: root.audio-mode == 2;
+                                                interactive: !root.recording;
+                                                clicked => { root.audio-mode = 2; root.audio-source-changed(); }
+                                            }
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Ambos";
+                                                active: root.audio-mode == 3;
+                                                interactive: !root.recording;
+                                                clicked => { root.audio-mode = 3; root.audio-source-changed(); }
+                                            }
+                                        }
+
+                                        if root.audio-mode == 0 : Rectangle {
+                                            height: 60px;
+                                            border-radius: 8px;
+                                            background: Tokens.bg-app;
+                                            border-width: 1px;
+                                            border-color: Tokens.border-subtle;
+
                                             Text {
-                                                text: root.audio-separate
-                                                    ? "Salva pistas isoladas ao lado do vídeo (ótimo para edição)."
-                                                    : "Mixa tudo em uma única faixa dentro do vídeo.";
+                                                text: "Este layout gravará apenas vídeo. Selecione Microfone, Sistema ou Ambos acima para configurar os dispositivos.";
                                                 color: Tokens.text-muted;
                                                 font-size: 11px;
+                                                wrap: word-wrap;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                                width: parent.width - 24px;
+                                                x: 12px;
                                             }
                                         }
 
+                                        if root.audio-mode == 1 || root.audio-mode == 3 : AudioSourceBox {
+                                            title: "Microfone";
+                                            devices: root.mic-devices;
+                                            selected <=> root.mic-selected;
+                                            volume <=> root.mic-volume;
+                                            interactive: !root.recording;
+                                            settings-changed => { root.settings-changed(); }
+                                        }
+
+                                        if root.audio-mode == 2 || root.audio-mode == 3 : AudioSourceBox {
+                                            title: "Sistema";
+                                            devices: root.sys-devices;
+                                            selected <=> root.sys-selected;
+                                            volume <=> root.sys-volume;
+                                            interactive: !root.recording;
+                                            settings-changed => { root.settings-changed(); }
+                                        }
+
+                                        if root.audio-mode > 0 : Text {
+                                            text: "Dica: clique no valor de volume em destaque para voltar rapidamente a 100%.";
+                                            color: Tokens.text-faint;
+                                            font-size: 10px;
+                                        }
+                                    }
+                                }
+
+                                if root.audio-mode > 0 : Card {
+                                    VerticalLayout {
+                                        padding: 14px;
+                                        spacing: 12px;
+
+                                        SectionTitle { text: "Mixagem e sincronia"; }
+
+                                        SettingToggleRow {
+                                            title: "Faixas separadas (.m4a)";
+                                            description: root.audio-separate
+                                                ? "Salva pistas isoladas ao lado do vídeo (ótimo para edição)."
+                                                : "Mixa tudo em uma única faixa dentro do vídeo.";
+                                            checked <=> root.audio-separate;
+                                            interactive: !root.recording;
+                                            toggled => { root.settings-changed(); }
+                                        }
+
+                                        Divider {}
+
                                         VerticalLayout {
-                                            alignment: center;
-                                            ToggleSwitch {
-                                                checked <=> root.audio-separate;
-                                                interactive: !root.recording;
-                                                toggled => { root.settings-changed(); }
+                                            spacing: 6px;
+
+                                            HorizontalLayout {
+                                                height: 24px;
+                                                spacing: 8px;
+
+                                                Text {
+                                                    text: "Atraso / avanço";
+                                                    color: Tokens.text-primary;
+                                                    font-size: 12px;
+                                                    font-weight: 500;
+                                                    vertical-alignment: center;
+                                                    horizontal-stretch: 1;
+                                                }
+
+                                                if Math.round(root.audio-offset-ms) != 0 && !root.recording : ActionButton {
+                                                    text: "Zerar";
+                                                    variant: 3;
+                                                    min-width: 52px;
+                                                    height: 22px;
+                                                    clicked => {
+                                                        root.audio-offset-ms = 0;
+                                                        root.settings-changed();
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    width: 64px;
+                                                    height: 22px;
+                                                    border-radius: 5px;
+                                                    background: Math.round(root.audio-offset-ms) != 0 ? Tokens.accent-soft : Tokens.bg-elevated;
+
+                                                    Text {
+                                                        text: (Math.round(root.audio-offset-ms) > 0 ? "+" : "")
+                                                            + Math.round(root.audio-offset-ms) + " ms";
+                                                        color: Math.round(root.audio-offset-ms) != 0 ? Tokens.on-accent : Tokens.text-secondary;
+                                                        font-size: 11px;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+
+                                            Slider {
+                                                minimum: -500;
+                                                maximum: 500;
+                                                step: 10;
+                                                enabled: !root.recording;
+                                                value <=> root.audio-offset-ms;
+                                                changed(value) => { root.settings-changed(); }
                                             }
                                         }
                                     }
+                                }
+                            }
 
-                                    HorizontalLayout {
-                                        height: 24px;
-                                        spacing: 8px;
+                            // ---------- SUB-ABA 2: CODIFICAÇÃO ----------
+                            if root.layout-section == 2 : VerticalLayout {
+                                spacing: 12px;
 
-                                        Text {
-                                            text: "Sincronia";
-                                            color: Tokens.text-primary;
-                                            font-size: 12px;
-                                            font-weight: 500;
-                                            width: 72px;
-                                            vertical-alignment: center;
+                                Card {
+                                    VerticalLayout {
+                                        padding: 14px;
+                                        spacing: 12px;
+
+                                        SectionTitle { text: "Qualidade e formato"; }
+
+                                        HorizontalLayout {
+                                            height: 30px;
+                                            spacing: 8px;
+
+                                            FieldLabel { text: "FPS"; width: 64px; }
+                                            Chip {
+                                                label: "30 fps";
+                                                active: root.fps == 30;
+                                                interactive: !root.recording;
+                                                clicked => { root.fps = 30; root.settings-changed(); }
+                                            }
+                                            Chip {
+                                                label: "60 fps";
+                                                active: root.fps == 60;
+                                                interactive: !root.recording;
+                                                clicked => { root.fps = 60; root.settings-changed(); }
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
                                         }
 
-                                        Slider {
-                                            horizontal-stretch: 1;
-                                            minimum: -500;
-                                            maximum: 500;
-                                            step: 10;
-                                            enabled: !root.recording;
-                                            value <=> root.audio-offset-ms;
-                                            changed(value) => { root.settings-changed(); }
+                                        HorizontalLayout {
+                                            height: 30px;
+                                            spacing: 8px;
+
+                                            FieldLabel { text: "Formato"; width: 64px; }
+                                            Chip {
+                                                label: "MKV";
+                                                active: root.container == 0;
+                                                interactive: !root.recording;
+                                                clicked => { root.container = 0; root.settings-changed(); }
+                                            }
+                                            Chip {
+                                                label: "MP4";
+                                                active: root.container == 1;
+                                                interactive: !root.recording;
+                                                clicked => { root.container = 1; root.settings-changed(); }
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                        }
+
+                                        HorizontalLayout {
+                                            height: 30px;
+                                            spacing: 8px;
+
+                                            FieldLabel { text: "Codec"; width: 64px; }
+                                            Chip {
+                                                label: "H.264";
+                                                active: root.codec == 0;
+                                                interactive: !root.recording;
+                                                clicked => { root.codec = 0; root.settings-changed(); }
+                                            }
+                                            Chip {
+                                                label: "H.265";
+                                                active: root.codec == 1;
+                                                interactive: !root.recording;
+                                                clicked => { root.codec = 1; root.settings-changed(); }
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
                                         }
 
                                         Rectangle {
-                                            width: 60px;
-                                            height: 24px;
-                                            border-radius: 4px;
-                                            background: Tokens.bg-elevated;
+                                            border-radius: 7px;
+                                            background: Tokens.bg-app;
+                                            border-width: 1px;
+                                            border-color: Tokens.border-subtle;
 
-                                            Text {
-                                                text: (Math.round(root.audio-offset-ms) > 0 ? "+" : "")
-                                                    + Math.round(root.audio-offset-ms) + " ms";
-                                                color: Tokens.text-secondary;
-                                                font-size: 11px;
-                                                font-weight: 600;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
+                                            VerticalLayout {
+                                                padding: 10px;
+                                                spacing: 3px;
+
+                                                Text {
+                                                    text: (root.container == 0
+                                                        ? "MKV: mais resistente se o PC travar durante a gravação."
+                                                        : "MP4: compatível direto com editores e envio rápido.")
+                                                        + "  ·  "
+                                                        + (root.codec == 0
+                                                            ? "H.264: máxima compatibilidade."
+                                                            : "H.265: arquivos menores.");
+                                                    color: Tokens.text-muted;
+                                                    font-size: 11px;
+                                                    wrap: word-wrap;
+                                                }
                                             }
                                         }
                                     }
-
-                                    if root.audio-mode == 1 || root.audio-mode == 3 : AudioSourceBox {
-                                        title: "Microfone";
-                                        devices: root.mic-devices;
-                                        selected <=> root.mic-selected;
-                                        volume <=> root.mic-volume;
-                                        interactive: !root.recording;
-                                        settings-changed => { root.settings-changed(); }
-                                    }
-
-                                    if root.audio-mode == 2 || root.audio-mode == 3 : AudioSourceBox {
-                                        title: "Sistema";
-                                        devices: root.sys-devices;
-                                        selected <=> root.sys-selected;
-                                        volume <=> root.sys-volume;
-                                        interactive: !root.recording;
-                                        settings-changed => { root.settings-changed(); }
-                                    }
-                                }
-                            }
-                        }
-
-                        // 4. CODIFICAÇÃO
-                        Card {
-                            VerticalLayout {
-                                padding: 12px;
-                                spacing: 10px;
-
-                                SectionTitle { text: "Codificação"; }
-
-                                HorizontalLayout {
-                                    height: 30px;
-                                    spacing: 6px;
-
-                                    FieldLabel { text: "FPS"; width: 52px; }
-                                    Chip {
-                                        label: "30 fps";
-                                        active: root.fps == 30;
-                                        interactive: !root.recording;
-                                        clicked => { root.fps = 30; root.settings-changed(); }
-                                    }
-                                    Chip {
-                                        label: "60 fps";
-                                        active: root.fps == 60;
-                                        interactive: !root.recording;
-                                        clicked => { root.fps = 60; root.settings-changed(); }
-                                    }
-
-                                    Rectangle { width: 12px; }
-
-                                    FieldLabel { text: "Formato"; width: 54px; }
-                                    Chip {
-                                        label: "MKV";
-                                        active: root.container == 0;
-                                        interactive: !root.recording;
-                                        clicked => { root.container = 0; root.settings-changed(); }
-                                    }
-                                    Chip {
-                                        label: "MP4";
-                                        active: root.container == 1;
-                                        interactive: !root.recording;
-                                        clicked => { root.container = 1; root.settings-changed(); }
-                                    }
-
-                                    Rectangle { horizontal-stretch: 1; }
                                 }
 
-                                HorizontalLayout {
-                                    height: 30px;
-                                    spacing: 6px;
-
-                                    FieldLabel { text: "Codec"; width: 52px; }
-                                    Chip {
-                                        label: "H.264";
-                                        active: root.codec == 0;
-                                        interactive: !root.recording;
-                                        clicked => { root.codec = 0; root.settings-changed(); }
-                                    }
-                                    Chip {
-                                        label: "H.265";
-                                        active: root.codec == 1;
-                                        interactive: !root.recording;
-                                        clicked => { root.codec = 1; root.settings-changed(); }
-                                    }
-
-                                    Rectangle { horizontal-stretch: 1; }
-                                }
-
-                                Rectangle {
-                                    height: 1px;
-                                    background: Tokens.border-subtle;
-                                }
-
-                                HorizontalLayout {
-                                    spacing: 10px;
-
+                                Card {
                                     VerticalLayout {
-                                        spacing: 2px;
-                                        horizontal-stretch: 1;
+                                        padding: 14px;
+                                        spacing: 10px;
 
-                                        Text {
-                                            text: "Descartar quadros atrasados";
-                                            color: Tokens.text-primary;
-                                            font-size: 12px;
-                                            font-weight: 500;
-                                        }
-                                        Text {
-                                            text: root.dropped-frames > 0
-                                                ? "Mantém áudio e vídeo sincronizados (descartados: " + root.dropped-frames + ")."
-                                                : "Evita dessincronização se o PC sobrecarregar.";
-                                            color: Tokens.text-muted;
-                                            font-size: 11px;
-                                        }
-                                    }
+                                        SectionTitle { text: "Estabilidade"; }
 
-                                    VerticalLayout {
-                                        alignment: center;
-                                        ToggleSwitch {
+                                        SettingToggleRow {
+                                            title: "Descartar quadros atrasados";
+                                            description: root.dropped-frames > 0
+                                                ? "Mantém áudio e vídeo sincronizados (descartados na sessão: " + root.dropped-frames + ")."
+                                                : "Evita dessincronização entre áudio e vídeo se o PC sobrecarregar.";
                                             checked <=> root.drop-frames;
                                             interactive: !root.recording;
                                             toggled => { root.settings-changed(); }
@@ -1789,367 +2099,446 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // ========== ABA GERAL E SAÍDA (GLOBAL) ==========
-            if root.settings-tab == 1 : ScrollView {
+            // ========== ABA 1: GERAL E SAÍDA (NAVEGAÇÃO LATERAL + PAINEL FOCADO) ==========
+            if root.settings-tab == 1 : HorizontalLayout {
                 vertical-stretch: 1;
+                spacing: 14px;
 
-                VerticalLayout {
-                    alignment: start;
-                    spacing: 12px;
-                    padding-right: 6px;
+                // Menu lateral de categorias globais
+                Card {
+                    width: 224px;
 
-                    Card {
-                        VerticalLayout {
-                            padding: 16px;
-                            spacing: 10px;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        alignment: start;
 
-                            SectionTitle { text: "Pasta de saída (comum a todos os layouts)"; }
+                        property <int> env-active-count:
+                            (root.hide-desktop-icons-on-record ? 1 : 0)
+                            + (root.hide-taskbar-on-record ? 1 : 0)
+                            + (root.block-notifications-on-record ? 1 : 0);
 
-                            HorizontalLayout {
-                                height: 34px;
-                                spacing: 8px;
+                        SidebarNavItem {
+                            title: "Saída e arquivos";
+                            subtitle: root.output-dir != "" ? "Pasta personalizada" : "Pasta padrão";
+                            active: root.general-section == 0;
+                            clicked => { root.general-section = 0; }
+                        }
 
-                                LineEdit {
-                                    horizontal-stretch: 1;
-                                    text <=> root.output-dir;
-                                    placeholder-text: "Videos\\DeskRec";
-                                    enabled: !root.recording;
-                                    edited(text) => { root.settings-changed(); }
-                                }
+                        SidebarNavItem {
+                            title: "Ambiente ao gravar";
+                            subtitle: parent.env-active-count == 0 ? "Nenhuma regra ativa"
+                                    : (parent.env-active-count == 1 ? "1 regra ativa"
+                                    : parent.env-active-count + " regras ativas");
+                            active: root.general-section == 1;
+                            clicked => { root.general-section = 1; }
+                        }
 
-                                ActionButton {
-                                    text: "Escolher pasta…";
-                                    height: 34px;
-                                    enabled: !root.recording;
-                                    clicked => { root.browse-clicked(); }
-                                }
-                            }
-
-                            Text {
-                                text: "Os arquivos recebem data e sequência no nome automaticamente para nunca sobrescrever.";
-                                color: Tokens.text-muted;
-                                font-size: 11px;
-                                wrap: word-wrap;
-                            }
+                        SidebarNavItem {
+                            title: "Controles e sistema";
+                            subtitle: root.floating-widget-on-record ? "Widget flutuante ativo" : "Bandeja e diagnóstico";
+                            active: root.general-section == 2;
+                            clicked => { root.general-section = 2; }
                         }
                     }
+                }
 
-                    Card {
-                        VerticalLayout {
-                            padding: 16px;
-                            spacing: 10px;
+                // Painel de conteúdo da categoria selecionada
+                ScrollView {
+                    horizontal-stretch: 1;
 
-                            SectionTitle { text: "Área de trabalho"; }
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: 12px;
+                        padding-right: 6px;
 
-                            HorizontalLayout {
-                                height: 26px;
-                                spacing: 10px;
+                        // ---------- CATEGORIA 0: SAÍDA E ARQUIVOS ----------
+                        if root.general-section == 0 : Card {
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 12px;
 
-                                Text {
-                                    text: "Ocultar ícones da área de trabalho ao gravar";
-                                    color: Tokens.text-primary;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                    horizontal-stretch: 1;
-                                }
-
-                                ToggleSwitch {
-                                    checked <=> root.hide-desktop-icons-on-record;
-                                    interactive: !root.recording;
-                                    toggled => { root.desktop-icons-toggled(); }
-                                }
-                            }
-
-                            Text {
-                                text: "Os ícones só são ocultados ao iniciar a gravação e voltam automaticamente ao parar. O papel de parede não é afetado.";
-                                color: Tokens.text-muted;
-                                font-size: 11px;
-                                wrap: word-wrap;
-                            }
-
-                            if root.hide-desktop-icons-on-record : VerticalLayout {
-                                spacing: 8px;
-
-                                HorizontalLayout {
-                                    height: 28px;
-                                    spacing: 8px;
-
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    SectionTitle { text: "Pasta de saída"; }
                                     Text {
-                                        text: (root.desktop-icons-visible-count > 0
-                                            ? "Ícones que continuarão visíveis (" + root.desktop-icons-visible-count + ")"
-                                            : "Ícones que continuarão visíveis (nenhum — oculta todos)")
-                                            + (root.desktop-icons-search != "" && root.desktop-icons-total-count > 0
-                                                ? " · " + root.desktop-icon-items.length + " de " + root.desktop-icons-total-count
-                                                : "");
-                                        color: Tokens.text-secondary;
+                                        text: "Usada por todos os layouts salvos.";
+                                        color: Tokens.text-muted;
                                         font-size: 11px;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                        overflow: elide;
-                                    }
-
-                                    ActionButton {
-                                        text: "Limpar";
-                                        variant: 3;
-                                        height: 28px;
-                                        enabled: !root.recording && root.desktop-icons-visible-count > 0;
-                                        clicked => { root.desktop-icons-clear-clicked(); }
-                                    }
-
-                                    ActionButton {
-                                        text: "Atualizar";
-                                        height: 28px;
-                                        enabled: !root.recording;
-                                        clicked => { root.desktop-icons-refresh-clicked(); }
                                     }
                                 }
 
                                 HorizontalLayout {
-                                    height: 32px;
+                                    height: 34px;
                                     spacing: 8px;
 
                                     LineEdit {
                                         horizontal-stretch: 1;
-                                        text <=> root.desktop-icons-search;
-                                        placeholder-text: "Pesquisar ícone pelo nome…";
-                                        edited(text) => {
-                                            icons-sv.content-y = 0px;
-                                            root.desktop-icons-search-changed(text);
-                                        }
-                                        key-pressed(event) => {
-                                            if (event.text == Key.Escape && root.desktop-icons-search != "") {
-                                                root.desktop-icons-search = "";
-                                                icons-sv.content-y = 0px;
-                                                root.desktop-icons-search-changed("");
-                                                return accept;
-                                            }
-                                            return reject;
-                                        }
+                                        text <=> root.output-dir;
+                                        placeholder-text: "Videos\\DeskRec";
+                                        enabled: !root.recording;
+                                        edited(text) => { root.settings-changed(); }
                                     }
 
-                                    if root.desktop-icons-search != "" : ActionButton {
-                                        text: "×";
-                                        variant: 3;
-                                        width: 32px;
-                                        height: 32px;
-                                        clicked => {
-                                            root.desktop-icons-search = "";
-                                            icons-sv.content-y = 0px;
-                                            root.desktop-icons-search-changed("");
-                                        }
-                                    }
-
-                                    Rectangle {
-                                        horizontal-stretch: 0;
-                                        height: 32px;
-                                        border-radius: 7px;
-                                        background: Tokens.bg-app;
-                                        border-width: 1px;
-                                        border-color: Tokens.border;
-
-                                        HorizontalLayout {
-                                            padding: 2px;
-                                            spacing: 2px;
-
-                                            ViewModeButton {
-                                                label: "Lista";
-                                                grid: false;
-                                                active: root.desktop-icons-view-mode != 1;
-                                                clicked => {
-                                                    if root.desktop-icons-view-mode != 0 {
-                                                        root.desktop-icons-view-mode = 0;
-                                                        icons-sv.content-y = 0px;
-                                                        root.desktop-icons-view-changed(0);
-                                                    }
-                                                }
-                                            }
-
-                                            ViewModeButton {
-                                                label: "Grade";
-                                                grid: true;
-                                                active: root.desktop-icons-view-mode == 1;
-                                                clicked => {
-                                                    if root.desktop-icons-view-mode != 1 {
-                                                        root.desktop-icons-view-mode = 1;
-                                                        icons-sv.content-y = 0px;
-                                                        root.desktop-icons-view-changed(1);
-                                                    }
-                                                }
-                                            }
-                                        }
+                                    ActionButton {
+                                        text: "Escolher pasta…";
+                                        variant: 1;
+                                        height: 34px;
+                                        enabled: !root.recording;
+                                        clicked => { root.browse-clicked(); }
                                     }
                                 }
 
                                 Rectangle {
-                                    height: 232px;
-                                    border-radius: 8px;
+                                    border-radius: 7px;
+                                    background: Tokens.bg-app;
                                     border-width: 1px;
-                                    border-color: Tokens.border;
-                                    background: Tokens.bg-preview;
-                                    clip: true;
+                                    border-color: Tokens.border-subtle;
 
-                                    icons-sv := ScrollView {
-                                        x: 6px;
-                                        y: 6px;
-                                        width: parent.width - 12px;
-                                        height: parent.height - 12px;
-                                        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                    VerticalLayout {
+                                        padding: 10px;
 
-                                        VerticalLayout {
-                                            alignment: start;
-                                            spacing: 4px;
-                                            padding-right: 16px;
-
-                                            if root.desktop-icons-total-count == 0 : Text {
-                                                text: "Nenhum ícone encontrado na área de trabalho. Clique em Atualizar.";
-                                                color: Tokens.text-muted;
-                                                font-size: 11px;
-                                                wrap: word-wrap;
-                                            }
-
-                                            if root.desktop-icons-total-count > 0 && root.desktop-icon-items.length == 0 : Text {
-                                                text: "Nenhum ícone encontrado para «" + root.desktop-icons-search + "».";
-                                                color: Tokens.text-muted;
-                                                font-size: 11px;
-                                                wrap: word-wrap;
-                                            }
-
-                                            if root.desktop-icons-view-mode != 1 && root.desktop-icon-items.length > 0 : VerticalLayout {
-                                                alignment: start;
-                                                spacing: 4px;
-
-                                                for item[i] in root.desktop-icon-items : DesktopIconListRow {
-                                                    name: item.name;
-                                                    icon-visible: item.visible;
-                                                    interactive: !root.recording;
-                                                    clicked => { root.desktop-icon-item-toggled(i); }
-                                                }
-                                            }
-
-                                            if root.desktop-icons-view-mode == 1 && root.desktop-icon-items.length > 0 : Rectangle {
-                                                property <length> avail-w: Math.max(200px, icons-sv.visible-width - 16px);
-                                                property <length> gap: 8px;
-                                                property <int> cols: Math.max(2, Math.floor((self.avail-w + self.gap) / (176px + self.gap)));
-                                                property <length> cell-w: (self.avail-w - self.gap * (self.cols - 1)) / self.cols;
-                                                property <length> cell-h: 68px;
-                                                property <int> rows: Math.floor((root.desktop-icon-items.length + self.cols - 1) / self.cols);
-
-                                                width: self.avail-w;
-                                                height: self.rows * self.cell-h + Math.max(0, self.rows - 1) * self.gap;
-
-                                                for item[i] in root.desktop-icon-items : DesktopIconGridTile {
-                                                    x: Math.mod(i, parent.cols) * (parent.cell-w + parent.gap);
-                                                    y: Math.floor(i / parent.cols) * (parent.cell-h + parent.gap);
-                                                    width: parent.cell-w;
-                                                    height: parent.cell-h;
-                                                    name: item.name;
-                                                    icon-visible: item.visible;
-                                                    interactive: !root.recording;
-                                                    clicked => { root.desktop-icon-item-toggled(i); }
-                                                }
-                                            }
+                                        Text {
+                                            text: "Os arquivos recebem data e sequência no nome automaticamente para nunca sobrescrever gravações anteriores.";
+                                            color: Tokens.text-muted;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
                                         }
                                     }
                                 }
                             }
+                        }
 
-                            Rectangle {
-                                height: 1px;
-                                background: Tokens.border-subtle;
-                            }
+                        // ---------- CATEGORIA 1: AMBIENTE AO GRAVAR ----------
+                        if root.general-section == 1 : VerticalLayout {
+                            spacing: 12px;
 
-                            HorizontalLayout {
-                                height: 26px;
-                                spacing: 10px;
+                            Card {
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 12px;
 
-                                Text {
-                                    text: "Ocultar barra de tarefas ao gravar";
-                                    color: Tokens.text-primary;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                    horizontal-stretch: 1;
+                                    SectionTitle { text: "Privacidade e foco na tela"; }
+
+                                    SettingToggleRow {
+                                        title: "Ocultar ícones da área de trabalho ao gravar";
+                                        description: "Os ícones somem ao iniciar e voltam automaticamente ao parar. O papel de parede não muda.";
+                                        checked <=> root.hide-desktop-icons-on-record;
+                                        interactive: !root.recording;
+                                        toggled => { root.desktop-icons-toggled(); }
+                                    }
+
+                                    if root.hide-desktop-icons-on-record : Rectangle {
+                                        border-radius: 8px;
+                                        background: Tokens.bg-app;
+                                        border-width: 1px;
+                                        border-color: Tokens.border-subtle;
+
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 8px;
+
+                                            HorizontalLayout {
+                                                height: 28px;
+                                                spacing: 6px;
+
+                                                Text {
+                                                    text: (root.desktop-icons-visible-count > 0
+                                                        ? "Exceções visíveis (" + root.desktop-icons-visible-count + ")"
+                                                        : "Exceções visíveis (nenhuma — oculta todos)")
+                                                        + (root.desktop-icons-search != "" && root.desktop-icons-total-count > 0
+                                                            ? " · " + root.desktop-icon-items.length + "/" + root.desktop-icons-total-count
+                                                            : "");
+                                                    color: Tokens.text-secondary;
+                                                    font-size: 11px;
+                                                    font-weight: 500;
+                                                    vertical-alignment: center;
+                                                    horizontal-stretch: 1;
+                                                    overflow: elide;
+                                                }
+
+                                                ActionButton {
+                                                    text: "Limpar";
+                                                    variant: 3;
+                                                    height: 26px;
+                                                    enabled: !root.recording && root.desktop-icons-visible-count > 0;
+                                                    clicked => { root.desktop-icons-clear-clicked(); }
+                                                }
+
+                                                ActionButton {
+                                                    text: "Atualizar";
+                                                    height: 26px;
+                                                    enabled: !root.recording;
+                                                    clicked => { root.desktop-icons-refresh-clicked(); }
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                height: 32px;
+                                                spacing: 6px;
+
+                                                LineEdit {
+                                                    horizontal-stretch: 1;
+                                                    text <=> root.desktop-icons-search;
+                                                    placeholder-text: "Pesquisar ícone pelo nome…";
+                                                    edited(text) => {
+                                                        icons-sv.content-y = 0px;
+                                                        root.desktop-icons-search-changed(text);
+                                                    }
+                                                    key-pressed(event) => {
+                                                        if (event.text == Key.Escape && root.desktop-icons-search != "") {
+                                                            root.desktop-icons-search = "";
+                                                            icons-sv.content-y = 0px;
+                                                            root.desktop-icons-search-changed("");
+                                                            return accept;
+                                                        }
+                                                        return reject;
+                                                    }
+                                                }
+
+                                                if root.desktop-icons-search != "" : ActionButton {
+                                                    text: "×";
+                                                    variant: 3;
+                                                    width: 32px;
+                                                    height: 32px;
+                                                    clicked => {
+                                                        root.desktop-icons-search = "";
+                                                        icons-sv.content-y = 0px;
+                                                        root.desktop-icons-search-changed("");
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    horizontal-stretch: 0;
+                                                    height: 32px;
+                                                    border-radius: 7px;
+                                                    background: Tokens.bg-card;
+                                                    border-width: 1px;
+                                                    border-color: Tokens.border;
+
+                                                    HorizontalLayout {
+                                                        padding: 2px;
+                                                        spacing: 2px;
+
+                                                        ViewModeButton {
+                                                            label: "Lista";
+                                                            grid: false;
+                                                            active: root.desktop-icons-view-mode != 1;
+                                                            clicked => {
+                                                                if root.desktop-icons-view-mode != 0 {
+                                                                    root.desktop-icons-view-mode = 0;
+                                                                    icons-sv.content-y = 0px;
+                                                                    root.desktop-icons-view-changed(0);
+                                                                }
+                                                            }
+                                                        }
+
+                                                        ViewModeButton {
+                                                            label: "Grade";
+                                                            grid: true;
+                                                            active: root.desktop-icons-view-mode == 1;
+                                                            clicked => {
+                                                                if root.desktop-icons-view-mode != 1 {
+                                                                    root.desktop-icons-view-mode = 1;
+                                                                    icons-sv.content-y = 0px;
+                                                                    root.desktop-icons-view-changed(1);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                height: 210px;
+                                                border-radius: 7px;
+                                                border-width: 1px;
+                                                border-color: Tokens.border;
+                                                background: Tokens.bg-preview;
+                                                clip: true;
+
+                                                icons-sv := ScrollView {
+                                                    x: 6px;
+                                                    y: 6px;
+                                                    width: parent.width - 12px;
+                                                    height: parent.height - 12px;
+                                                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                                                    VerticalLayout {
+                                                        alignment: start;
+                                                        spacing: 4px;
+                                                        padding-right: 16px;
+
+                                                        if root.desktop-icons-total-count == 0 : Text {
+                                                            text: "Nenhum ícone encontrado na área de trabalho. Clique em Atualizar.";
+                                                            color: Tokens.text-muted;
+                                                            font-size: 11px;
+                                                            height: 44px;
+                                                            wrap: word-wrap;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+
+                                                        if root.desktop-icons-total-count > 0 && root.desktop-icon-items.length == 0 : Text {
+                                                            text: "Nenhum ícone encontrado para «" + root.desktop-icons-search + "».";
+                                                            color: Tokens.text-muted;
+                                                            font-size: 11px;
+                                                            height: 44px;
+                                                            wrap: word-wrap;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+
+                                                        if root.desktop-icons-view-mode != 1 && root.desktop-icon-items.length > 0 : VerticalLayout {
+                                                            alignment: start;
+                                                            spacing: 4px;
+
+                                                            for item[i] in root.desktop-icon-items : DesktopIconListRow {
+                                                                name: item.name;
+                                                                icon-visible: item.visible;
+                                                                interactive: !root.recording;
+                                                                clicked => { root.desktop-icon-item-toggled(i); }
+                                                            }
+                                                        }
+
+                                                        if root.desktop-icons-view-mode == 1 && root.desktop-icon-items.length > 0 : Rectangle {
+                                                            property <length> avail-w: Math.max(200px, icons-sv.visible-width - 16px);
+                                                            property <length> gap: 8px;
+                                                            property <int> cols: Math.max(2, Math.floor((self.avail-w + self.gap) / (156px + self.gap)));
+                                                            property <length> cell-w: (self.avail-w - self.gap * (self.cols - 1)) / self.cols;
+                                                            property <length> cell-h: 64px;
+                                                            property <int> rows: Math.floor((root.desktop-icon-items.length + self.cols - 1) / self.cols);
+
+                                                            width: self.avail-w;
+                                                            height: self.rows * self.cell-h + Math.max(0, self.rows - 1) * self.gap;
+
+                                                            for item[i] in root.desktop-icon-items : DesktopIconGridTile {
+                                                                x: Math.mod(i, parent.cols) * (parent.cell-w + parent.gap);
+                                                                y: Math.floor(i / parent.cols) * (parent.cell-h + parent.gap);
+                                                                width: parent.cell-w;
+                                                                height: parent.cell-h;
+                                                                name: item.name;
+                                                                icon-visible: item.visible;
+                                                                interactive: !root.recording;
+                                                                clicked => { root.desktop-icon-item-toggled(i); }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Divider {}
+
+                                    SettingToggleRow {
+                                        title: "Ocultar barra de tarefas ao gravar";
+                                        description: "Oculta a barra de tarefas em todos os monitores ao iniciar e restaura ao parar.";
+                                        checked <=> root.hide-taskbar-on-record;
+                                        interactive: !root.recording;
+                                        toggled => { root.taskbar-hide-toggled(); }
+                                    }
+
+                                    Divider {}
+
+                                    SettingToggleRow {
+                                        title: "Bloquear notificações ao gravar";
+                                        description: "Ativa o Não Perturbe do Windows durante a gravação e restaura ao parar.";
+                                        checked <=> root.block-notifications-on-record;
+                                        interactive: !root.recording;
+                                        toggled => { root.notifications-block-toggled(); }
+                                    }
                                 }
-
-                                ToggleSwitch {
-                                    checked <=> root.hide-taskbar-on-record;
-                                    interactive: !root.recording;
-                                    toggled => { root.taskbar-hide-toggled(); }
-                                }
-                            }
-
-                            Text {
-                                text: "Oculta a barra de tarefas em todos os monitores ao iniciar a gravação e restaura automaticamente ao parar.";
-                                color: Tokens.text-muted;
-                                font-size: 11px;
-                                wrap: word-wrap;
                             }
                         }
-                    }
 
-                    Card {
-                        VerticalLayout {
-                            padding: 16px;
-                            spacing: 10px;
+                        // ---------- CATEGORIA 2: CONTROLES E SISTEMA ----------
+                        if root.general-section == 2 : VerticalLayout {
+                            spacing: 12px;
 
-                            SectionTitle { text: "Controles durante a gravação"; }
+                            Card {
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 12px;
 
-                            HorizontalLayout {
-                                height: 26px;
-                                spacing: 10px;
+                                    SectionTitle { text: "Controles durante a gravação"; }
 
-                                Text {
-                                    text: "Exibir widget flutuante ao gravar";
-                                    color: Tokens.text-primary;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                    horizontal-stretch: 1;
+                                    SettingToggleRow {
+                                        title: "Exibir widget flutuante ao gravar";
+                                        description: "Mostra uma barra compacta sempre visível para trocar de layout e encerrar a gravação. O widget não aparece no vídeo final.";
+                                        checked <=> root.floating-widget-on-record;
+                                        interactive: true;
+                                        toggled => { root.floating-widget-toggled(); }
+                                    }
+
+                                    Divider {}
+
+                                    Text {
+                                        text: "Bandeja do sistema (Systray): ao fechar a janela, o DeskRec continua em segundo plano para você trocar de layout, iniciar ou parar a gravação rapidamente.";
+                                        color: Tokens.text-muted;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
                                 }
+                            }
 
-                                ToggleSwitch {
-                                    checked <=> root.floating-widget-on-record;
-                                    interactive: true;
-                                    toggled => { root.floating-widget-toggled(); }
+                            Card {
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 10px;
+
+                                    SectionTitle { text: "Diagnóstico do sistema"; }
+
+                                    HorizontalLayout {
+                                        height: 24px;
+                                        spacing: 8px;
+
+                                        Text {
+                                            text: "Backend ativo";
+                                            color: Tokens.text-secondary;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+
+                                        Rectangle {
+                                            height: 22px;
+                                            border-radius: 6px;
+                                            background: Tokens.bg-elevated;
+
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                Text {
+                                                    text: root.backend-text;
+                                                    color: Tokens.text-primary;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Divider {}
+
+                                    VerticalLayout {
+                                        spacing: 3px;
+
+                                        Text {
+                                            text: "Último status";
+                                            color: Tokens.text-secondary;
+                                            font-size: 11px;
+                                            font-weight: 500;
+                                        }
+                                        Text {
+                                            text: root.status-text;
+                                            color: Tokens.text-muted;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
                                 }
-                            }
-
-                            Text {
-                                text: "Mostra uma barra compacta sempre visível para trocar de layout e encerrar a gravação. O widget é excluído da filmagem final.";
-                                color: Tokens.text-muted;
-                                font-size: 11px;
-                                wrap: word-wrap;
-                            }
-
-                            Rectangle {
-                                height: 1px;
-                                background: Tokens.border-subtle;
-                            }
-
-                            Text {
-                                text: "Ao fechar a janela, o DeskRec permanece na bandeja do sistema (Systray), onde também é possível trocar de layout, parar a gravação ou sair.";
-                                color: Tokens.text-muted;
-                                font-size: 11px;
-                                wrap: word-wrap;
-                            }
-                        }
-                    }
-
-                    Card {
-                        VerticalLayout {
-                            padding: 16px;
-                            spacing: 6px;
-
-                            SectionTitle { text: "Diagnóstico do sistema"; }
-
-                            Text {
-                                text: "Backend ativo: " + root.backend-text;
-                                color: Tokens.text-secondary;
-                                font-size: 12px;
-                            }
-                            Text {
-                                text: "Status atual: " + root.status-text;
-                                color: Tokens.text-muted;
-                                font-size: 11px;
-                                wrap: word-wrap;
                             }
                         }
                     }
