@@ -11,6 +11,7 @@
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,177 @@ use super::{Container, EncoderSummary, FrameView, VideoCodec, VideoSpec};
 /// fechamento do contêiner, inclusive em gravações de vários GB.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const STDIN_BUFFER: usize = 1 << 20; // 1 MiB
+/// Dimensões mínimas aceitas de forma confiável por encoders de hardware.
+const MIN_HW_WIDTH: u32 = 1280;
+const MIN_HW_HEIGHT: u32 = 720;
+/// Limite de tempo de inicialização na sondagem: acima disso, o encoder de
+/// hardware descarta frames iniciais (comum em GPUs híbridas de notebook).
+const MAX_HW_PROBE_LATENCY: Duration = Duration::from_millis(450);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HardwareEncoder {
+    Nvenc,
+    Qsv,
+    Amf,
+    Software,
+}
+
+static H264_ENCODER: OnceLock<HardwareEncoder> = OnceLock::new();
+static H265_ENCODER: OnceLock<HardwareEncoder> = OnceLock::new();
+
+fn encoder_name(codec: VideoCodec, backend: HardwareEncoder) -> &'static str {
+    match (backend, codec) {
+        (HardwareEncoder::Nvenc, VideoCodec::H264) => "h264_nvenc",
+        (HardwareEncoder::Nvenc, VideoCodec::H265) => "hevc_nvenc",
+        (HardwareEncoder::Qsv, VideoCodec::H264) => "h264_qsv",
+        (HardwareEncoder::Qsv, VideoCodec::H265) => "hevc_qsv",
+        (HardwareEncoder::Amf, VideoCodec::H264) => "h264_amf",
+        (HardwareEncoder::Amf, VideoCodec::H265) => "hevc_amf",
+        (HardwareEncoder::Software, _) => codec.encoder_name(),
+    }
+}
+
+fn encoder_args(codec: VideoCodec, backend: HardwareEncoder, fast_preset: bool) -> Vec<String> {
+    let name = encoder_name(codec, backend).to_string();
+    match backend {
+        HardwareEncoder::Nvenc => {
+            let cq = if codec == VideoCodec::H264 {
+                "20"
+            } else {
+                "24"
+            };
+            vec![
+                "-c:v".into(),
+                name,
+                "-preset".into(),
+                "p4".into(),
+                "-rc".into(),
+                "vbr".into(),
+                "-cq".into(),
+                cq.into(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+            ]
+        }
+        HardwareEncoder::Qsv => {
+            let quality = if codec == VideoCodec::H264 {
+                "20"
+            } else {
+                "24"
+            };
+            vec![
+                "-c:v".into(),
+                name,
+                "-preset".into(),
+                "veryfast".into(),
+                "-global_quality".into(),
+                quality.into(),
+                "-pix_fmt".into(),
+                "nv12".into(),
+            ]
+        }
+        HardwareEncoder::Amf => {
+            let qp = if codec == VideoCodec::H264 {
+                "20"
+            } else {
+                "24"
+            };
+            vec![
+                "-c:v".into(),
+                name,
+                "-quality".into(),
+                "speed".into(),
+                "-rc".into(),
+                "cqp".into(),
+                "-qp_i".into(),
+                qp.into(),
+                "-qp_p".into(),
+                qp.into(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+            ]
+        }
+        HardwareEncoder::Software => vec![
+            "-c:v".into(),
+            name,
+            "-preset".into(),
+            codec.preset_for(fast_preset).into(),
+            "-crf".into(),
+            codec.crf().to_string(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+        ],
+    }
+}
+
+fn probe_hardware_encoder(codec: VideoCodec) -> HardwareEncoder {
+    let force_hw = std::env::var_os("DESKREC_HW_ENCODER").is_some();
+
+    for backend in [
+        HardwareEncoder::Nvenc,
+        HardwareEncoder::Qsv,
+        HardwareEncoder::Amf,
+    ] {
+        let started = Instant::now();
+        let mut cmd = ffmpeg_command();
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=256x144:d=0.1",
+            "-frames:v",
+            "1",
+        ])
+        .args(encoder_args(codec, backend, false))
+        .args(["-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+        if let Ok(status) = cmd.status()
+            && status.success()
+        {
+            let elapsed = started.elapsed();
+            if force_hw || elapsed <= MAX_HW_PROBE_LATENCY {
+                return backend;
+            }
+            log::debug!(
+                "encoder {} descartado por inicialização lenta ({elapsed:?} > {MAX_HW_PROBE_LATENCY:?})",
+                encoder_name(codec, backend)
+            );
+        }
+    }
+
+    HardwareEncoder::Software
+}
+
+fn resolve_encoder(spec: VideoSpec) -> HardwareEncoder {
+    if spec.width < MIN_HW_WIDTH
+        || spec.height < MIN_HW_HEIGHT
+        || std::env::var_os("DESKREC_SOFTWARE_ENCODER").is_some()
+    {
+        return HardwareEncoder::Software;
+    }
+
+    let slot = match spec.codec {
+        VideoCodec::H264 => &H264_ENCODER,
+        VideoCodec::H265 => &H265_ENCODER,
+    };
+    *slot.get_or_init(|| probe_hardware_encoder(spec.codec))
+}
+
+/// Pré-aquece o cache de encoders de hardware fora da thread da UI para que
+/// a primeira gravação não pague o tempo da sondagem.
+pub fn warm_up_hardware_encoders() {
+    if std::env::var_os("DESKREC_SOFTWARE_ENCODER").is_some() {
+        return;
+    }
+    let _ = H264_ENCODER.get_or_init(|| probe_hardware_encoder(VideoCodec::H264));
+    let _ = H265_ENCODER.get_or_init(|| probe_hardware_encoder(VideoCodec::H265));
+}
 
 /// Permite apontar para um binário específico sem depender do PATH.
 pub fn ffmpeg_bin() -> String {
@@ -72,16 +244,23 @@ impl FfmpegWriter {
             bail!("fps inválido para o encoder: 0");
         }
 
+        let backend = resolve_encoder(spec);
+        let enc_args = encoder_args(spec.codec, backend, spec.fast_preset);
+        log::info!(
+            "encoder selecionado: {} ({}x{} @ {} fps)",
+            encoder_name(spec.codec, backend),
+            spec.width,
+            spec.height,
+            spec.fps
+        );
+
         let mut cmd = ffmpeg_command();
         cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
             .args(["-f", "rawvideo", "-pixel_format", spec.format.ffmpeg_name()])
             .args(["-video_size", &format!("{}x{}", spec.width, spec.height)])
             .args(["-framerate", &spec.fps.to_string()])
-            .args(["-i", "-"])
-            .args(["-an", "-c:v", spec.codec.encoder_name()])
-            .args(["-preset", spec.codec.preset()])
-            .args(["-crf", &spec.codec.crf().to_string()])
-            .args(["-pix_fmt", "yuv420p"]);
+            .args(["-i", "-", "-an"])
+            .args(&enc_args);
 
         // yuv420p exige dimensões pares; só aplica o ajuste quando necessário.
         if !spec.width.is_multiple_of(2) || !spec.height.is_multiple_of(2) {
@@ -281,5 +460,91 @@ mod tests {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => panic!("falha inesperada ao executar ffmpeg: {err}"),
         }
+    }
+
+    #[test]
+    fn encoder_args_match_each_backend_and_preset() {
+        assert_eq!(
+            encoder_args(VideoCodec::H264, HardwareEncoder::Nvenc, false),
+            [
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p4",
+                "-rc",
+                "vbr",
+                "-cq",
+                "20",
+                "-pix_fmt",
+                "yuv420p"
+            ]
+        );
+        assert_eq!(
+            encoder_args(VideoCodec::H265, HardwareEncoder::Qsv, false),
+            [
+                "-c:v",
+                "hevc_qsv",
+                "-preset",
+                "veryfast",
+                "-global_quality",
+                "24",
+                "-pix_fmt",
+                "nv12"
+            ]
+        );
+        assert_eq!(
+            encoder_args(VideoCodec::H264, HardwareEncoder::Amf, false),
+            [
+                "-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "20", "-qp_p",
+                "20", "-pix_fmt", "yuv420p"
+            ]
+        );
+        assert_eq!(
+            encoder_args(VideoCodec::H264, HardwareEncoder::Software, false),
+            [
+                "-c:v",
+                "libx264",
+                "-preset",
+                "superfast",
+                "-crf",
+                "18",
+                "-pix_fmt",
+                "yuv420p"
+            ]
+        );
+        assert_eq!(
+            encoder_args(VideoCodec::H265, HardwareEncoder::Software, true),
+            [
+                "-c:v",
+                "libx265",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "24",
+                "-pix_fmt",
+                "yuv420p"
+            ]
+        );
+    }
+
+    #[test]
+    fn small_resolution_uses_software_encoder() {
+        let small = VideoSpec {
+            width: 320,
+            height: 240,
+            fps: 30,
+            format: super::super::PixelFormat::Bgra8,
+            codec: VideoCodec::H264,
+            container: Container::Mkv,
+            fast_preset: false,
+        };
+        assert_eq!(resolve_encoder(small), HardwareEncoder::Software);
+
+        let vga = VideoSpec {
+            width: 640,
+            height: 480,
+            ..small
+        };
+        assert_eq!(resolve_encoder(vga), HardwareEncoder::Software);
     }
 }

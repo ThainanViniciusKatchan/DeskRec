@@ -124,6 +124,8 @@ pub struct RecordingLayout {
     pub audio_system_volume: u32,
     /// `true` = arquivo de áudio separado; `false` = juntar no vídeo ao parar.
     pub audio_separate: bool,
+    /// Ajuste manual de sincronia do áudio em ms (-500..=500).
+    pub audio_offset_ms: i32,
     /// `true` = descarta frames quando o encoder não acompanha a captura.
     pub drop_frames: bool,
     pub overlay: CameraOverlay,
@@ -146,6 +148,7 @@ impl Default for RecordingLayout {
             audio_mic_volume: 100,
             audio_system_volume: 100,
             audio_separate: true,
+            audio_offset_ms: 0,
             drop_frames: true,
             overlay: CameraOverlay::default(),
         }
@@ -167,6 +170,7 @@ impl RecordingLayout {
 
         self.audio_mic_volume = self.audio_mic_volume.min(400);
         self.audio_system_volume = self.audio_system_volume.min(400);
+        self.audio_offset_ms = self.audio_offset_ms.clamp(-500, 500);
         self.overlay = self.overlay.sanitized();
 
         self
@@ -237,6 +241,7 @@ pub struct AppSettings {
     pub audio_mic_volume: u32,
     pub audio_system_volume: u32,
     pub audio_separate: bool,
+    pub audio_offset_ms: i32,
     pub drop_frames: bool,
     /// `true` = oculta os ícones da área de trabalho ao iniciar a gravação e
     /// restaura ao parar.
@@ -275,6 +280,7 @@ impl Default for AppSettings {
             audio_mic_volume: 100,
             audio_system_volume: 100,
             audio_separate: true,
+            audio_offset_ms: 0,
             drop_frames: true,
             hide_desktop_icons_on_record: false,
             hide_taskbar_on_record: false,
@@ -309,6 +315,7 @@ impl AppSettings {
                 audio_mic_volume: self.audio_mic_volume,
                 audio_system_volume: self.audio_system_volume,
                 audio_separate: self.audio_separate,
+                audio_offset_ms: self.audio_offset_ms,
                 drop_frames: self.drop_frames,
                 ..RecordingLayout::default()
             });
@@ -345,6 +352,7 @@ impl AppSettings {
         self.audio_mic_volume = layout.audio_mic_volume;
         self.audio_system_volume = layout.audio_system_volume;
         self.audio_separate = layout.audio_separate;
+        self.audio_offset_ms = layout.audio_offset_ms;
         self.drop_frames = layout.drop_frames;
     }
 
@@ -429,6 +437,7 @@ mod tests {
             audio_mic_volume: 75,
             audio_system_volume: 130,
             audio_separate: false,
+            audio_offset_ms: -120,
             drop_frames: false,
             overlay: CameraOverlay {
                 enabled: true,
@@ -498,6 +507,12 @@ mod tests {
         // Volumes fora da faixa são limitados a 400%.
         std::fs::write(&path, br#"{"audio_mic_volume": 9999}"#).unwrap();
         assert_eq!(AppSettings::load_from(&path).audio_mic_volume, 400);
+
+        // Offset de áudio fora da faixa é limitado a -500..=500 ms.
+        std::fs::write(&path, br#"{"audio_offset_ms": 9999}"#).unwrap();
+        assert_eq!(AppSettings::load_from(&path).audio_offset_ms, 500);
+        std::fs::write(&path, br#"{"audio_offset_ms": -9999}"#).unwrap();
+        assert_eq!(AppSettings::load_from(&path).audio_offset_ms, -500);
 
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }

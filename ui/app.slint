@@ -244,6 +244,7 @@ component SourceRow inherits Rectangle {
 component PreviewPanel inherits Card {
     in property <image> preview-image;
     in property <bool> preview-active: false;
+    in property <bool> preview-loading: false;
     in property <string> preview-label: "Nenhuma fonte selecionada";
     in property <bool> recording: false;
 
@@ -268,14 +269,16 @@ component PreviewPanel inherits Card {
                 padding: 12px;
 
                 Text {
-                    text: "Pré-visualização pausada";
+                    text: root.preview-loading ? "Abrindo câmera…" : "Pré-visualização pausada";
                     color: Tokens.text-secondary;
                     font-size: 12px;
                     font-weight: 500;
                     horizontal-alignment: center;
                 }
                 Text {
-                    text: "Escolha uma fonte de vídeo para ver ao vivo.";
+                    text: root.preview-loading
+                        ? "Aguardando o primeiro quadro do dispositivo."
+                        : "Escolha uma fonte de vídeo para ver ao vivo.";
                     color: Tokens.text-muted;
                     font-size: 11px;
                     horizontal-alignment: center;
@@ -317,7 +320,8 @@ component PreviewPanel inherits Card {
                         height: 18px;
                         border-radius: 9px;
                         background: root.recording ? Tokens.danger-soft
-                                  : (root.preview-active ? Tokens.live-soft : Tokens.bg-elevated);
+                                  : (root.preview-active ? Tokens.live-soft
+                                  : (root.preview-loading ? Tokens.accent-soft : Tokens.bg-elevated));
 
                         HorizontalLayout {
                             padding-left: 6px;
@@ -332,14 +336,16 @@ component PreviewPanel inherits Card {
                                     height: 6px;
                                     border-radius: 3px;
                                     background: root.recording ? Tokens.danger
-                                              : (root.preview-active ? Tokens.live : Tokens.text-muted);
+                                              : (root.preview-active ? Tokens.live
+                                              : (root.preview-loading ? Tokens.accent : Tokens.text-muted));
                                 }
                             }
 
                             Text {
-                                text: root.recording ? "REC" : (root.preview-active ? "VIVO" : "OFF");
+                                text: root.recording ? "REC" : (root.preview-active ? "VIVO" : (root.preview-loading ? "..." : "OFF"));
                                 color: root.recording ? Tokens.danger
-                                     : (root.preview-active ? Tokens.live : Tokens.text-muted);
+                                     : (root.preview-active ? Tokens.live
+                                     : (root.preview-loading ? Tokens.accent : Tokens.text-muted));
                                 font-size: 10px;
                                 font-weight: 700;
                                 vertical-alignment: center;
@@ -785,6 +791,7 @@ export component AppWindow inherits Window {
     // ---------- pré-visualização ----------
     in-out property <image> preview-image;
     in-out property <bool> preview-active: false;
+    in-out property <bool> preview-loading: false;
     in-out property <string> preview-label: "Nenhuma fonte selecionada";
 
     // ---------- codificação ----------
@@ -801,6 +808,7 @@ export component AppWindow inherits Window {
     in-out property <float> mic-volume: 100;
     in-out property <float> sys-volume: 100;
     in-out property <bool> audio-separate: true;
+    in-out property <float> audio-offset-ms: 0;
     in-out property <bool> drop-frames: true;
 
     // ---------- saída / estado ----------
@@ -890,6 +898,7 @@ export component AppWindow inherits Window {
                     horizontal-stretch: 1;
                     preview-image: root.preview-image;
                     preview-active: root.preview-active;
+                    preview-loading: root.preview-loading;
                     preview-label: root.preview-label;
                     recording: root.recording;
                 }
@@ -1140,6 +1149,7 @@ export component AppWindow inherits Window {
                         height: 174px;
                         preview-image: root.preview-image;
                         preview-active: root.preview-active;
+                        preview-loading: root.preview-loading;
                         preview-label: root.preview-label;
                         recording: root.recording;
                     }
@@ -1605,6 +1615,47 @@ export component AppWindow inherits Window {
                                                 checked <=> root.audio-separate;
                                                 interactive: !root.recording;
                                                 toggled => { root.settings-changed(); }
+                                            }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        height: 24px;
+                                        spacing: 8px;
+
+                                        Text {
+                                            text: "Sincronia";
+                                            color: Tokens.text-primary;
+                                            font-size: 12px;
+                                            font-weight: 500;
+                                            width: 72px;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Slider {
+                                            horizontal-stretch: 1;
+                                            minimum: -500;
+                                            maximum: 500;
+                                            step: 10;
+                                            enabled: !root.recording;
+                                            value <=> root.audio-offset-ms;
+                                            changed(value) => { root.settings-changed(); }
+                                        }
+
+                                        Rectangle {
+                                            width: 60px;
+                                            height: 24px;
+                                            border-radius: 4px;
+                                            background: Tokens.bg-elevated;
+
+                                            Text {
+                                                text: (Math.round(root.audio-offset-ms) > 0 ? "+" : "")
+                                                    + Math.round(root.audio-offset-ms) + " ms";
+                                                color: Tokens.text-secondary;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
                                             }
                                         }
                                     }

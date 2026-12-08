@@ -1,4 +1,3 @@
-
 //! Camada de captura: contrato único e backends por sistema operacional.
 //!
 //! A UI e o pipeline só conhecem este módulo (`ScreenCapturer`, `FrameSink`);
@@ -70,6 +69,8 @@ pub struct Frame {
     pub height: u32,
     /// Instante relativo ao início da sessão.
     pub pts: Duration,
+    /// Latência estimada desde a captura até a entrega ao pipeline.
+    pub latency: Duration,
     pub data: Vec<u8>,
 }
 
@@ -79,8 +80,14 @@ impl Frame {
             width,
             height,
             pts,
+            latency: Duration::ZERO,
             data,
         }
+    }
+
+    pub fn with_latency(mut self, latency: Duration) -> Self {
+        self.latency = latency;
+        self
     }
 
     pub fn frame_bytes(width: u32, height: u32) -> usize {
@@ -190,7 +197,8 @@ impl FrameSink for Arc<SwitchSink> {
             );
 
             let source = frame.data;
-            let result = Frame::new(self.width, self.height, frame.pts, data);
+            let result =
+                Frame::new(self.width, self.height, frame.pts, data).with_latency(frame.latency);
             let pushed = match self.inner.lock() {
                 Ok(sink) => sink.push(result),
                 Err(_) => false,

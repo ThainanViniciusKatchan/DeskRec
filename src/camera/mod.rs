@@ -13,6 +13,7 @@
 
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -26,10 +27,24 @@ use crate::encoder::ffmpeg::{ffmpeg_bin, ffmpeg_command};
 const FALLBACK_WIDTH: u32 = 1280;
 const FALLBACK_HEIGHT: u32 = 720;
 const FALLBACK_FPS: u32 = 30;
+/// Teto padrão de resolução para manter fluidez em tempo real na webcam.
+const MAX_DEFAULT_WIDTH: u32 = 1280;
+const MAX_DEFAULT_HEIGHT: u32 = 720;
+const PREFERRED_MIN_FPS: u32 = 24;
 /// Tempo máximo de espera pelo ffmpeg depois dos comandos de parada.
-const STOP_TIMEOUT: Duration = Duration::from_secs(3);
-/// Janela para detectar falha de abertura do dispositivo logo após o spawn.
+const STOP_TIMEOUT: Duration = Duration::from_millis(250);
+/// Janela máxima para detectar falha precoce de abertura do dispositivo.
 const EARLY_FAILURE_CHECK: Duration = Duration::from_millis(250);
+const EARLY_FAILURE_POLL: Duration = Duration::from_millis(15);
+/// Latência estimada da captura DirectShow + pipe até a chegada do quadro.
+const CAMERA_CAPTURE_LATENCY: Duration = Duration::from_millis(60);
+
+/// Formato nativo anunciado pelo DirectShow (`vcodec` ou `pixel_format`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CameraFormat {
+    VideoCodec(String),
+    PixelFormat(String),
+}
 
 /// Câmera disponível para gravação.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +57,9 @@ pub struct CameraInfo {
     pub fps: u32,
     /// Modo nativo pedido ao DirectShow; `None` = padrão do dispositivo.
     pub mode: Option<(u32, u32)>,
+    /// Formato nativo escolhido no `-list_options` para evitar que o DirectShow
+    /// caia em YUYV lento por omissão.
+    pub format: Option<CameraFormat>,
 }
 
 impl CameraInfo {
@@ -56,9 +74,9 @@ pub fn devices() -> Result<Vec<CameraInfo>> {
     let mut cameras = Vec::new();
 
     for name in list_devices()? {
-        let (mode, fps) = match probe_mode(&name) {
-            Some((width, height, fps)) => (Some((width, height)), fps),
-            None => (None, FALLBACK_FPS),
+        let (mode, fps, format) = match probe_mode(&name) {
+            Some((width, height, fps, format)) => (Some((width, height)), fps, format),
+            None => (None, FALLBACK_FPS, None),
         };
 
         let (width, height) = mode.unwrap_or((FALLBACK_WIDTH, FALLBACK_HEIGHT));
@@ -68,6 +86,7 @@ pub fn devices() -> Result<Vec<CameraInfo>> {
             height,
             fps: fps.max(1),
             mode,
+            format,
         });
     }
 
@@ -90,6 +109,7 @@ pub struct CameraSession {
     reader: Option<JoinHandle<()>>,
     stderr: Option<JoinHandle<String>>,
     error: Arc<Mutex<Option<String>>>,
+    first_frame: Arc<AtomicBool>,
     stopped: bool,
 }
 
@@ -104,6 +124,11 @@ impl CameraSession {
 
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Já entregou pelo menos um quadro desde que foi aberta?
+    pub fn has_frame(&self) -> bool {
+        self.first_frame.load(Ordering::Acquire)
     }
 
     /// A thread ainda está lendo frames? Falso se a câmera foi desconectada ou
@@ -178,6 +203,9 @@ impl CameraSession {
 
 impl Drop for CameraSession {
     fn drop(&mut self) {
+        if self.stopped {
+            return;
+        }
         self.shutdown();
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
@@ -206,7 +234,18 @@ pub fn start(camera: &CameraInfo, fps: u32, sink: Box<dyn FrameSink>) -> Result<
 
     let mut cmd = ffmpeg_command();
     cmd.args(["-hide_banner", "-loglevel", "error"])
-        .args(["-f", "dshow", "-rtbufsize", "256M"]);
+        .args(["-fflags", "nobuffer", "-flags", "low_delay"])
+        .args(["-f", "dshow", "-rtbufsize", "64M"]);
+
+    match &camera.format {
+        Some(CameraFormat::VideoCodec(codec)) => {
+            cmd.args(["-vcodec", codec]);
+        }
+        Some(CameraFormat::PixelFormat(pix_fmt)) => {
+            cmd.args(["-pixel_format", pix_fmt]);
+        }
+        None => {}
+    }
 
     if let Some((mode_w, mode_h)) = camera.mode {
         cmd.args(["-video_size", &format!("{mode_w}x{mode_h}")]);
@@ -215,8 +254,20 @@ pub fn start(camera: &CameraInfo, fps: u32, sink: Box<dyn FrameSink>) -> Result<
     cmd.args(["-framerate", &input_fps.to_string()])
         .arg("-i")
         .arg(format!("video={}", camera.name))
-        .args(["-an", "-vf", &format!("fps={fps},scale={width}:{height}")])
-        .args(["-pix_fmt", "bgra", "-f", "rawvideo", "-"])
+        .arg("-an");
+
+    let mut filters = Vec::new();
+    if fps < input_fps {
+        filters.push(format!("fps={fps}"));
+    }
+    if camera.mode != Some((width, height)) {
+        filters.push(format!("scale={width}:{height}"));
+    }
+    if !filters.is_empty() {
+        cmd.args(["-vf", &filters.join(",")]);
+    }
+
+    cmd.args(["-pix_fmt", "bgra", "-f", "rawvideo", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -244,6 +295,8 @@ pub fn start(camera: &CameraInfo, fps: u32, sink: Box<dyn FrameSink>) -> Result<
 
     let error = Arc::new(Mutex::new(None));
     let thread_error = error.clone();
+    let first_frame = Arc::new(AtomicBool::new(false));
+    let thread_first_frame = first_frame.clone();
     let reader = std::thread::Builder::new()
         .name("deskrec-camera".into())
         .spawn(move || {
@@ -257,9 +310,13 @@ pub fn start(camera: &CameraInfo, fps: u32, sink: Box<dyn FrameSink>) -> Result<
 
                 match stdout.read_exact(&mut buf) {
                     Ok(()) => {
+                        thread_first_frame.store(true, Ordering::Release);
                         let pts = interval.mul_f64(index as f64);
                         index += 1;
-                        sink.push(Frame::new(width, height, pts, buf));
+                        sink.push(
+                            Frame::new(width, height, pts, buf)
+                                .with_latency(CAMERA_CAPTURE_LATENCY),
+                        );
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
                         // stdout fechou: a causa real vem do stderr do ffmpeg,
@@ -277,31 +334,42 @@ pub fn start(camera: &CameraInfo, fps: u32, sink: Box<dyn FrameSink>) -> Result<
         })
         .context("falha ao criar a thread de captura da câmera")?;
 
-    // Câmera ocupada ou inacessível falha logo depois do spawn: reporta o
-    // motivo real em vez de deixar uma pré-visualização muda.
-    std::thread::sleep(EARLY_FAILURE_CHECK);
-    if let Ok(Some(status)) = child.try_wait() {
-        let _ = reader.join();
-        let detail = stderr
-            .map(|handle| handle.join().unwrap_or_default())
-            .unwrap_or_default();
-        let detail = detail.trim();
+    // Câmera ocupada ou inacessível falha logo depois do spawn: sondamos em
+    // intervalos curtos e retornamos assim que o primeiro quadro chega ou o
+    // processo encerra, evitando espera fixa quando tudo abre rápido.
+    let deadline = Instant::now() + EARLY_FAILURE_CHECK;
+    loop {
+        if first_frame.load(Ordering::Acquire) {
+            break;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            let _ = reader.join();
+            let detail = stderr
+                .map(|handle| handle.join().unwrap_or_default())
+                .unwrap_or_default();
+            let detail = detail.trim();
 
-        if detail.is_empty() {
+            if detail.is_empty() {
+                bail!(
+                    "a câmera \"{}\" não abriu (ffmpeg saiu com {status})",
+                    camera.name
+                );
+            }
             bail!(
-                "a câmera \"{}\" não abriu (ffmpeg saiu com {status})",
+                "a câmera \"{}\" não abriu (ffmpeg saiu com {status}): {detail}",
                 camera.name
             );
         }
-        bail!(
-            "a câmera \"{}\" não abriu (ffmpeg saiu com {status}): {detail}",
-            camera.name
-        );
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(EARLY_FAILURE_POLL);
     }
 
     log::info!(
-        "câmera \"{}\" aberta ({width}x{height} @ {fps} fps)",
-        camera.name
+        "câmera \"{}\" aberta ({width}x{height} @ {fps} fps, formato={:?})",
+        camera.name,
+        camera.format
     );
 
     Ok(CameraSession {
@@ -314,6 +382,7 @@ pub fn start(camera: &CameraInfo, fps: u32, sink: Box<dyn FrameSink>) -> Result<
         reader: Some(reader),
         stderr,
         error,
+        first_frame,
         stopped: false,
     })
 }
@@ -345,7 +414,7 @@ fn list_devices() -> Result<Vec<String>> {
 }
 
 #[cfg(windows)]
-fn probe_mode(name: &str) -> Option<(u32, u32, u32)> {
+fn probe_mode(name: &str) -> Option<(u32, u32, u32, Option<CameraFormat>)> {
     let output = ffmpeg_command()
         .args(["-hide_banner", "-list_options", "true", "-f", "dshow", "-i"])
         .arg(format!("video={name}"))
@@ -383,9 +452,60 @@ fn parse_devices(text: &str) -> Vec<String> {
     devices
 }
 
-/// Maior modo listado em `-list_options`: `max s=1280x720 fps=30`.
-fn parse_mode(text: &str) -> Option<(u32, u32, u32)> {
-    let mut best: Option<(u32, u32, u32)> = None;
+fn parse_format(line: &str) -> Option<CameraFormat> {
+    for token in line.split_whitespace() {
+        if let Some(codec) = token.strip_prefix("vcodec=") {
+            let codec = codec.trim();
+            if !codec.is_empty() {
+                return Some(CameraFormat::VideoCodec(codec.to_string()));
+            }
+        }
+        if let Some(pix_fmt) = token.strip_prefix("pixel_format=") {
+            let pix_fmt = pix_fmt.trim();
+            if !pix_fmt.is_empty() {
+                return Some(CameraFormat::PixelFormat(pix_fmt.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn format_rank(format: Option<&CameraFormat>) -> u8 {
+    match format {
+        Some(CameraFormat::VideoCodec(codec)) if codec.eq_ignore_ascii_case("mjpeg") => 3,
+        Some(CameraFormat::PixelFormat(pix)) if pix.eq_ignore_ascii_case("nv12") => 2,
+        Some(_) => 1,
+        None => 0,
+    }
+}
+
+fn mode_score(
+    width: u32,
+    height: u32,
+    fps: u32,
+    format: Option<&CameraFormat>,
+) -> (bool, bool, u64, u32, u8) {
+    let within_default_cap = width <= MAX_DEFAULT_WIDTH && height <= MAX_DEFAULT_HEIGHT;
+    let smooth = fps >= PREFERRED_MIN_FPS;
+    let area = u64::from(width) * u64::from(height);
+    let area_score = if within_default_cap {
+        area
+    } else {
+        u64::MAX - area
+    };
+    (
+        within_default_cap,
+        smooth,
+        area_score,
+        fps.min(60),
+        format_rank(format),
+    )
+}
+
+/// Escolhe o modo mais fluido em `-list_options` (até 720p, preferindo >=24 fps
+/// e formatos rápidos como MJPEG/NV12 antes de YUYV lento).
+fn parse_mode(text: &str) -> Option<(u32, u32, u32, Option<CameraFormat>)> {
+    let mut best: Option<(u32, u32, u32, Option<CameraFormat>)> = None;
 
     for line in text.lines() {
         let Some(rest) = line.split("max s=").nth(1) else {
@@ -412,14 +532,14 @@ fn parse_mode(text: &str) -> Option<(u32, u32, u32)> {
             .unwrap_or(FALLBACK_FPS)
             .max(1);
 
-        let area = u64::from(width) * u64::from(height);
-        let better = best.is_none_or(|(best_w, best_h, best_fps)| {
-            let best_area = u64::from(best_w) * u64::from(best_h);
-            area > best_area || (area == best_area && fps > best_fps)
+        let format = parse_format(line);
+        let candidate_score = mode_score(width, height, fps, format.as_ref());
+        let better = best.as_ref().is_none_or(|(bw, bh, bfps, bfmt)| {
+            candidate_score > mode_score(*bw, *bh, *bfps, bfmt.as_ref())
         });
 
         if better {
-            best = Some((width, height, fps));
+            best = Some((width, height, fps, format));
         }
     }
 
@@ -440,7 +560,7 @@ fn wait_or_kill(child: &mut Child, timeout: Duration) -> Result<std::process::Ex
             let _ = child.kill();
             return child.wait().context("falha ao encerrar o ffmpeg da câmera");
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -468,14 +588,99 @@ mod tests {
     }
 
     #[test]
-    fn picks_largest_mode_with_its_framerate() {
+    fn prefers_720p_smooth_over_slow_or_oversized_modes() {
         let text = r#"
 [in#0 @ 0]   pixel_format=yuyv422  min s=1280x720 fps=30 max s=1280x720 fps=30
 [in#0 @ 0]   pixel_format=yuyv422  min s=640x480 fps=30 max s=640x480 fps=30
 [in#0 @ 0]   pixel_format=nv12  min s=1920x1080 fps=29.97 max s=1920x1080 fps=29.97
 "#;
 
-        assert_eq!(parse_mode(text), Some((1920, 1080, 30)));
+        assert_eq!(
+            parse_mode(text),
+            Some((
+                1280,
+                720,
+                30,
+                Some(CameraFormat::PixelFormat("yuyv422".to_string()))
+            ))
+        );
+    }
+
+    #[test]
+    fn prefers_nv12_and_30fps_on_acer_hd_user_facing() {
+        let text = r#"
+[in#0 @ 0]  Pin "Capturar" (alternative pin name "Capturar")
+[in#0 @ 0]   pixel_format=yuyv422  min s=1280x720 fps=30 max s=1280x720 fps=30
+[in#0 @ 0]   pixel_format=nv12  min s=1280x720 fps=30 max s=1280x720 fps=30
+[in#0 @ 0]   pixel_format=yuyv422  min s=1280x720 fps=10 max s=1280x720 fps=10
+[in#0 @ 0]   pixel_format=nv12  min s=640x480 fps=30 max s=640x480 fps=30
+"#;
+
+        assert_eq!(
+            parse_mode(text),
+            Some((
+                1280,
+                720,
+                30,
+                Some(CameraFormat::PixelFormat("nv12".to_string()))
+            ))
+        );
+    }
+
+    #[test]
+    fn prefers_mjpeg_at_720p_over_1080p_yuyv_or_mjpeg() {
+        let text = r#"
+[in#0 @ 0]   pixel_format=yuyv422  min s=1920x1080 fps=5 max s=1920x1080 fps=5
+[in#0 @ 0]   vcodec=mjpeg  min s=1920x1080 fps=30 max s=1920x1080 fps=30
+[in#0 @ 0]   pixel_format=yuyv422  min s=1280x720 fps=10 max s=1280x720 fps=10
+[in#0 @ 0]   vcodec=mjpeg  min s=1280x720 fps=30 max s=1280x720 fps=30
+"#;
+
+        assert_eq!(
+            parse_mode(text),
+            Some((
+                1280,
+                720,
+                30,
+                Some(CameraFormat::VideoCodec("mjpeg".to_string()))
+            ))
+        );
+    }
+
+    #[test]
+    fn prefers_smooth_lower_res_over_choppy_720p() {
+        let text = r#"
+[in#0 @ 0]   pixel_format=yuyv422  min s=1280x720 fps=10 max s=1280x720 fps=10
+[in#0 @ 0]   pixel_format=yuyv422  min s=640x480 fps=30 max s=640x480 fps=30
+"#;
+
+        assert_eq!(
+            parse_mode(text),
+            Some((
+                640,
+                480,
+                30,
+                Some(CameraFormat::PixelFormat("yuyv422".to_string()))
+            ))
+        );
+    }
+
+    #[test]
+    fn falls_back_to_smallest_smooth_mode_when_all_exceed_720p() {
+        let text = r#"
+[in#0 @ 0]   vcodec=mjpeg  min s=1920x1080 fps=30 max s=1920x1080 fps=30
+[in#0 @ 0]   pixel_format=yuyv422  min s=3840x2160 fps=5 max s=3840x2160 fps=5
+"#;
+
+        assert_eq!(
+            parse_mode(text),
+            Some((
+                1920,
+                1080,
+                30,
+                Some(CameraFormat::VideoCodec("mjpeg".to_string()))
+            ))
+        );
     }
 
     #[test]

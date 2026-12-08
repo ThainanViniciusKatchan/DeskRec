@@ -1,4 +1,3 @@
-
 //! Câmera sobreposta (picture-in-picture) sobre a gravação de tela/janela.
 //!
 //! A câmera roda em uma sessão própria e publica só o último frame; cada frame
@@ -11,6 +10,7 @@
 //! câmera ──▶ CameraTap (último frame)
 //! ```
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::capture::{Frame, FrameSink};
@@ -49,22 +49,25 @@ impl CameraSlot {
         }
     }
 
-    fn publish(&self, width: u32, height: u32, data: Vec<u8>) -> Option<Arc<CameraFrame>> {
+    fn publish(&self, width: u32, height: u32, data: Vec<u8>) -> Option<Option<Arc<CameraFrame>>> {
         let Ok(mut slot) = self.inner.lock() else {
             return None;
         };
 
-        slot.replace(Arc::new(CameraFrame {
+        Some(slot.replace(Arc::new(CameraFrame {
             width,
             height,
             data,
-        }))
+        })))
     }
 }
 
-/// Sink da câmera de sobreposição: guarda só o frame mais recente.
+/// Sink da câmera compartilhada: publica no `CameraSlot` (para sobreposição)
+/// ou encaminha direto para `main_sink` quando a câmera é a fonte principal.
 pub struct CameraTap {
     slot: Arc<CameraSlot>,
+    main_sink: Option<Box<dyn FrameSink>>,
+    forward_to_main: Arc<AtomicBool>,
     /// Buffers devolvidos pela câmera quando o frame anterior já não é usado.
     recycled: Mutex<Vec<Vec<u8>>>,
 }
@@ -73,6 +76,21 @@ impl CameraTap {
     pub fn new(slot: Arc<CameraSlot>) -> Self {
         Self {
             slot,
+            main_sink: None,
+            forward_to_main: Arc::new(AtomicBool::new(false)),
+            recycled: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn routed(
+        slot: Arc<CameraSlot>,
+        main_sink: Box<dyn FrameSink>,
+        forward_to_main: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            slot,
+            main_sink: Some(main_sink),
+            forward_to_main,
             recycled: Mutex::new(Vec::new()),
         }
     }
@@ -80,6 +98,12 @@ impl CameraTap {
 
 impl FrameSink for CameraTap {
     fn acquire(&self) -> Vec<u8> {
+        if self.forward_to_main.load(Ordering::Acquire)
+            && let Some(main_sink) = &self.main_sink
+        {
+            return main_sink.acquire();
+        }
+
         self.recycled
             .lock()
             .ok()
@@ -88,12 +112,19 @@ impl FrameSink for CameraTap {
     }
 
     fn push(&self, frame: Frame) -> bool {
+        if self.forward_to_main.load(Ordering::Acquire)
+            && let Some(main_sink) = &self.main_sink
+        {
+            return main_sink.push(frame);
+        }
+
         let Some(previous) = self.slot.publish(frame.width, frame.height, frame.data) else {
             return false;
         };
 
         // Recicla o buffer antigo apenas se ninguém mais estiver lendo dele.
-        if let Ok(previous) = Arc::try_unwrap(previous)
+        if let Some(previous) = previous
+            && let Ok(previous) = Arc::try_unwrap(previous)
             && let Ok(mut pool) = self.recycled.lock()
             && pool.len() < 2
         {
@@ -403,5 +434,51 @@ mod tests {
 
         let latest = slot.latest().expect("frame publicado");
         assert_eq!(latest.data, vec![9, 8, 7, 255]);
+    }
+
+    #[derive(Default)]
+    struct MainCollector {
+        frames: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl FrameSink for Arc<MainCollector> {
+        fn acquire(&self) -> Vec<u8> {
+            vec![42u8; 4]
+        }
+
+        fn push(&self, frame: Frame) -> bool {
+            if let Ok(mut guard) = self.frames.lock() {
+                guard.push(frame.data);
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn camera_tap_switches_between_overlay_slot_and_main_sink() {
+        let slot = CameraSlot::new();
+        let collector = Arc::new(MainCollector::default());
+        let forward = Arc::new(AtomicBool::new(false));
+        let tap = CameraTap::routed(slot.clone(), Box::new(collector.clone()), forward.clone());
+
+        assert!(tap.acquire().is_empty());
+        assert!(tap.push(Frame::new(1, 1, Default::default(), vec![1, 2, 3, 255])));
+        assert_eq!(
+            slot.latest().expect("slot publicado").data,
+            vec![1, 2, 3, 255]
+        );
+        assert!(collector.frames.lock().expect("frames").is_empty());
+
+        forward.store(true, Ordering::Release);
+        assert_eq!(tap.acquire(), vec![42u8; 4]);
+        assert!(tap.push(Frame::new(1, 1, Default::default(), vec![9, 8, 7, 255])));
+        assert_eq!(
+            *collector.frames.lock().expect("frames"),
+            vec![vec![9, 8, 7, 255]]
+        );
+        assert_eq!(
+            slot.latest().expect("slot preservado").data,
+            vec![1, 2, 3, 255]
+        );
     }
 }

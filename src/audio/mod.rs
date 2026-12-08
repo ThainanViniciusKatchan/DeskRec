@@ -14,6 +14,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -117,6 +118,10 @@ pub struct AudioRequest {
     /// 1.0 = volume original; 2.0 = o dobro.
     pub mic_volume: f32,
     pub system_volume: f32,
+    /// Relógio de início da sessão de vídeo para alinhar o áudio ao vídeo.
+    pub session_start: Option<Instant>,
+    /// Ajuste manual de sincronia em ms (-500..=500). Positivo atrasa o áudio.
+    pub offset_ms: i32,
 }
 
 impl AudioRequest {
@@ -162,13 +167,31 @@ impl AudioSession {
             .collect()
     }
 
+    /// Sinaliza parada imediata para todas as fontes (sem bloquear), fixando o
+    /// instante final para alinhar a cauda ao vídeo.
+    pub fn signal_stop(&mut self, end_at: Option<Instant>) {
+        for handle in &mut self.handles {
+            handle.signal_stop(end_at);
+        }
+    }
+
     /// Para todas as capturas, drena o que falta e fecha os arquivos.
     pub fn stop(self) -> Result<Vec<AudioSummary>> {
+        self.stop_at(None)
+    }
+
+    /// Para todas as capturas alinhando a cauda final ao instante `end_at`.
+    pub fn stop_at(self, end_at: Option<Instant>) -> Result<Vec<AudioSummary>> {
+        let mut handles = self.handles;
+        for handle in &mut handles {
+            handle.signal_stop(end_at);
+        }
+
         let mut summaries = Vec::new();
         let mut error: Option<anyhow::Error> = None;
 
-        for handle in self.handles {
-            match handle.stop() {
+        for handle in handles {
+            match handle.stop_at(end_at) {
                 Ok(summary) => summaries.push(summary),
                 Err(err) => {
                     log::warn!("falha ao finalizar uma faixa de áudio: {err:#}");
@@ -197,6 +220,7 @@ impl AudioSession {
 pub struct AudioHandle {
     pub(crate) role: AudioRole,
     pub(crate) stop: Option<Sender<()>>,
+    pub(crate) end_at: Arc<Mutex<Option<Instant>>>,
     pub(crate) capture: Option<JoinHandle<Result<()>>>,
     pub(crate) writer: Option<JoinHandle<Result<AudioSummary>>>,
     pub(crate) output: PathBuf,
@@ -211,11 +235,27 @@ impl AudioHandle {
         &self.output
     }
 
-    /// Para a captura, drena o que falta e fecha o arquivo.
-    pub fn stop(mut self) -> Result<AudioSummary> {
+    /// Sinaliza parada imediata sem aguardar as threads, registrando `end_at`.
+    pub fn signal_stop(&mut self, end_at: Option<Instant>) {
+        if let Some(at) = end_at
+            && let Ok(mut guard) = self.end_at.lock()
+            && guard.is_none()
+        {
+            *guard = Some(at);
+        }
         if let Some(stop) = self.stop.take() {
             let _ = stop.try_send(());
         }
+    }
+
+    /// Para a captura, drena o que falta e fecha o arquivo.
+    pub fn stop(self) -> Result<AudioSummary> {
+        self.stop_at(None)
+    }
+
+    /// Para a captura, drena até `end_at` (se fornecido) e fecha o arquivo.
+    pub fn stop_at(mut self, end_at: Option<Instant>) -> Result<AudioSummary> {
+        self.signal_stop(end_at);
 
         if let Some(capture) = self.capture.take() {
             capture

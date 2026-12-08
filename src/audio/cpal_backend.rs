@@ -16,8 +16,8 @@
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,7 +32,7 @@ use super::{
 };
 use crate::encoder::ffmpeg::{ffmpeg_bin, ffmpeg_command};
 
-const QUEUE_BLOCKS: usize = 8;
+const QUEUE_BLOCKS: usize = 32;
 /// Dispositivos Bluetooth podem levar segundos para abrir o endpoint.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_INIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -41,6 +41,22 @@ const STREAM_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Limite de ganho aceito pelo backend (0% a 400% na UI).
 const MAX_GAIN: f32 = 4.0;
+/// Latência acima disto indica driver WASAPI sem `qpc_position` válido (ex.: 0).
+const MAX_VALID_ENDPOINT_LATENCY: Duration = Duration::from_millis(500);
+const MIN_OFFSET_MS: i32 = -500;
+const MAX_OFFSET_MS: i32 = 500;
+/// Limite de lacuna real durante streaming contínuo: 50 ms (`rate / 20`).
+const GAP_THRESHOLD_DIVISOR: u64 = 20;
+/// Margem atrás do relógio de parede em `Timeout` (200 ms = `rate / 5`) para
+/// não inserir silêncio antes de um pacote atrasado no endpoint WASAPI.
+const TIMEOUT_MARGIN_DIVISOR: u64 = 5;
+/// Limite de segurança de preenchimento de silêncio por bloco/cauda.
+const MAX_SILENCE_FILL_SECS: u64 = 15;
+
+struct AudioBlock {
+    samples: Vec<f32>,
+    captured_at: Instant,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Spec {
@@ -128,7 +144,14 @@ pub fn start(request: &AudioRequest) -> Result<AudioSession> {
             continue;
         };
 
-        match start_one(role, device, output, gain) {
+        match start_one(
+            role,
+            device,
+            output,
+            gain,
+            request.session_start,
+            request.offset_ms,
+        ) {
             Ok(handle) => session.handles.push(handle),
             Err(err) => {
                 log::warn!("áudio {} indisponível: {err:#}", role.label());
@@ -156,6 +179,8 @@ fn start_one(
     device_name: &str,
     output: PathBuf,
     gain: f32,
+    session_start: Option<Instant>,
+    offset_ms: i32,
 ) -> Result<AudioHandle> {
     let source = match role {
         AudioRole::Microphone => AudioSource::Microphone,
@@ -178,9 +203,12 @@ fn start_one(
     let sample_format = supported.sample_format();
     let config = supported.config();
     let gain = gain.clamp(0.0, MAX_GAIN);
+    let offset_ms = offset_ms.clamp(MIN_OFFSET_MS, MAX_OFFSET_MS);
 
     let stats = Arc::new(Stats::default());
-    let (samples_tx, samples_rx) = bounded::<Vec<f32>>(QUEUE_BLOCKS);
+    let end_at = Arc::new(Mutex::new(None));
+    let (samples_tx, samples_rx) = bounded::<AudioBlock>(QUEUE_BLOCKS);
+    let (recycle_tx, recycle_rx) = bounded::<Vec<f32>>(QUEUE_BLOCKS);
     let (stop_tx, stop_rx) = bounded::<()>(1);
     let (ready_tx, ready_rx) = bounded::<std::result::Result<(), String>>(1);
     // Marca o instante em que o dispositivo começou a entregar áudio: o
@@ -190,6 +218,7 @@ fn start_one(
     // 1) escritor: ffmpeg AAC lendo f32le do stdin.
     let writer_output = output.clone();
     let writer_stats = stats.clone();
+    let writer_end_at = end_at.clone();
     let writer = thread::Builder::new()
         .name(format!("deskrec-audio-{}-writer", role.suffix()))
         .spawn(move || {
@@ -198,7 +227,11 @@ fn start_one(
                 spec,
                 &writer_output,
                 samples_rx,
+                recycle_tx,
                 started_rx,
+                session_start,
+                offset_ms,
+                writer_end_at,
                 writer_stats,
                 gain,
             )
@@ -216,14 +249,20 @@ fn start_one(
             let device = find_device(&host, source, &capture_name)?;
             log::debug!("dispositivo de áudio aberto: {capture_name}");
 
-            let stream =
-                match build_stream(&device, &config, sample_format, samples_tx, capture_stats) {
-                    Ok(stream) => stream,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(format!("{err:#}")));
-                        return Err(err);
-                    }
-                };
+            let stream = match build_stream(
+                &device,
+                &config,
+                sample_format,
+                samples_tx,
+                recycle_rx,
+                capture_stats,
+            ) {
+                Ok(stream) => stream,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(format!("{err:#}")));
+                    return Err(err);
+                }
+            };
 
             stream
                 .play()
@@ -232,10 +271,11 @@ fn start_one(
             let _ = started_tx.send(());
             let _ = ready_tx.send(Ok(()));
             log::info!(
-                "captura de áudio iniciada: {capture_name} ({} Hz, {} canais, {:+.0}%)",
+                "captura de áudio iniciada: {capture_name} ({} Hz, {} canais, {:+.0}%, offset {} ms)",
                 spec.sample_rate,
                 spec.channels,
-                (gain - 1.0) * 100.0
+                (gain - 1.0) * 100.0,
+                offset_ms
             );
 
             // Fica aqui até o `stop` (ou até o canal fechar).
@@ -272,6 +312,7 @@ fn start_one(
     Ok(AudioHandle {
         role,
         stop: Some(stop_tx),
+        end_at,
         capture: Some(capture),
         writer: Some(writer),
         output,
@@ -301,15 +342,16 @@ fn build_stream(
     device: &cpal::Device,
     config: &StreamConfig,
     sample_format: SampleFormat,
-    samples: Sender<Vec<f32>>,
+    samples: Sender<AudioBlock>,
+    recycle_rx: Receiver<Vec<f32>>,
     stats: Arc<Stats>,
 ) -> Result<cpal::Stream> {
     match sample_format {
-        SampleFormat::F32 => build_typed::<f32>(device, config, samples, stats),
-        SampleFormat::I16 => build_typed::<i16>(device, config, samples, stats),
-        SampleFormat::U16 => build_typed::<u16>(device, config, samples, stats),
-        SampleFormat::I32 => build_typed::<i32>(device, config, samples, stats),
-        SampleFormat::F64 => build_typed::<f64>(device, config, samples, stats),
+        SampleFormat::F32 => build_typed::<f32>(device, config, samples, recycle_rx, stats),
+        SampleFormat::I16 => build_typed::<i16>(device, config, samples, recycle_rx, stats),
+        SampleFormat::U16 => build_typed::<u16>(device, config, samples, recycle_rx, stats),
+        SampleFormat::I32 => build_typed::<i32>(device, config, samples, recycle_rx, stats),
+        SampleFormat::F64 => build_typed::<f64>(device, config, samples, recycle_rx, stats),
         other => bail!("formato de amostra não suportado pelo DeskRec: {other}"),
     }
 }
@@ -317,35 +359,51 @@ fn build_stream(
 fn build_typed<T>(
     device: &cpal::Device,
     config: &StreamConfig,
-    samples: Sender<Vec<f32>>,
+    samples: Sender<AudioBlock>,
+    recycle_rx: Receiver<Vec<f32>>,
     stats: Arc<Stats>,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + Send + 'static,
     f32: FromSample<T>,
 {
-    // Reaproveita o buffer entre callbacks; só aloca quando o bloco é maior.
+    // Reaproveita o buffer entre callbacks; quando há reciclagem do escritor,
+    // evita realocações no callback de tempo real.
     let mut scratch: Vec<f32> = Vec::new();
 
     device
         .build_input_stream(
             config,
-            move |data: &[T], _info: &cpal::InputCallbackInfo| {
-                scratch.clear();
-                scratch.reserve(data.len());
-                scratch.extend(data.iter().map(|sample| sample.to_sample::<f32>()));
+            move |data: &[T], info: &cpal::InputCallbackInfo| {
+                let now = Instant::now();
+                let ts = info.timestamp();
+                let endpoint_latency = ts
+                    .callback
+                    .duration_since(&ts.capture)
+                    .filter(|&lat| lat <= MAX_VALID_ENDPOINT_LATENCY)
+                    .unwrap_or_default();
+                let captured_at = now.checked_sub(endpoint_latency).unwrap_or(now);
 
-                let block = std::mem::take(&mut scratch);
+                let mut buf = recycle_rx
+                    .try_recv()
+                    .unwrap_or_else(|_| std::mem::take(&mut scratch));
+                buf.clear();
+                buf.reserve(data.len());
+                buf.extend(data.iter().map(|sample| sample.to_sample::<f32>()));
+
+                let len = buf.len() as u64;
+                let block = AudioBlock {
+                    samples: buf,
+                    captured_at,
+                };
                 match samples.try_send(block) {
                     Ok(()) => {
-                        stats
-                            .captured
-                            .fetch_add(data.len() as u64, Ordering::Relaxed);
+                        stats.captured.fetch_add(len, Ordering::Relaxed);
                     }
                     // Fila cheia: descarta o bloco inteiro, sem travar o áudio.
                     Err(TrySendError::Full(block)) | Err(TrySendError::Disconnected(block)) => {
                         stats.dropped_blocks.fetch_add(1, Ordering::Relaxed);
-                        scratch = block;
+                        scratch = block.samples;
                     }
                 }
             },
@@ -355,13 +413,170 @@ where
         .map_err(|err| anyhow::anyhow!("falha ao abrir o stream de áudio: {err}"))
 }
 
+fn timeline_frames(instant: Instant, anchor: Instant, offset_ms: i32, rate: u64) -> i64 {
+    let clamped_offset = offset_ms.clamp(MIN_OFFSET_MS, MAX_OFFSET_MS);
+    let delta_secs = if instant >= anchor {
+        instant.duration_since(anchor).as_secs_f64()
+    } else {
+        -anchor.duration_since(instant).as_secs_f64()
+    };
+    let shifted_secs = delta_secs + f64::from(clamped_offset) / 1000.0;
+    (shifted_secs * rate as f64).round() as i64
+}
+
+fn write_silence_frames<W: Write>(
+    writer: &mut W,
+    silence: &mut Vec<u8>,
+    frames: u64,
+    channels: u64,
+    rate: u64,
+    stats: &Stats,
+) -> Result<u64> {
+    let mut remaining = frames.min(rate * MAX_SILENCE_FILL_SECS);
+    let mut written = 0u64;
+    let chunk_cap = rate.max(1);
+
+    while remaining > 0 {
+        let chunk = remaining.min(chunk_cap);
+        let sample_count = (chunk * channels) as usize;
+        silence.resize(sample_count * 4, 0);
+        writer
+            .write_all(silence)
+            .context("falha ao escrever silêncio no ffmpeg")?;
+        stats
+            .written
+            .fetch_add(sample_count as u64, Ordering::Relaxed);
+        written += chunk;
+        remaining -= chunk;
+    }
+
+    Ok(written)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pump_audio<W: Write>(
+    writer: &mut W,
+    spec: Spec,
+    blocks: &Receiver<AudioBlock>,
+    recycle_tx: Option<&Sender<Vec<f32>>>,
+    anchor: Instant,
+    offset_ms: i32,
+    end_at: &Mutex<Option<Instant>>,
+    stats: &Stats,
+    gain: f32,
+) -> Result<u64> {
+    let mut bytes: Vec<u8> = Vec::with_capacity(4096);
+    let mut silence: Vec<u8> = Vec::new();
+
+    let channels = u64::from(spec.channels.max(1));
+    let rate = u64::from(spec.sample_rate.max(1));
+    let mut frames_written: u64 = 0;
+    let mut seen_block = false;
+    let mut was_idle = false;
+    let mut frames_to_skip: u64 = 0;
+
+    loop {
+        match blocks.recv_timeout(PAD_TICK) {
+            Ok(block) => {
+                let target = timeline_frames(block.captured_at, anchor, offset_ms, rate);
+
+                if !seen_block {
+                    seen_block = true;
+                    was_idle = false;
+                    if target > frames_written as i64 {
+                        let gap = target as u64 - frames_written;
+                        frames_written +=
+                            write_silence_frames(writer, &mut silence, gap, channels, rate, stats)?;
+                    } else if target < frames_written as i64 && frames_written == 0 {
+                        frames_to_skip = (-target) as u64;
+                    }
+                } else if was_idle {
+                    was_idle = false;
+                    if target > frames_written as i64 {
+                        let gap = target as u64 - frames_written;
+                        frames_written +=
+                            write_silence_frames(writer, &mut silence, gap, channels, rate, stats)?;
+                    }
+                } else if target > (frames_written + rate / GAP_THRESHOLD_DIVISOR) as i64 {
+                    // Lacuna real durante streaming contínuo (ex.: blocos descartados).
+                    // Nunca compara `Instant::now()`, evitando silêncio espúrio por carga.
+                    let gap = target as u64 - frames_written;
+                    frames_written +=
+                        write_silence_frames(writer, &mut silence, gap, channels, rate, stats)?;
+                }
+
+                let total_frames = block.samples.len() as u64 / channels;
+                let skip_now = frames_to_skip.min(total_frames);
+                frames_to_skip -= skip_now;
+
+                let start_sample = (skip_now * channels) as usize;
+                let slice = &block.samples[start_sample..];
+                if !slice.is_empty() {
+                    bytes.clear();
+                    bytes.reserve(slice.len() * 4);
+                    for sample in slice {
+                        // Ganho por fonte, com corte em ±1.0 para não mandar amostras
+                        // fora da faixa ao encoder.
+                        let value = (sample * gain).clamp(-1.0, 1.0);
+                        bytes.extend_from_slice(&value.to_le_bytes());
+                    }
+                    writer
+                        .write_all(&bytes)
+                        .context("falha ao enviar áudio para o ffmpeg")?;
+
+                    frames_written += slice.len() as u64 / channels;
+                    stats
+                        .written
+                        .fetch_add(slice.len() as u64, Ordering::Relaxed);
+                }
+
+                if let Some(recycle) = recycle_tx {
+                    let _ = recycle.try_send(block.samples);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                was_idle = true;
+                // Loopback WASAPI só entrega pacotes quando há som tocando. Em
+                // silêncio (timeout), preenchemos mantendo margem conservadora
+                // para não avançar à frente de um pacote em trânsito no endpoint.
+                let now_target = timeline_frames(Instant::now(), anchor, offset_ms, rate);
+                let safe_target = now_target - (rate / TIMEOUT_MARGIN_DIVISOR) as i64;
+                if safe_target > (frames_written + rate / GAP_THRESHOLD_DIVISOR) as i64 {
+                    let gap = safe_target as u64 - frames_written;
+                    frames_written +=
+                        write_silence_frames(writer, &mut silence, gap, channels, rate, stats)?;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    // Cauda final até o instante em que o usuário pediu para encerrar.
+    let stop_instant = end_at
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .unwrap_or_else(Instant::now);
+    let end_target = timeline_frames(stop_instant, anchor, offset_ms, rate);
+    if end_target > frames_written as i64 {
+        let tail = end_target as u64 - frames_written;
+        frames_written += write_silence_frames(writer, &mut silence, tail, channels, rate, stats)?;
+    }
+
+    Ok(frames_written)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_aac(
     role: AudioRole,
     spec: Spec,
     output: &Path,
-    blocks: Receiver<Vec<f32>>,
+    blocks: Receiver<AudioBlock>,
+    recycle_tx: Sender<Vec<f32>>,
     started_rx: Receiver<()>,
+    session_start: Option<Instant>,
+    offset_ms: i32,
+    end_at: Arc<Mutex<Option<Instant>>>,
     stats: Arc<Stats>,
     gain: f32,
 ) -> Result<AudioSummary> {
@@ -389,62 +604,24 @@ fn write_aac(
         1 << 18,
         child.stdin.take().context("stdin do áudio indisponível")?,
     );
-    let mut bytes: Vec<u8> = Vec::with_capacity(4096);
-    let mut silence: Vec<u8> = Vec::new();
-
-    let channels = u64::from(spec.channels.max(1));
-    let rate = u64::from(spec.sample_rate);
-    let mut frames_written: u64 = 0;
 
     // Só começa a contar quando a captura realmente abriu o dispositivo.
     if started_rx.recv().is_err() {
         bail!("captura de áudio não iniciou; nenhum arquivo foi gerado");
     }
-    let started = Instant::now();
+    let anchor = session_start.unwrap_or_else(Instant::now);
 
-    loop {
-        let block = match blocks.recv_timeout(PAD_TICK) {
-            Ok(block) => Some(block),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => break,
-        };
-
-        // Loopback WASAPI só entrega pacotes quando há som tocando. Sem este
-        // preenchimento o áudio ficaria mais curto que o vídeo (e dessincronizado
-        // no mux). Mantemos a linha do tempo real, com no máximo 1 s por vez.
-        let expected_frames = (started.elapsed().as_secs_f64() * rate as f64) as u64;
-        if expected_frames > frames_written + rate / 20 {
-            let deficit = (expected_frames - frames_written).min(rate);
-            let sample_count = (deficit * channels) as usize;
-            silence.resize(sample_count * 4, 0);
-            stdin
-                .write_all(&silence)
-                .context("falha ao escrever silêncio no ffmpeg")?;
-            frames_written += deficit;
-            stats
-                .written
-                .fetch_add(sample_count as u64, Ordering::Relaxed);
-        }
-
-        if let Some(block) = block {
-            bytes.clear();
-            bytes.reserve(block.len() * 4);
-            for sample in &block {
-                // Ganho por fonte, com corte em ±1.0 para não mandar amostras
-                // fora da faixa ao encoder.
-                let value = (sample * gain).clamp(-1.0, 1.0);
-                bytes.extend_from_slice(&value.to_le_bytes());
-            }
-            stdin
-                .write_all(&bytes)
-                .context("falha ao enviar áudio para o ffmpeg")?;
-
-            frames_written += block.len() as u64 / channels;
-            stats
-                .written
-                .fetch_add(block.len() as u64, Ordering::Relaxed);
-        }
-    }
+    pump_audio(
+        &mut stdin,
+        spec,
+        &blocks,
+        Some(&recycle_tx),
+        anchor,
+        offset_ms,
+        &end_at,
+        &stats,
+        gain,
+    )?;
 
     let flush = stdin.flush();
     drop(stdin); // EOF: o ffmpeg fecha o .m4a
@@ -482,4 +659,165 @@ fn write_aac(
         bytes,
         dropped_blocks: stats.dropped_blocks.load(Ordering::Relaxed),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_f32le(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    }
+
+    #[test]
+    fn delayed_writer_does_not_inject_spurious_silence() {
+        let spec = Spec {
+            sample_rate: 1000,
+            channels: 1,
+        };
+        let anchor = Instant::now();
+        let (tx, rx) = bounded(16);
+
+        // 5 blocos consecutivos de 20 ms cada = 100 ms (100 amostras).
+        for i in 0..5u64 {
+            tx.send(AudioBlock {
+                samples: vec![0.5; 20],
+                captured_at: anchor + Duration::from_millis(i * 20),
+            })
+            .unwrap();
+        }
+        drop(tx);
+
+        // Simula thread de escrita atrasada 120 ms antes de drenar a fila.
+        thread::sleep(Duration::from_millis(120));
+
+        let end_at = Mutex::new(Some(anchor + Duration::from_millis(100)));
+        let stats = Stats::default();
+        let mut out = Vec::new();
+        let frames =
+            pump_audio(&mut out, spec, &rx, None, anchor, 0, &end_at, &stats, 1.0).unwrap();
+
+        assert_eq!(frames, 100, "nenhum silêncio espúrio deve ser inserido");
+        let decoded = decode_f32le(&out);
+        assert_eq!(decoded.len(), 100);
+        assert!(decoded.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+    }
+
+    #[test]
+    fn session_anchor_aligns_initial_silence_delta() {
+        let spec = Spec {
+            sample_rate: 1000,
+            channels: 1,
+        };
+        let anchor = Instant::now();
+        let (tx, rx) = bounded(4);
+
+        tx.send(AudioBlock {
+            samples: vec![0.75; 50],
+            captured_at: anchor + Duration::from_millis(250),
+        })
+        .unwrap();
+        drop(tx);
+
+        let end_at = Mutex::new(Some(anchor + Duration::from_millis(300)));
+        let stats = Stats::default();
+        let mut out = Vec::new();
+        let frames =
+            pump_audio(&mut out, spec, &rx, None, anchor, 0, &end_at, &stats, 1.0).unwrap();
+
+        assert_eq!(frames, 300);
+        let decoded = decode_f32le(&out);
+        assert!(decoded[..250].iter().all(|&s| s == 0.0));
+        assert!(decoded[250..300].iter().all(|&s| (s - 0.75).abs() < 1e-6));
+    }
+
+    #[test]
+    fn negative_offset_trims_initial_samples() {
+        let spec = Spec {
+            sample_rate: 1000,
+            channels: 1,
+        };
+        let anchor = Instant::now();
+        let (tx, rx) = bounded(4);
+
+        let mut samples = vec![0.25; 100];
+        samples.extend(vec![0.8; 50]);
+        tx.send(AudioBlock {
+            samples,
+            captured_at: anchor,
+        })
+        .unwrap();
+        drop(tx);
+
+        // `end_at` alinhado à duração pós-corte (50 ms).
+        let end_at = Mutex::new(Some(anchor + Duration::from_millis(150)));
+        let stats = Stats::default();
+        let mut out = Vec::new();
+        let frames = pump_audio(
+            &mut out, spec, &rx, None, anchor, -100, &end_at, &stats, 1.0,
+        )
+        .unwrap();
+
+        assert_eq!(frames, 50);
+        let decoded = decode_f32le(&out);
+        assert!(decoded.iter().all(|&s| (s - 0.8).abs() < 1e-6));
+    }
+
+    #[test]
+    fn positive_offset_adds_leading_silence() {
+        let spec = Spec {
+            sample_rate: 1000,
+            channels: 1,
+        };
+        let anchor = Instant::now();
+        let (tx, rx) = bounded(4);
+
+        tx.send(AudioBlock {
+            samples: vec![0.4; 50],
+            captured_at: anchor,
+        })
+        .unwrap();
+        drop(tx);
+
+        let end_at = Mutex::new(Some(anchor + Duration::from_millis(50)));
+        let stats = Stats::default();
+        let mut out = Vec::new();
+        let frames =
+            pump_audio(&mut out, spec, &rx, None, anchor, 100, &end_at, &stats, 1.0).unwrap();
+
+        assert_eq!(frames, 150);
+        let decoded = decode_f32le(&out);
+        assert!(decoded[..100].iter().all(|&s| s == 0.0));
+        assert!(decoded[100..150].iter().all(|&s| (s - 0.4).abs() < 1e-6));
+    }
+
+    #[test]
+    fn idle_timeout_and_end_tail_keep_duration_aligned() {
+        let spec = Spec {
+            sample_rate: 1000,
+            channels: 1,
+        };
+        let anchor = Instant::now();
+        let (tx, rx) = bounded::<AudioBlock>(4);
+
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            drop(tx);
+        });
+
+        let end_at = Mutex::new(Some(anchor + Duration::from_millis(200)));
+        let stats = Stats::default();
+        let mut out = Vec::new();
+        let frames =
+            pump_audio(&mut out, spec, &rx, None, anchor, 0, &end_at, &stats, 1.0).unwrap();
+
+        assert_eq!(frames, 200);
+        let decoded = decode_f32le(&out);
+        assert!(decoded.iter().all(|&s| s == 0.0));
+    }
 }

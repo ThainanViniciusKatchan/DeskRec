@@ -1,4 +1,3 @@
-
 //!
 //! Pré-visualização ao vivo da fonte selecionada (tela, janela ou câmera).
 //!

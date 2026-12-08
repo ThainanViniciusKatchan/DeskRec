@@ -1,4 +1,3 @@
-
 //! Tipos compartilhados do encoder e o wrapper do processo FFmpeg.
 //!
 //! O encoder **não** converte pixels: os frames chegam no formato nativo do
@@ -7,7 +6,7 @@
 
 pub mod ffmpeg;
 
-pub use ffmpeg::FfmpegWriter;
+pub use ffmpeg::{FfmpegWriter, warm_up_hardware_encoders};
 
 use std::path::PathBuf;
 
@@ -67,7 +66,12 @@ impl VideoCodec {
 
     /// Precisa ser rápido o bastante para acompanhar a captura em tempo real.
     pub const fn preset(self) -> &'static str {
-        "veryfast"
+        "superfast"
+    }
+
+    /// Preset ajustado conforme a carga esperada (`ultrafast` para câmera).
+    pub const fn preset_for(self, fast: bool) -> &'static str {
+        if fast { "ultrafast" } else { self.preset() }
     }
 }
 
@@ -120,6 +124,8 @@ pub struct VideoSpec {
     pub format: PixelFormat,
     pub codec: VideoCodec,
     pub container: Container,
+    /// Usa preset mais leve em software (ex.: fonte de câmera em notebook).
+    pub fast_preset: bool,
 }
 
 impl VideoSpec {
