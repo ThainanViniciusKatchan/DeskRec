@@ -6,6 +6,12 @@ export struct MonitorItem {
     details: string,
 }
 
+export struct LayoutItem {
+    name: string,
+    details: string,
+    shortcut: string,
+}
+
 export struct DesktopIconItem {
     name: string,
     visible: bool,
@@ -346,6 +352,7 @@ component SidebarNavItem inherits Rectangle {
 component SourceRow inherits Rectangle {
     in property <string> name: "";
     in property <string> details: "";
+    in property <string> badge: "";
     in property <bool> selected: false;
     in property <bool> interactive: true;
     callback clicked();
@@ -391,12 +398,118 @@ component SourceRow inherits Rectangle {
             overflow: elide;
             horizontal-stretch: 1;
         }
+        if root.badge != "" : VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                height: 20px;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: root.selected ? Tokens.accent-border : Tokens.border-subtle;
+                background: root.selected ? Tokens.bg-app : Tokens.bg-elevated;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+
+                    Text {
+                        text: root.badge;
+                        color: root.selected ? Tokens.selected-detail : Tokens.text-secondary;
+                        font-size: 10px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
     }
 
     ta := TouchArea {
         enabled: root.interactive;
         mouse-cursor: root.interactive ? pointer : default;
         clicked => { root.clicked(); }
+    }
+}
+
+component ShortcutRecorder inherits Rectangle {
+    in property <string> shortcut: "";
+    in-out property <bool> capturing: false;
+    in property <bool> interactive: true;
+    callback capture-changed(bool);
+    callback key-captured(string, bool, bool, bool, bool);
+
+    height: 32px;
+    border-radius: 6px;
+    opacity: root.interactive ? 1.0 : 0.55;
+    border-width: 1px;
+    border-color: root.capturing ? Tokens.accent-border
+                : (fs.has-focus ? Tokens.accent : Tokens.border);
+    background: root.capturing ? Tokens.accent-soft
+              : (ta.has-hover && root.interactive ? Tokens.bg-hover : Tokens.bg-app);
+
+    animate background, border-color { duration: 120ms; easing: ease-out; }
+
+    changed capturing => {
+        if !root.capturing && fs.has-focus {
+            fs.clear-focus();
+        }
+    }
+
+    fs := FocusScope {
+        enabled: root.interactive;
+
+        changed has-focus => {
+            if !self.has-focus && root.capturing {
+                root.capturing = false;
+                root.capture-changed(false);
+            }
+        }
+
+        key-pressed(event) => {
+            if !root.capturing {
+                return reject;
+            }
+            root.key-captured(
+                event.text,
+                event.modifiers.control,
+                event.modifiers.alt,
+                event.modifiers.shift,
+                event.modifiers.meta,
+            );
+            accept
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+
+        Text {
+            text: root.capturing ? "Pressione o atalho… (Esc cancela)"
+                : (root.shortcut != "" ? root.shortcut : "Nenhum atalho — clique para definir");
+            color: root.capturing ? Tokens.on-accent
+                 : (root.shortcut != "" ? Tokens.text-primary : Tokens.text-muted);
+            font-size: 12px;
+            font-weight: root.capturing || root.shortcut != "" ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.interactive;
+        mouse-cursor: root.interactive ? pointer : default;
+        clicked => {
+            if root.capturing {
+                root.capturing = false;
+                root.capture-changed(false);
+            } else {
+                fs.focus();
+                root.capturing = true;
+                root.capture-changed(true);
+            }
+        }
     }
 }
 
@@ -943,9 +1056,11 @@ export component AppWindow inherits Window {
     private property <int> general-section: 0;  // 0 = Saída, 1 = Ambiente ao gravar, 2 = Controles e sistema
 
     // ---------- layouts de gravação ----------
-    in-out property <[MonitorItem]> layouts: [];
+    in-out property <[LayoutItem]> layouts: [];
     in-out property <int> selected-layout: 0;
     in-out property <string> layout-name: "";
+    in-out property <string> layout-shortcut: "";
+    in-out property <bool> shortcut-capturing: false;
 
     // ---------- fonte de vídeo ----------
     in-out property <int> video-source: 0;
@@ -1014,6 +1129,9 @@ export component AppWindow inherits Window {
     callback layout-new-clicked();
     callback layout-duplicate-clicked();
     callback layout-delete-clicked();
+    callback layout-shortcut-capture-changed(bool);
+    callback layout-shortcut-captured(string, bool, bool, bool, bool);
+    callback layout-shortcut-cleared();
     callback desktop-icons-toggled();
     callback taskbar-hide-toggled();
     callback floating-widget-toggled();
@@ -1119,6 +1237,7 @@ export component AppWindow inherits Window {
                                 for item[index] in root.layouts : SourceRow {
                                     name: item.name;
                                     details: item.details;
+                                    badge: item.shortcut;
                                     selected: root.selected-layout == index;
                                     interactive: true;
                                     clicked => { root.layout-selected(index); }
@@ -1261,7 +1380,13 @@ export component AppWindow inherits Window {
                     text: "← Voltar";
                     width: 88px;
                     height: 36px;
-                    clicked => { root.page = 0; }
+                    clicked => {
+                        if root.shortcut-capturing {
+                            root.shortcut-capturing = false;
+                            root.layout-shortcut-capture-changed(false);
+                        }
+                        root.page = 0;
+                    }
                 }
 
                 Rectangle {
@@ -1286,7 +1411,13 @@ export component AppWindow inherits Window {
                             horizontal-stretch: 1;
                             label: "Geral e Saída";
                             active: root.settings-tab == 1;
-                            clicked => { root.settings-tab = 1; }
+                            clicked => {
+                                if root.shortcut-capturing {
+                                    root.shortcut-capturing = false;
+                                    root.layout-shortcut-capture-changed(false);
+                                }
+                                root.settings-tab = 1;
+                            }
                         }
                     }
                 }
@@ -1387,6 +1518,7 @@ export component AppWindow inherits Window {
                                     for item[index] in root.layouts : SourceRow {
                                         name: item.name;
                                         details: item.details;
+                                        badge: item.shortcut;
                                         selected: root.selected-layout == index;
                                         interactive: true;
                                         clicked => { root.layout-selected(index); }
@@ -1443,6 +1575,32 @@ export component AppWindow inherits Window {
                                     placeholder-text: "Ex.: Aula, Gameplay, Reunião…";
                                     enabled: !root.recording;
                                     edited(text) => { root.settings-changed(); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                height: 32px;
+                                spacing: 10px;
+
+                                FieldLabel { text: "Atalho"; width: 44px; }
+                                ShortcutRecorder {
+                                    horizontal-stretch: 1;
+                                    shortcut: root.layout-shortcut;
+                                    capturing <=> root.shortcut-capturing;
+                                    interactive: !root.recording;
+                                    capture-changed(active) => {
+                                        root.layout-shortcut-capture-changed(active);
+                                    }
+                                    key-captured(text, ctrl, alt, shift, meta) => {
+                                        root.layout-shortcut-captured(text, ctrl, alt, shift, meta);
+                                    }
+                                }
+                                ActionButton {
+                                    text: "Limpar";
+                                    variant: 3;
+                                    height: 32px;
+                                    enabled: !root.recording && root.layout-shortcut != "";
+                                    clicked => { root.layout-shortcut-cleared(); }
                                 }
                             }
 
@@ -2574,7 +2732,7 @@ export component TrayIcon inherits SystemTrayIcon {
     in property <bool> stopping: false;
     in property <bool> window-visible: true;
     in property <bool> floating-widget-visible: false;
-    in property <[MonitorItem]> layouts: [];
+    in property <[LayoutItem]> layouts: [];
     in property <int> selected-layout: 0;
 
     callback start-clicked();
@@ -2611,7 +2769,7 @@ export component TrayIcon inherits SystemTrayIcon {
         if root.layouts.length > 0 : Menu {
             title: "Layouts";
             for item[index] in root.layouts : MenuItem {
-                title: item.name;
+                title: item.shortcut != "" ? item.name + " (" + item.shortcut + ")" : item.name;
                 checkable: true;
                 checked: root.selected-layout == index;
                 enabled: !root.stopping;
@@ -2649,7 +2807,7 @@ export component FloatingWidget inherits Window {
 
     in property <string> elapsed-text: "00:00:00";
     in property <bool> stopping: false;
-    in property <[MonitorItem]> layouts: [];
+    in property <[LayoutItem]> layouts: [];
     in property <int> selected-layout: 0;
     in property <string> active-layout-name: "Layout padrão";
 

@@ -11,6 +11,7 @@
 //! aviso. A escrita é atômica (arquivo temporário + rename) para não deixar um
 //! JSON truncado se o processo morrer no meio.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -128,6 +129,8 @@ pub struct RecordingLayout {
     pub audio_offset_ms: i32,
     /// `true` = descarta frames quando o encoder não acompanha a captura.
     pub drop_frames: bool,
+    /// Atalho global de teclado para ativar este layout (ex.: `"Ctrl+Alt+1"`).
+    pub shortcut: Option<String>,
     pub overlay: CameraOverlay,
 }
 
@@ -150,6 +153,7 @@ impl Default for RecordingLayout {
             audio_separate: true,
             audio_offset_ms: 0,
             drop_frames: true,
+            shortcut: None,
             overlay: CameraOverlay::default(),
         }
     }
@@ -171,6 +175,11 @@ impl RecordingLayout {
         self.audio_mic_volume = self.audio_mic_volume.min(400);
         self.audio_system_volume = self.audio_system_volume.min(400);
         self.audio_offset_ms = self.audio_offset_ms.clamp(-500, 500);
+        self.shortcut = self
+            .shortcut
+            .as_deref()
+            .and_then(crate::hotkeys::Shortcut::parse)
+            .map(|shortcut| shortcut.canonical());
         self.overlay = self.overlay.sanitized();
 
         self
@@ -331,6 +340,18 @@ impl AppSettings {
             .drain(..)
             .map(RecordingLayout::sanitized)
             .collect();
+        let mut seen_shortcuts = HashSet::new();
+        for layout in &mut self.layouts {
+            if let Some(shortcut) = layout.shortcut.as_ref()
+                && !seen_shortcuts.insert(shortcut.clone())
+            {
+                log::warn!(
+                    "atalho duplicado «{shortcut}» ignorado no layout «{}»",
+                    layout.name
+                );
+                layout.shortcut = None;
+            }
+        }
         self.active_layout = self.active_layout.min(self.layouts.len().saturating_sub(1));
         self.visible_desktop_icons =
             crate::shell::normalize_icon_names(&self.visible_desktop_icons);
@@ -443,6 +464,7 @@ mod tests {
             audio_separate: false,
             audio_offset_ms: -120,
             drop_frames: false,
+            shortcut: Some("Ctrl+Alt+1".to_string()),
             overlay: CameraOverlay {
                 enabled: true,
                 camera: Some("ACER HD User Facing".to_string()),
@@ -584,5 +606,34 @@ mod tests {
             settings.visible_desktop_icons,
             vec!["Lixeira".to_string(), "Este Computador".to_string()]
         );
+    }
+
+    #[test]
+    fn duplicate_or_invalid_layout_shortcuts_are_sanitized() {
+        let settings = AppSettings {
+            layouts: vec![
+                RecordingLayout {
+                    name: "Principal".to_string(),
+                    shortcut: Some("alt+ctrl+1".to_string()),
+                    ..RecordingLayout::default()
+                },
+                RecordingLayout {
+                    name: "Câmera".to_string(),
+                    shortcut: Some("Ctrl+Alt+1".to_string()),
+                    ..RecordingLayout::default()
+                },
+                RecordingLayout {
+                    name: "Inválido".to_string(),
+                    shortcut: Some("a".to_string()),
+                    ..RecordingLayout::default()
+                },
+            ],
+            ..AppSettings::default()
+        }
+        .sanitized();
+
+        assert_eq!(settings.layouts[0].shortcut.as_deref(), Some("Ctrl+Alt+1"));
+        assert_eq!(settings.layouts[1].shortcut, None);
+        assert_eq!(settings.layouts[2].shortcut, None);
     }
 }

@@ -35,6 +35,7 @@ use deskrec::capture::{
 };
 use deskrec::config;
 use deskrec::encoder::{self, Container, PixelFormat, VideoCodec};
+use deskrec::hotkeys::{self, CaptureOutcome, HotkeyFailure, HotkeyManager, Shortcut};
 use deskrec::overlay::{CameraSlot, CameraTap, OverlaySink};
 use deskrec::pipeline::{self, PipelineStats, RecordingClock, RecordingConfig, RecordingHandle};
 use deskrec::preview::{PreviewBuffer, PreviewTap};
@@ -47,7 +48,7 @@ use slint::{
     Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel, WindowPosition,
 };
 
-use crate::{AppWindow, DesktopIconItem, FloatingWidget, MonitorItem, TrayIcon};
+use crate::{AppWindow, DesktopIconItem, FloatingWidget, LayoutItem, MonitorItem, TrayIcon};
 
 /// Largura lógica configurada no `FloatingWidget` (`ui/app.slint`).
 const FLOATING_WIDGET_WIDTH: f32 = 540.0;
@@ -245,6 +246,25 @@ pub fn run() -> Result<()> {
     );
     apply_layout(&ui, &active_layout);
 
+    let hotkeys: Rc<RefCell<Option<HotkeyManager>>> = Rc::new(RefCell::new({
+        let weak = ui.as_weak();
+        match HotkeyManager::spawn(move |layout_index| {
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.invoke_layout_selected(layout_index as i32);
+                }
+            });
+        }) {
+            Ok(manager) => Some(manager),
+            Err(err) => {
+                log::warn!("atalhos globais indisponíveis: {err:#}");
+                None
+            }
+        }
+    }));
+    sync_hotkeys(&hotkeys, &ui, &layouts.borrow(), true);
+
     let capturer = Arc::new(Mutex::new(capturer));
     let displays = Rc::new(RefCell::new(displays));
     let windows = Rc::new(RefCell::new(windows));
@@ -430,11 +450,16 @@ pub fn run() -> Result<()> {
         let floating_positioned = floating_positioned.clone();
         let stopping = stopping.clone();
         let camera_scan = camera_scan.clone();
+        let hotkeys = hotkeys.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
             if session.borrow().is_some() || stopping.load(Ordering::Acquire) {
                 return;
+            }
+            if ui.get_shortcut_capturing() {
+                ui.set_shortcut_capturing(false);
+                set_hotkeys_paused(&hotkeys, &ui, &layouts.borrow(), false);
             }
 
             let preview_dirty = preview_dirty.clone();
@@ -1220,11 +1245,16 @@ pub fn run() -> Result<()> {
         let preview_dirty = preview_dirty.clone();
         let desktop_icon_entries = desktop_icon_entries.clone();
         let stopping = stopping.clone();
+        let hotkeys = hotkeys.clone();
 
         move |index| {
             let Some(ui) = weak.upgrade() else { return };
             if stopping.load(Ordering::Acquire) {
                 return;
+            }
+            if ui.get_shortcut_capturing() {
+                ui.set_shortcut_capturing(false);
+                set_hotkeys_paused(&hotkeys, &ui, &layouts.borrow(), false);
             }
 
             let target = index.max(0) as usize;
@@ -1252,6 +1282,8 @@ pub fn run() -> Result<()> {
             let layout = layouts.borrow()[target].clone();
 
             if live_recording {
+                ui.set_layout_name(layout.name.clone().into());
+                ui.set_layout_shortcut(layout.shortcut.clone().unwrap_or_default().into());
                 let result = switch_layout_live(
                     &ui,
                     &layout,
@@ -1319,12 +1351,14 @@ pub fn run() -> Result<()> {
         let active = active.clone();
         let preview_dirty = preview_dirty.clone();
         let desktop_icon_entries = desktop_icon_entries.clone();
+        let hotkeys = hotkeys.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_recording() {
                 return;
             }
+            ui.set_shortcut_capturing(false);
 
             store_active(
                 &ui, &layouts, &active, &displays, &windows, &cameras, &audio,
@@ -1333,6 +1367,7 @@ pub fn run() -> Result<()> {
             let index = active_index(&layouts.borrow(), active.get());
             let mut layout = layouts.borrow()[index].clone();
             layout.name = unique_name(&layouts.borrow(), "Novo layout");
+            layout.shortcut = None;
             let name = layout.name.clone();
             layouts.borrow_mut().push(layout);
 
@@ -1357,6 +1392,7 @@ pub fn run() -> Result<()> {
                 ui.set_selected_layout(index as i32);
                 ui.set_layouts(layout_model(&layouts.borrow()));
             }
+            sync_hotkeys(&hotkeys, &ui, &layouts.borrow(), false);
             persist(&ui, &layouts, active.get(), &desktop_icon_entries);
             ui.set_status_text(
                 format!("Layout «{name}» criado{}.", join_warnings(&warnings)).into(),
@@ -1379,12 +1415,14 @@ pub fn run() -> Result<()> {
         let layouts = layouts.clone();
         let active = active.clone();
         let desktop_icon_entries = desktop_icon_entries.clone();
+        let hotkeys = hotkeys.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_recording() {
                 return;
             }
+            ui.set_shortcut_capturing(false);
 
             store_active(
                 &ui, &layouts, &active, &displays, &windows, &cameras, &audio,
@@ -1394,18 +1432,21 @@ pub fn run() -> Result<()> {
             let mut layout = layouts.borrow()[index].clone();
             let base = format!("{} (cópia)", layout.name);
             layout.name = unique_name(&layouts.borrow(), &base);
+            layout.shortcut = None;
             let name = layout.name.clone();
             layouts.borrow_mut().push(layout);
 
             let index = layouts.borrow().len() - 1;
             active.set(index);
             ui.set_layout_name(name.clone().into());
+            ui.set_layout_shortcut("".into());
             if let (Some(tray), Some(floating)) = (weak_tray.upgrade(), weak_floating.upgrade()) {
                 sync_layouts(&ui, &tray, &floating, &layouts.borrow(), index);
             } else {
                 ui.set_selected_layout(index as i32);
                 ui.set_layouts(layout_model(&layouts.borrow()));
             }
+            sync_hotkeys(&hotkeys, &ui, &layouts.borrow(), false);
             persist(&ui, &layouts, active.get(), &desktop_icon_entries);
             ui.set_status_text(format!("Layout «{name}» criado.").into());
         }
@@ -1429,12 +1470,14 @@ pub fn run() -> Result<()> {
         let active = active.clone();
         let preview_dirty = preview_dirty.clone();
         let desktop_icon_entries = desktop_icon_entries.clone();
+        let hotkeys = hotkeys.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_recording() {
                 return;
             }
+            ui.set_shortcut_capturing(false);
 
             if layouts.borrow().len() <= 1 {
                 ui.set_status_text("É preciso manter ao menos um layout.".into());
@@ -1465,6 +1508,7 @@ pub fn run() -> Result<()> {
                 ui.set_selected_layout(index as i32);
                 ui.set_layouts(layout_model(&layouts.borrow()));
             }
+            sync_hotkeys(&hotkeys, &ui, &layouts.borrow(), false);
             persist(&ui, &layouts, active.get(), &desktop_icon_entries);
             ui.set_status_text(
                 format!(
@@ -1476,6 +1520,126 @@ pub fn run() -> Result<()> {
                 .into(),
             );
             preview_dirty.store(true, Ordering::Relaxed);
+        }
+    });
+
+    ui.on_layout_shortcut_capture_changed({
+        let weak = ui.as_weak();
+        let layouts = layouts.clone();
+        let hotkeys = hotkeys.clone();
+
+        move |capturing| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_recording() && capturing {
+                ui.set_shortcut_capturing(false);
+                return;
+            }
+            set_hotkeys_paused(&hotkeys, &ui, &layouts.borrow(), capturing);
+        }
+    });
+
+    ui.on_layout_shortcut_captured({
+        let weak = ui.as_weak();
+        let weak_tray = tray.as_weak();
+        let weak_floating = floating.as_weak();
+        let layouts = layouts.clone();
+        let active = active.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
+        let hotkeys = hotkeys.clone();
+
+        move |text, ctrl, alt, shift, meta| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_recording() {
+                ui.set_shortcut_capturing(false);
+                set_hotkeys_paused(&hotkeys, &ui, &layouts.borrow(), false);
+                return;
+            }
+
+            match hotkeys::capture_from_slint_key(&text, ctrl, alt, shift, meta) {
+                CaptureOutcome::IgnoreModifierOnly => {}
+                CaptureOutcome::Cancelled => {
+                    ui.set_shortcut_capturing(false);
+                    set_hotkeys_paused(&hotkeys, &ui, &layouts.borrow(), false);
+                    ui.set_status_text("Captura de atalho cancelada.".into());
+                }
+                CaptureOutcome::Invalid(message) => {
+                    ui.set_status_text(message.into());
+                }
+                CaptureOutcome::Cleared => {
+                    apply_shortcut_change(
+                        &ui,
+                        &weak_tray,
+                        &weak_floating,
+                        &layouts,
+                        active.get(),
+                        None,
+                        &hotkeys,
+                        &desktop_icon_entries,
+                        "Atalho do layout removido.".to_string(),
+                    );
+                }
+                CaptureOutcome::Assigned(shortcut) => {
+                    let canonical = shortcut.canonical();
+                    let idx = active_index(&layouts.borrow(), active.get());
+                    if let Some(other) = find_shortcut_conflict(&layouts.borrow(), idx, &canonical)
+                    {
+                        let other_name = other.to_string();
+                        ui.set_shortcut_capturing(false);
+                        set_hotkeys_paused(&hotkeys, &ui, &layouts.borrow(), false);
+                        ui.set_status_text(
+                            format!(
+                                "Atalho {canonical} já está em uso pelo layout «{other_name}»."
+                            )
+                            .into(),
+                        );
+                        return;
+                    }
+                    let layout_name = layouts
+                        .borrow()
+                        .get(idx)
+                        .map(|layout| layout.name.clone())
+                        .unwrap_or_default();
+                    apply_shortcut_change(
+                        &ui,
+                        &weak_tray,
+                        &weak_floating,
+                        &layouts,
+                        idx,
+                        Some(canonical.clone()),
+                        &hotkeys,
+                        &desktop_icon_entries,
+                        format!("Atalho {canonical} atribuído ao layout «{layout_name}»."),
+                    );
+                }
+            }
+        }
+    });
+
+    ui.on_layout_shortcut_cleared({
+        let weak = ui.as_weak();
+        let weak_tray = tray.as_weak();
+        let weak_floating = floating.as_weak();
+        let layouts = layouts.clone();
+        let active = active.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
+        let hotkeys = hotkeys.clone();
+
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_recording() {
+                return;
+            }
+            apply_shortcut_change(
+                &ui,
+                &weak_tray,
+                &weak_floating,
+                &layouts,
+                active.get(),
+                None,
+                &hotkeys,
+                &desktop_icon_entries,
+                "Atalho do layout removido.".to_string(),
+            );
         }
     });
 
@@ -2052,6 +2216,7 @@ pub fn run() -> Result<()> {
             let _ = audio.stop_at(Some(stop_at));
         }
     }
+    *hotkeys.borrow_mut() = None;
     preview_worker.shutdown_and_wait();
     startup_protect.stop();
     ticker.stop();
@@ -2226,6 +2391,138 @@ fn take_audio_for_stop(
     let mut session = guard.session.take()?;
     session.signal_stop(Some(stop_at));
     Some(session)
+}
+
+fn collect_layout_hotkeys(layouts: &[RecordingLayout]) -> Vec<(usize, Shortcut)> {
+    layouts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, layout)| {
+            layout
+                .shortcut
+                .as_deref()
+                .and_then(Shortcut::parse)
+                .map(|shortcut| (index, shortcut))
+        })
+        .collect()
+}
+
+fn find_shortcut_conflict<'a>(
+    layouts: &'a [RecordingLayout],
+    active_idx: usize,
+    candidate: &str,
+) -> Option<&'a str> {
+    layouts
+        .iter()
+        .enumerate()
+        .find(|(idx, layout)| {
+            *idx != active_idx
+                && layout
+                    .shortcut
+                    .as_deref()
+                    .is_some_and(|existing| existing == candidate)
+        })
+        .map(|(_, layout)| layout.name.as_str())
+}
+
+fn format_hotkey_failures(layouts: &[RecordingLayout], failures: &[HotkeyFailure]) -> String {
+    let parts: Vec<String> = failures
+        .iter()
+        .map(|failure| {
+            let layout_name = layouts
+                .get(failure.layout_index)
+                .map(|layout| layout.name.as_str())
+                .unwrap_or("Layout");
+            format!(
+                "atalho {} («{}»): {}",
+                failure.shortcut, layout_name, failure.reason
+            )
+        })
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Não foi possível registrar no sistema: {}.",
+            parts.join("; ")
+        )
+    }
+}
+
+fn sync_hotkeys(
+    hotkeys: &Rc<RefCell<Option<HotkeyManager>>>,
+    ui: &AppWindow,
+    layouts: &[RecordingLayout],
+    report_failures: bool,
+) -> Vec<HotkeyFailure> {
+    let Ok(guard) = hotkeys.try_borrow() else {
+        return Vec::new();
+    };
+    let Some(manager) = guard.as_ref() else {
+        return Vec::new();
+    };
+    let bindings = collect_layout_hotkeys(layouts);
+    let mut failures = manager.sync(&bindings);
+    failures.extend(manager.set_paused(false));
+    if report_failures && !failures.is_empty() {
+        ui.set_status_text(format_hotkey_failures(layouts, &failures).into());
+    }
+    failures
+}
+
+fn set_hotkeys_paused(
+    hotkeys: &Rc<RefCell<Option<HotkeyManager>>>,
+    ui: &AppWindow,
+    layouts: &[RecordingLayout],
+    paused: bool,
+) {
+    let Ok(guard) = hotkeys.try_borrow() else {
+        return;
+    };
+    let Some(manager) = guard.as_ref() else {
+        return;
+    };
+    let failures = manager.set_paused(paused);
+    if !paused && !failures.is_empty() {
+        ui.set_status_text(format_hotkey_failures(layouts, &failures).into());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_shortcut_change(
+    ui: &AppWindow,
+    weak_tray: &slint::Weak<TrayIcon>,
+    weak_floating: &slint::Weak<FloatingWidget>,
+    layouts: &Rc<RefCell<Vec<RecordingLayout>>>,
+    active: usize,
+    next_shortcut: Option<String>,
+    hotkeys: &Rc<RefCell<Option<HotkeyManager>>>,
+    desktop_icon_entries: &Rc<RefCell<Vec<DesktopIconEntry>>>,
+    ok_status: String,
+) {
+    ui.set_shortcut_capturing(false);
+
+    let idx = active_index(&layouts.borrow(), active);
+    if layouts.borrow().is_empty() {
+        return;
+    }
+    layouts.borrow_mut()[idx].shortcut = next_shortcut.clone();
+    ui.set_layout_shortcut(next_shortcut.as_deref().unwrap_or("").into());
+
+    if let (Some(tray), Some(floating)) = (weak_tray.upgrade(), weak_floating.upgrade()) {
+        sync_layouts(ui, &tray, &floating, &layouts.borrow(), idx);
+    } else {
+        ui.set_layouts(layout_model(&layouts.borrow()));
+    }
+
+    let failures = sync_hotkeys(hotkeys, ui, &layouts.borrow(), false);
+    persist(ui, layouts, idx, desktop_icon_entries);
+
+    if failures.is_empty() {
+        ui.set_status_text(ok_status.into());
+    } else {
+        ui.set_status_text(format_hotkey_failures(&layouts.borrow(), &failures).into());
+    }
 }
 
 fn sync_selected_layout(
@@ -4069,6 +4366,7 @@ fn empty_strings() -> ModelRc<slint::SharedString> {
 /// listas de dispositivos, que são resolvidas por `select_saved`).
 fn apply_layout(ui: &AppWindow, layout: &RecordingLayout) {
     ui.set_layout_name(layout.name.clone().into());
+    ui.set_layout_shortcut(layout.shortcut.clone().unwrap_or_default().into());
     ui.set_video_source(source_index(layout.source));
     ui.set_fps(layout.fps as i32);
     ui.set_codec(if layout.codec == VideoCodec::H265 {
@@ -4300,6 +4598,7 @@ fn layout_from_ui(
         audio_separate: ui.get_audio_separate(),
         audio_offset_ms: ui.get_audio_offset_ms().round().clamp(-500.0, 500.0) as i32,
         drop_frames: ui.get_drop_frames(),
+        shortcut: previous.and_then(|layout| layout.shortcut.clone()),
         overlay,
     }
 }
@@ -4423,12 +4722,13 @@ fn unique_name(layouts: &[RecordingLayout], base: &str) -> String {
     format!("{base} {}", layouts.len() + 1)
 }
 
-fn layout_model(layouts: &[RecordingLayout]) -> ModelRc<MonitorItem> {
+fn layout_model(layouts: &[RecordingLayout]) -> ModelRc<LayoutItem> {
     let items = layouts
         .iter()
-        .map(|layout| MonitorItem {
+        .map(|layout| LayoutItem {
             name: layout.name.clone().into(),
             details: layout.details().into(),
+            shortcut: layout.shortcut.clone().unwrap_or_default().into(),
         })
         .collect::<Vec<_>>();
 
@@ -4742,5 +5042,35 @@ mod tests {
             floating_widget_initial_position((100, 20, 400, 500), 540),
             PhysicalPosition::new(100, 34)
         );
+    }
+
+    #[test]
+    fn find_shortcut_conflict_ignores_active_layout_and_detects_other() {
+        let layouts = vec![
+            RecordingLayout {
+                name: "Tela".to_string(),
+                shortcut: Some("Ctrl+Alt+1".to_string()),
+                ..RecordingLayout::default()
+            },
+            RecordingLayout {
+                name: "Câmera".to_string(),
+                shortcut: Some("Ctrl+Alt+2".to_string()),
+                ..RecordingLayout::default()
+            },
+        ];
+
+        assert_eq!(find_shortcut_conflict(&layouts, 0, "Ctrl+Alt+1"), None);
+        assert_eq!(
+            find_shortcut_conflict(&layouts, 0, "Ctrl+Alt+2"),
+            Some("Câmera")
+        );
+        assert_eq!(find_shortcut_conflict(&layouts, 0, "Ctrl+Alt+3"), None);
+
+        let bindings = collect_layout_hotkeys(&layouts);
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0].0, 0);
+        assert_eq!(bindings[0].1.canonical(), "Ctrl+Alt+1");
+        assert_eq!(bindings[1].0, 1);
+        assert_eq!(bindings[1].1.canonical(), "Ctrl+Alt+2");
     }
 }

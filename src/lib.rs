@@ -9,6 +9,7 @@ pub mod camera;
 pub mod capture;
 pub mod config;
 pub mod encoder;
+pub mod hotkeys;
 pub mod overlay;
 pub mod pipeline;
 pub mod preview;
