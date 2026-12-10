@@ -168,9 +168,9 @@ pub fn run() -> Result<()> {
     let ui = AppWindow::new().context("falha ao criar a janela do Slint")?;
     let tray = TrayIcon::new().context("falha ao criar o ícone da bandeja do sistema")?;
     let floating = FloatingWidget::new().context("falha ao criar o widget flutuante")?;
-    let window_visible = Rc::new(Cell::new(true));
+    let window_visible = Arc::new(AtomicBool::new(true));
     let preview_enabled = Arc::new(AtomicBool::new(true));
-    let floating_visible = Rc::new(Cell::new(false));
+    let floating_visible = Arc::new(AtomicBool::new(false));
     let floating_positioned = Rc::new(Cell::new(false));
     let stopping = Arc::new(AtomicBool::new(false));
 
@@ -227,6 +227,7 @@ pub fn run() -> Result<()> {
     tray.set_recording(false);
     tray.set_stopping(false);
     tray.set_floating_widget_visible(false);
+    floating.set_recording(false);
     floating.set_elapsed_text("00:00:00".into());
     floating.set_stopping(false);
     ui.set_layout_name(active_layout.name.clone().into());
@@ -371,7 +372,7 @@ pub fn run() -> Result<()> {
 
             // Consome atualizações de status emitidas pelo worker de preview.
             while let Ok(event) = preview_events.try_recv() {
-                if ui.get_recording() || !window_visible.get() {
+                if ui.get_recording() || !window_visible.load(Ordering::Acquire) {
                     continue;
                 }
                 match event {
@@ -387,7 +388,8 @@ pub fn run() -> Result<()> {
                 }
             }
 
-            let show_preview = window_visible.get() && !ui.window().is_minimized();
+            let show_preview =
+                window_visible.load(Ordering::Acquire) && !ui.window().is_minimized();
             preview_enabled.store(show_preview, Ordering::Relaxed);
 
             // Não consome o pedido enquanto a janela estiver na bandeja, a
@@ -446,6 +448,7 @@ pub fn run() -> Result<()> {
         let ticker = ticker.clone();
         let desktop_icons = Arc::clone(&desktop_icons);
         let desktop_icon_entries = desktop_icon_entries.clone();
+        let window_visible = window_visible.clone();
         let floating_visible = floating_visible.clone();
         let floating_positioned = floating_positioned.clone();
         let stopping = stopping.clone();
@@ -528,7 +531,7 @@ pub fn run() -> Result<()> {
             // Aplica WDA_EXCLUDEFROMCAPTURE e mostra o widget antes do início da
             // captura para evitar qualquer vazamento no primeiro quadro gravado.
             let mut floating_note = String::new();
-            if ui.get_floating_widget_on_record()
+            if (ui.get_floating_widget_on_record() || floating_visible.load(Ordering::Acquire))
                 && let (Some(floating), Some(tray)) =
                     (weak_floating.upgrade(), weak_tray.upgrade())
             {
@@ -655,7 +658,11 @@ pub fn run() -> Result<()> {
                     if let (Some(floating), Some(tray)) =
                         (weak_floating.upgrade(), weak_tray.upgrade())
                     {
-                        hide_floating_widget(&floating, &tray, &floating_visible);
+                        floating.set_recording(false);
+                        floating.set_stopping(false);
+                        if window_visible.load(Ordering::Acquire) {
+                            hide_floating_widget(&floating, &tray, &floating_visible);
+                        }
                     }
                     if desktop_icons.is_hidden() {
                         let _ = desktop_icons.show();
@@ -796,6 +803,7 @@ pub fn run() -> Result<()> {
                 tray.set_stopping(false);
             }
             if let Some(floating) = weak_floating.upgrade() {
+                floating.set_recording(true);
                 floating.set_stopping(false);
                 floating.set_elapsed_text("00:00:00".into());
             }
@@ -822,6 +830,7 @@ pub fn run() -> Result<()> {
                 let session_start = session_start.clone();
                 let stats = stats.clone();
                 let capture_events = capture_events.clone();
+                let window_visible = window_visible.clone();
                 let floating_visible = floating_visible.clone();
                 let desktop_icons = Arc::clone(&desktop_icons);
                 let stopping = stopping.clone();
@@ -841,7 +850,7 @@ pub fn run() -> Result<()> {
 
                         // Garante continuamente que o widget flutuante siga excluído
                         // da captura; se falhar, oculta para não vazar no vídeo.
-                        if floating_visible.get()
+                        if floating_visible.load(Ordering::Acquire)
                             && let Some(hwnd) = native_hwnd(floating.window())
                             && !shell::is_window_excluded_from_capture(hwnd).unwrap_or(false)
                             && let Err(err) = shell::configure_floating_window(hwnd)
@@ -853,7 +862,7 @@ pub fn run() -> Result<()> {
                                 hide_floating_widget(&floating, &tray, &floating_visible);
                             } else {
                                 let _ = floating.hide();
-                                floating_visible.set(false);
+                                floating_visible.store(false, Ordering::Release);
                             }
                         }
                     }
@@ -896,9 +905,14 @@ pub fn run() -> Result<()> {
                                 if let (Some(floating), Some(tray)) =
                                     (weak_floating.upgrade(), weak_tray.upgrade())
                                 {
-                                    hide_floating_widget(&floating, &tray, &floating_visible);
-                                } else {
-                                    floating_visible.set(false);
+                                    if window_visible.load(Ordering::Acquire) {
+                                        hide_floating_widget(&floating, &tray, &floating_visible);
+                                    } else {
+                                        tray.set_stopping(true);
+                                        floating.set_stopping(true);
+                                    }
+                                } else if window_visible.load(Ordering::Acquire) {
+                                    floating_visible.store(false, Ordering::Release);
                                 }
                                 let worker = capture_worker.borrow_mut().take();
                                 let audio = take_audio_for_stop(&audio_slot, Instant::now());
@@ -907,6 +921,8 @@ pub fn run() -> Result<()> {
                                 let weak_ui = ui.as_weak();
                                 let weak_tray = weak_tray.clone();
                                 let weak_floating = weak_floating.clone();
+                                let window_visible = window_visible.clone();
+                                let floating_visible = floating_visible.clone();
                                 let desktop_icons = Arc::clone(&desktop_icons);
                                 let stopping = stopping.clone();
                                 let preview_dirty = preview_dirty.clone();
@@ -930,13 +946,36 @@ pub fn run() -> Result<()> {
 
                                     let _ = slint::invoke_from_event_loop(move || {
                                         stopping.store(false, Ordering::Release);
+                                        if let Some(floating) = weak_floating.upgrade() {
+                                            floating.set_recording(false);
+                                            floating.set_stopping(false);
+                                            floating.set_elapsed_text("00:00:00".into());
+                                            if floating_visible.load(Ordering::Acquire)
+                                                && !should_keep_floating_widget_visible(
+                                                    window_visible.load(Ordering::Acquire),
+                                                    false,
+                                                    false,
+                                                )
+                                            {
+                                                if let Some(tray) = weak_tray.upgrade() {
+                                                    hide_floating_widget(
+                                                        &floating,
+                                                        &tray,
+                                                        &floating_visible,
+                                                    );
+                                                } else {
+                                                    let _ = floating.hide();
+                                                    floating_visible
+                                                        .store(false, Ordering::Release);
+                                                }
+                                            }
+                                        }
                                         if let Some(tray) = weak_tray.upgrade() {
                                             tray.set_recording(false);
                                             tray.set_stopping(false);
-                                            tray.set_floating_widget_visible(false);
-                                        }
-                                        if let Some(floating) = weak_floating.upgrade() {
-                                            floating.set_stopping(false);
+                                            tray.set_floating_widget_visible(
+                                                floating_visible.load(Ordering::Acquire),
+                                            );
                                         }
                                         if let Some(ui) = weak_ui.upgrade() {
                                             ui.set_recording(false);
@@ -985,6 +1024,7 @@ pub fn run() -> Result<()> {
         let preview_dirty = preview_dirty.clone();
         let ticker = ticker.clone();
         let desktop_icons = Arc::clone(&desktop_icons);
+        let window_visible = window_visible.clone();
         let floating_visible = floating_visible.clone();
         let stopping = stopping.clone();
 
@@ -1001,9 +1041,11 @@ pub fn run() -> Result<()> {
             if let (Some(floating), Some(tray)) = (weak_floating.upgrade(), weak_tray.upgrade()) {
                 tray.set_stopping(true);
                 floating.set_stopping(true);
-                hide_floating_widget(&floating, &tray, &floating_visible);
-            } else {
-                floating_visible.set(false);
+                if window_visible.load(Ordering::Acquire) {
+                    hide_floating_widget(&floating, &tray, &floating_visible);
+                }
+            } else if window_visible.load(Ordering::Acquire) {
+                floating_visible.store(false, Ordering::Release);
             }
 
             let preview_dirty = preview_dirty.clone();
@@ -1029,6 +1071,8 @@ pub fn run() -> Result<()> {
             let weak_ui = ui.as_weak();
             let weak_tray = weak_tray.clone();
             let weak_floating = weak_floating.clone();
+            let window_visible = window_visible.clone();
+            let floating_visible = floating_visible.clone();
             let desktop_icons = Arc::clone(&desktop_icons);
             let stopping = stopping.clone();
             std::thread::spawn(move || {
@@ -1044,13 +1088,29 @@ pub fn run() -> Result<()> {
 
                 let _ = slint::invoke_from_event_loop(move || {
                     stopping.store(false, Ordering::Release);
+                    if let Some(floating) = weak_floating.upgrade() {
+                        floating.set_recording(false);
+                        floating.set_stopping(false);
+                        floating.set_elapsed_text("00:00:00".into());
+                        if floating_visible.load(Ordering::Acquire)
+                            && !should_keep_floating_widget_visible(
+                                window_visible.load(Ordering::Acquire),
+                                false,
+                                false,
+                            )
+                        {
+                            if let Some(tray) = weak_tray.upgrade() {
+                                hide_floating_widget(&floating, &tray, &floating_visible);
+                            } else {
+                                let _ = floating.hide();
+                                floating_visible.store(false, Ordering::Release);
+                            }
+                        }
+                    }
                     if let Some(tray) = weak_tray.upgrade() {
                         tray.set_recording(false);
                         tray.set_stopping(false);
-                        tray.set_floating_widget_visible(false);
-                    }
-                    if let Some(floating) = weak_floating.upgrade() {
-                        floating.set_stopping(false);
+                        tray.set_floating_widget_visible(floating_visible.load(Ordering::Acquire));
                     }
 
                     let Some(ui) = weak_ui.upgrade() else { return };
@@ -1929,7 +1989,7 @@ pub fn run() -> Result<()> {
                     hide_floating_widget(&floating, &tray, &floating_visible);
                 } else {
                     let _ = floating.hide();
-                    floating_visible.set(false);
+                    floating_visible.store(false, Ordering::Release);
                 }
             }
         }
@@ -1958,10 +2018,27 @@ pub fn run() -> Result<()> {
         }
     });
 
+    floating.on_start_clicked({
+        let weak = ui.as_weak();
+        let stopping = stopping.clone();
+        move || {
+            if let Some(ui) = weak.upgrade()
+                && !ui.get_recording()
+                && !stopping.load(Ordering::Acquire)
+            {
+                ui.invoke_start_clicked();
+            }
+        }
+    });
+
     floating.on_stop_clicked({
         let weak = ui.as_weak();
+        let stopping = stopping.clone();
         move || {
-            if let Some(ui) = weak.upgrade() {
+            if let Some(ui) = weak.upgrade()
+                && ui.get_recording()
+                && !stopping.load(Ordering::Acquire)
+            {
                 ui.invoke_stop_clicked();
             }
         }
@@ -1993,15 +2070,21 @@ pub fn run() -> Result<()> {
     tray.on_icon_clicked({
         let weak = ui.as_weak();
         let weak_tray = tray.as_weak();
+        let weak_floating = floating.as_weak();
         let window_visible = window_visible.clone();
+        let floating_visible = floating_visible.clone();
         let preview_enabled = preview_enabled.clone();
         let preview_dirty = preview_dirty.clone();
         move || {
-            if let (Some(ui), Some(tray)) = (weak.upgrade(), weak_tray.upgrade()) {
+            if let (Some(ui), Some(tray), Some(floating)) =
+                (weak.upgrade(), weak_tray.upgrade(), weak_floating.upgrade())
+            {
                 show_main_window(
                     &ui,
                     &tray,
+                    &floating,
                     &window_visible,
+                    &floating_visible,
                     &preview_enabled,
                     &preview_dirty,
                 );
@@ -2012,19 +2095,27 @@ pub fn run() -> Result<()> {
     tray.on_toggle_window_clicked({
         let weak = ui.as_weak();
         let weak_tray = tray.as_weak();
+        let weak_floating = floating.as_weak();
         let window_visible = window_visible.clone();
+        let floating_visible = floating_visible.clone();
+        let floating_positioned = floating_positioned.clone();
         let preview_enabled = preview_enabled.clone();
         let preview_client = preview_client.clone();
         let preview_dirty = preview_dirty.clone();
         move || {
-            let (Some(ui), Some(tray)) = (weak.upgrade(), weak_tray.upgrade()) else {
+            let (Some(ui), Some(tray), Some(floating)) =
+                (weak.upgrade(), weak_tray.upgrade(), weak_floating.upgrade())
+            else {
                 return;
             };
-            if window_visible.get() && !ui.window().is_minimized() {
+            if window_visible.load(Ordering::Acquire) && !ui.window().is_minimized() {
                 hide_main_window(
                     &ui,
                     &tray,
+                    &floating,
                     &window_visible,
+                    &floating_visible,
+                    &floating_positioned,
                     &preview_enabled,
                     &preview_client,
                 );
@@ -2032,7 +2123,9 @@ pub fn run() -> Result<()> {
                 show_main_window(
                     &ui,
                     &tray,
+                    &floating,
                     &window_visible,
+                    &floating_visible,
                     &preview_enabled,
                     &preview_dirty,
                 );
@@ -2079,6 +2172,7 @@ pub fn run() -> Result<()> {
         let weak = ui.as_weak();
         let weak_tray = tray.as_weak();
         let weak_floating = floating.as_weak();
+        let window_visible = window_visible.clone();
         let floating_visible = floating_visible.clone();
         let floating_positioned = floating_positioned.clone();
         let stopping = stopping.clone();
@@ -2088,10 +2182,14 @@ pub fn run() -> Result<()> {
             else {
                 return;
             };
-            if !ui.get_recording() || stopping.load(Ordering::Acquire) {
+            if !can_toggle_floating_widget_from_tray(
+                window_visible.load(Ordering::Acquire),
+                ui.get_recording(),
+                stopping.load(Ordering::Acquire),
+            ) {
                 return;
             }
-            if floating_visible.get() {
+            if floating_visible.load(Ordering::Acquire) {
                 hide_floating_widget(&floating, &tray, &floating_visible);
             } else {
                 let note =
@@ -2126,15 +2224,23 @@ pub fn run() -> Result<()> {
     ui.window().on_close_requested({
         let weak = ui.as_weak();
         let weak_tray = tray.as_weak();
+        let weak_floating = floating.as_weak();
         let window_visible = window_visible.clone();
+        let floating_visible = floating_visible.clone();
+        let floating_positioned = floating_positioned.clone();
         let preview_enabled = preview_enabled.clone();
         let preview_client = preview_client.clone();
         move || {
-            if let (Some(ui), Some(tray)) = (weak.upgrade(), weak_tray.upgrade()) {
+            if let (Some(ui), Some(tray), Some(floating)) =
+                (weak.upgrade(), weak_tray.upgrade(), weak_floating.upgrade())
+            {
                 hide_main_window(
                     &ui,
                     &tray,
+                    &floating,
                     &window_visible,
+                    &floating_visible,
+                    &floating_positioned,
                     &preview_enabled,
                     &preview_client,
                 );
@@ -2261,10 +2367,34 @@ fn protect_floating_window(floating: &FloatingWidget) -> Result<bool> {
     Ok(true)
 }
 
+fn should_keep_floating_widget_visible(
+    window_visible: bool,
+    recording: bool,
+    floating_widget_on_record: bool,
+) -> bool {
+    !window_visible || (recording && floating_widget_on_record)
+}
+
+fn should_hide_floating_on_main_window_shown(
+    was_in_systray: bool,
+    recording: bool,
+    floating_widget_on_record: bool,
+) -> bool {
+    !recording || (was_in_systray && !floating_widget_on_record)
+}
+
+fn can_toggle_floating_widget_from_tray(
+    window_visible: bool,
+    recording: bool,
+    stopping: bool,
+) -> bool {
+    (!window_visible || recording) && !stopping
+}
+
 fn show_floating_widget(
     floating: &FloatingWidget,
     tray: &TrayIcon,
-    floating_visible: &Rc<Cell<bool>>,
+    floating_visible: &Arc<AtomicBool>,
     floating_positioned: &Rc<Cell<bool>>,
 ) -> String {
     if !floating_positioned.get() {
@@ -2292,7 +2422,7 @@ fn show_floating_widget(
                     log::warn!("falha ao exibir o widget flutuante: {err}");
                     return " · widget flutuante indisponível".to_string();
                 }
-                floating_visible.set(true);
+                floating_visible.store(true, Ordering::Release);
                 tray.set_floating_widget_visible(true);
                 String::new()
             }
@@ -2303,13 +2433,13 @@ fn show_floating_widget(
                 }
                 match protect_floating_window(floating) {
                     Ok(true) | Ok(false) => {
-                        floating_visible.set(true);
+                        floating_visible.store(true, Ordering::Release);
                         tray.set_floating_widget_visible(true);
                         String::new()
                     }
                     Err(err) => {
                         let _ = floating.hide();
-                        floating_visible.set(false);
+                        floating_visible.store(false, Ordering::Release);
                         tray.set_floating_widget_visible(false);
                         log::warn!("widget flutuante ocultado por segurança: {err:#}");
                         " · widget flutuante não exibido (falha ao excluir da captura)".to_string()
@@ -2318,7 +2448,7 @@ fn show_floating_widget(
             }
             Err(err) => {
                 let _ = floating.hide();
-                floating_visible.set(false);
+                floating_visible.store(false, Ordering::Release);
                 tray.set_floating_widget_visible(false);
                 log::warn!("widget flutuante não pôde ser excluído da captura: {err:#}");
                 " · widget flutuante não exibido (falha ao excluir da captura)".to_string()
@@ -2330,20 +2460,24 @@ fn show_floating_widget(
 fn hide_floating_widget(
     floating: &FloatingWidget,
     tray: &TrayIcon,
-    floating_visible: &Rc<Cell<bool>>,
+    floating_visible: &Arc<AtomicBool>,
 ) {
     let _ = floating.hide();
-    floating_visible.set(false);
+    floating_visible.store(false, Ordering::Release);
     tray.set_floating_widget_visible(false);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_main_window(
     ui: &AppWindow,
     tray: &TrayIcon,
-    window_visible: &Rc<Cell<bool>>,
+    floating: &FloatingWidget,
+    window_visible: &Arc<AtomicBool>,
+    floating_visible: &Arc<AtomicBool>,
     preview_enabled: &Arc<AtomicBool>,
     preview_dirty: &Arc<AtomicBool>,
 ) {
+    let was_in_systray = !window_visible.load(Ordering::Acquire);
     if ui.window().is_minimized() {
         ui.window().set_minimized(false);
     }
@@ -2353,29 +2487,48 @@ fn show_main_window(
     if let Some(hwnd) = native_hwnd(ui.window()) {
         shell::focus_window(hwnd);
     }
-    window_visible.set(true);
+    window_visible.store(true, Ordering::Release);
     preview_enabled.store(true, Ordering::Relaxed);
     tray.set_window_visible(true);
+    if floating_visible.load(Ordering::Acquire)
+        && should_hide_floating_on_main_window_shown(
+            was_in_systray,
+            ui.get_recording(),
+            ui.get_floating_widget_on_record(),
+        )
+    {
+        hide_floating_widget(floating, tray, floating_visible);
+    }
     preview_dirty.store(true, Ordering::Relaxed);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hide_main_window(
     ui: &AppWindow,
     tray: &TrayIcon,
-    window_visible: &Rc<Cell<bool>>,
+    floating: &FloatingWidget,
+    window_visible: &Arc<AtomicBool>,
+    floating_visible: &Arc<AtomicBool>,
+    floating_positioned: &Rc<Cell<bool>>,
     preview_enabled: &Arc<AtomicBool>,
     preview_client: &PreviewClient,
 ) {
     if let Err(err) = ui.hide() {
         log::warn!("falha ao ocultar a janela principal: {err}");
     }
-    window_visible.set(false);
+    window_visible.store(false, Ordering::Release);
     preview_enabled.store(false, Ordering::Relaxed);
     tray.set_window_visible(false);
     if !ui.get_recording() {
         preview_client.stop_background();
         ui.set_preview_active(false);
         ui.set_preview_loading(false);
+    }
+    if !floating_visible.load(Ordering::Acquire) {
+        let note = show_floating_widget(floating, tray, floating_visible, floating_positioned);
+        if !note.is_empty() {
+            ui.set_status_text(note.trim_start_matches(" · ").into());
+        }
     }
 }
 
@@ -5072,5 +5225,54 @@ mod tests {
         assert_eq!(bindings[0].1.canonical(), "Ctrl+Alt+1");
         assert_eq!(bindings[1].0, 1);
         assert_eq!(bindings[1].1.canonical(), "Ctrl+Alt+2");
+    }
+
+    #[test]
+    fn should_keep_floating_widget_visible_covers_systray_and_recording_modes() {
+        assert!(should_keep_floating_widget_visible(false, false, false));
+        assert!(should_keep_floating_widget_visible(false, false, true));
+        assert!(should_keep_floating_widget_visible(false, true, false));
+        assert!(should_keep_floating_widget_visible(false, true, true));
+
+        assert!(!should_keep_floating_widget_visible(true, false, false));
+        assert!(!should_keep_floating_widget_visible(true, false, true));
+        assert!(!should_keep_floating_widget_visible(true, true, false));
+        assert!(should_keep_floating_widget_visible(true, true, true));
+    }
+
+    #[test]
+    fn should_hide_floating_on_main_window_shown_respects_systray_and_setting() {
+        assert!(should_hide_floating_on_main_window_shown(
+            true, false, false
+        ));
+        assert!(should_hide_floating_on_main_window_shown(true, false, true));
+        assert!(should_hide_floating_on_main_window_shown(true, true, false));
+        assert!(!should_hide_floating_on_main_window_shown(true, true, true));
+
+        assert!(should_hide_floating_on_main_window_shown(
+            false, false, false
+        ));
+        assert!(should_hide_floating_on_main_window_shown(
+            false, false, true
+        ));
+        assert!(!should_hide_floating_on_main_window_shown(
+            false, true, false
+        ));
+        assert!(!should_hide_floating_on_main_window_shown(
+            false, true, true
+        ));
+    }
+
+    #[test]
+    fn can_toggle_floating_widget_from_tray_requires_systray_or_recording_and_not_stopping() {
+        assert!(can_toggle_floating_widget_from_tray(false, false, false));
+        assert!(can_toggle_floating_widget_from_tray(false, true, false));
+        assert!(!can_toggle_floating_widget_from_tray(false, false, true));
+        assert!(!can_toggle_floating_widget_from_tray(false, true, true));
+
+        assert!(!can_toggle_floating_widget_from_tray(true, false, false));
+        assert!(can_toggle_floating_widget_from_tray(true, true, false));
+        assert!(!can_toggle_floating_widget_from_tray(true, false, true));
+        assert!(!can_toggle_floating_widget_from_tray(true, true, true));
     }
 }

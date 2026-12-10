@@ -2632,7 +2632,7 @@ export component AppWindow inherits Window {
                                     Divider {}
 
                                     Text {
-                                        text: "Bandeja do sistema (Systray): ao fechar a janela, o DeskRec continua em segundo plano para você trocar de layout, iniciar ou parar a gravação rapidamente.";
+                                        text: "Bandeja do sistema (Systray): ao fechar a janela, o DeskRec continua em segundo plano e exibe o widget flutuante para você trocar de layout, iniciar ou parar a gravação rapidamente.";
                                         color: Tokens.text-muted;
                                         font-size: 11px;
                                         wrap: word-wrap;
@@ -2761,7 +2761,7 @@ export component TrayIcon inherits SystemTrayIcon {
             title: "Iniciar gravação";
             activated => { root.start-clicked(); }
         }
-        if root.recording : MenuItem {
+        if root.recording || !root.window-visible : MenuItem {
             title: root.floating-widget-visible ? "Ocultar widget flutuante" : "Mostrar widget flutuante";
             enabled: !root.stopping;
             activated => { root.toggle-floating-widget-clicked(); }
@@ -2806,12 +2806,14 @@ export component FloatingWidget inherits Window {
     }
 
     in property <string> elapsed-text: "00:00:00";
+    in property <bool> recording: false;
     in property <bool> stopping: false;
     in property <[LayoutItem]> layouts: [];
     in property <int> selected-layout: 0;
     in property <string> active-layout-name: "Layout padrão";
 
     callback layout-selected(int);
+    callback start-clicked();
     callback stop-clicked();
     callback hide-clicked();
 
@@ -2845,20 +2847,20 @@ export component FloatingWidget inherits Window {
                     }
                 }
 
-                // Indicador de gravação + cronômetro
+                // Indicador de status + cronômetro
                 VerticalLayout {
                     alignment: center;
                     Rectangle {
                         width: 8px;
                         height: 8px;
                         border-radius: 4px;
-                        background: Tokens.danger;
+                        background: root.recording ? Tokens.danger : Tokens.accent;
                     }
                 }
 
                 Text {
                     text: root.elapsed-text;
-                    color: Tokens.text-primary;
+                    color: root.recording ? Tokens.text-primary : Tokens.text-secondary;
                     font-size: 13px;
                     font-weight: 700;
                     width: 62px;
@@ -2975,15 +2977,15 @@ export component FloatingWidget inherits Window {
                     }
                 }
 
-                // Encerrar gravação
+                // Iniciar ou encerrar gravação
                 VerticalLayout {
                     alignment: center;
                     Rectangle {
                         height: 28px;
-                        min-width: root.stopping ? 98px : 74px;
+                        min-width: root.stopping ? 98px : 78px;
                         border-radius: 7px;
                         opacity: root.stopping ? 0.6 : 1.0;
-                        background: stop-ta.has-hover && !root.stopping ? Tokens.danger-hover : Tokens.danger;
+                        background: action-ta.has-hover && !root.stopping ? Tokens.danger-hover : Tokens.danger;
                         animate background { duration: 120ms; easing: ease-out; }
 
                         HorizontalLayout {
@@ -2997,13 +2999,13 @@ export component FloatingWidget inherits Window {
                                 Rectangle {
                                     width: 8px;
                                     height: 8px;
-                                    border-radius: 2px;
+                                    border-radius: root.recording ? 2px : 4px;
                                     background: Tokens.on-accent;
                                 }
                             }
 
                             Text {
-                                text: root.stopping ? "Finalizando…" : "Parar";
+                                text: root.stopping ? "Finalizando…" : (root.recording ? "Parar" : "Gravar");
                                 color: Tokens.on-accent;
                                 font-size: 12px;
                                 font-weight: 600;
@@ -3011,10 +3013,16 @@ export component FloatingWidget inherits Window {
                             }
                         }
 
-                        stop-ta := TouchArea {
+                        action-ta := TouchArea {
                             enabled: !root.stopping;
                             mouse-cursor: root.stopping ? default : pointer;
-                            clicked => { root.stop-clicked(); }
+                            clicked => {
+                                if root.recording {
+                                    root.stop-clicked();
+                                } else {
+                                    root.start-clicked();
+                                }
+                            }
                         }
                     }
                 }
