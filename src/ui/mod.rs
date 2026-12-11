@@ -4258,6 +4258,8 @@ fn overlay_config(ui: &AppWindow) -> CameraOverlay {
         size_percent: ui.get_overlay_size().round().clamp(5.0, 70.0) as u32,
         corner: corner_from_index(ui.get_overlay_corner()),
         margin_percent: ui.get_overlay_margin().round().clamp(0.0, 20.0) as u32,
+        rounded_corners: ui.get_overlay_rounded_corners(),
+        roundness_percent: ui.get_overlay_roundness().round().clamp(0.0, 100.0) as u32,
     }
 }
 
@@ -4542,6 +4544,8 @@ fn apply_layout(ui: &AppWindow, layout: &RecordingLayout) {
     ui.set_overlay_size(layout.overlay.size_percent as f32);
     ui.set_overlay_margin(layout.overlay.margin_percent as f32);
     ui.set_overlay_corner(corner_index(layout.overlay.corner));
+    ui.set_overlay_rounded_corners(layout.overlay.rounded_corners);
+    ui.set_overlay_roundness(layout.overlay.roundness_percent as f32);
 }
 
 /// Seleciona, nas listas atuais, as fontes salvas no layout.

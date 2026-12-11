@@ -1077,6 +1077,8 @@ export component AppWindow inherits Window {
     in-out property <float> overlay-size: 22;
     in-out property <int> overlay-corner: 1;
     in-out property <float> overlay-margin: 3;
+    in-out property <bool> overlay-rounded-corners: false;
+    in-out property <float> overlay-roundness: 20;
 
     // ---------- pré-visualização ----------
     in-out property <image> preview-image;
@@ -1913,6 +1915,51 @@ export component AppWindow inherits Window {
                                                     }
                                                 }
                                             }
+
+                                            Divider {}
+
+                                            SettingToggleRow {
+                                                title: "Cantos arredondados";
+                                                description: root.overlay-rounded-corners
+                                                    ? "Ajuste a porcentagem de arredondamento dos cantos da webcam."
+                                                    : "Mantém a webcam com cantos retos.";
+                                                checked <=> root.overlay-rounded-corners;
+                                                interactive: !root.recording;
+                                                toggled => { root.settings-changed(); }
+                                            }
+
+                                            if root.overlay-rounded-corners : HorizontalLayout {
+                                                height: 24px;
+                                                spacing: 8px;
+
+                                                FieldLabel { text: "Arredondamento"; width: 104px; }
+                                                Slider {
+                                                    horizontal-stretch: 1;
+                                                    minimum: 0;
+                                                    maximum: 100;
+                                                    step: 1;
+                                                    enabled: !root.recording;
+                                                    value <=> root.overlay-roundness;
+                                                    changed(value) => { root.settings-changed(); }
+                                                }
+                                                Rectangle {
+                                                    width: 48px;
+                                                    height: 22px;
+                                                    border-radius: 5px;
+                                                    background: Tokens.bg-elevated;
+
+                                                    Text {
+                                                        text: Math.round(root.overlay-roundness) + "%";
+                                                        color: Tokens.text-secondary;
+                                                        font-size: 11px;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+
+                                            Divider {}
 
                                             VerticalLayout {
                                                 spacing: 6px;

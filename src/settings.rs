@@ -67,6 +67,10 @@ pub struct CameraOverlay {
     pub corner: CameraCorner,
     /// Margem em porcentagem da largura gravada (0–20).
     pub margin_percent: u32,
+    /// `true` = aplica cantos arredondados na câmera sobreposta.
+    pub rounded_corners: bool,
+    /// Porcentagem de arredondamento dos cantos (0–100).
+    pub roundness_percent: u32,
 }
 
 fn default_overlay_size() -> u32 {
@@ -77,6 +81,10 @@ fn default_overlay_margin() -> u32 {
     3
 }
 
+fn default_overlay_roundness() -> u32 {
+    20
+}
+
 impl Default for CameraOverlay {
     fn default() -> Self {
         Self {
@@ -85,15 +93,18 @@ impl Default for CameraOverlay {
             size_percent: default_overlay_size(),
             corner: CameraCorner::default(),
             margin_percent: default_overlay_margin(),
+            rounded_corners: false,
+            roundness_percent: default_overlay_roundness(),
         }
     }
 }
 
 impl CameraOverlay {
-    /// Limita tamanho e margem ao que a UI oferece.
+    /// Limita tamanho, margem e arredondamento ao que a UI oferece.
     pub fn sanitized(mut self) -> Self {
         self.size_percent = self.size_percent.clamp(5, 70);
         self.margin_percent = self.margin_percent.min(20);
+        self.roundness_percent = self.roundness_percent.min(100);
         self
     }
 }
@@ -471,6 +482,8 @@ mod tests {
                 size_percent: 30,
                 corner: CameraCorner::BottomLeft,
                 margin_percent: 5,
+                rounded_corners: true,
+                roundness_percent: 35,
             },
         };
 
@@ -521,6 +534,15 @@ mod tests {
         assert_eq!(partial.container, Container::Mkv);
         assert_eq!(partial.audio_mic_volume, 100, "volume padrão");
         assert!(partial.drop_frames, "descarte ligado por padrão");
+        assert!(
+            !partial.active().overlay.rounded_corners,
+            "cantos arredondados na webcam devem iniciar desligados por padrão"
+        );
+        assert_eq!(
+            partial.active().overlay.roundness_percent,
+            20,
+            "arredondamento padrão da webcam"
+        );
         assert!(
             !partial.floating_widget_on_record,
             "widget flutuante deve ser opcional (desligado por padrão)"
@@ -577,6 +599,7 @@ mod tests {
             overlay: CameraOverlay {
                 size_percent: 1,
                 margin_percent: 90,
+                roundness_percent: 250,
                 ..CameraOverlay::default()
             },
             ..RecordingLayout::default()
@@ -585,6 +608,7 @@ mod tests {
         let layout = layout.sanitized();
         assert_eq!(layout.overlay.size_percent, 5);
         assert_eq!(layout.overlay.margin_percent, 20);
+        assert_eq!(layout.overlay.roundness_percent, 100);
     }
 
     #[test]
