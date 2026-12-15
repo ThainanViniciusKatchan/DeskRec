@@ -1,5 +1,11 @@
 # DeskRec
 
+```
+<p align="center">
+  <a href="https://feitonobrasil.dev.br"><img src="https://selo.feitonobrasil.dev.br/pt-br/branco/1x.svg" alt="Feito no Brasil" height="56"></a>
+</p>
+```
+
 O DeskRec é um gravador de tela nativo feito em Rust com interface em Slint. A ideia do projeto é entregar um programa leve, rápido de abrir e direto ao ponto, sem navegador embutido e sem consumir memória à toa.
 
 Atualmente ele funciona no Windows. O suporte ao Linux já tem base preparada no projeto, mas a captura nessa plataforma ainda não foi finalizada.

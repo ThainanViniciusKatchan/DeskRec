@@ -35,6 +35,8 @@ ehthumbs_vista.db
 [Dd]esktop.ini
 RELATORIO_REVISAO.md
 *.lock
+CHANGELOG.md
+RELATORIO_REMOCAO_FUNDO_LENTA.md
 
 # Recycle Bin used on file shares
 $RECYCLE.BIN/
