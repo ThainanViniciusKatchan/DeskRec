@@ -13,5 +13,6 @@ pub mod hotkeys;
 pub mod overlay;
 pub mod pipeline;
 pub mod preview;
+pub mod segmentation;
 pub mod settings;
 pub mod shell;

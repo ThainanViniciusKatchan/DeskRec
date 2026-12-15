@@ -1080,6 +1080,16 @@ export component AppWindow inherits Window {
     in-out property <bool> overlay-rounded-corners: false;
     in-out property <float> overlay-roundness: 20;
 
+    // ---------- remoção de fundo (MediaPipe) ----------
+    in-out property <bool> bg-removal-enabled: false;
+    // 0 = Remover fundo, 1 = Desfocar fundo
+    in-out property <int> bg-removal-mode: 0;
+    in-out property <float> bg-removal-blur: 60;
+    // 0 = Auto, 1 = Melhor, 2 = Leve
+    in-out property <int> bg-removal-quality: 0;
+    in-out property <bool> bg-removal-preview-open: false;
+    in-out property <string> bg-removal-stats: "MediaPipe Selfie Segmentation";
+
     // ---------- pré-visualização ----------
     in-out property <image> preview-image;
     in-out property <bool> preview-active: false;
@@ -1143,6 +1153,8 @@ export component AppWindow inherits Window {
     callback desktop-icons-clear-clicked();
     callback desktop-icons-search-changed(string);
     callback desktop-icons-view-changed(int);
+    callback bg-removal-toggled();
+    callback bg-removal-preview-clicked();
 
     VerticalLayout {
         padding: 18px;
@@ -2008,6 +2020,132 @@ export component AppWindow inherits Window {
                                                             }
                                                         }
                                                     }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Card dedicado à Remoção de fundo (MediaPipe Selfie Segmentation)
+                                Card {
+                                    VerticalLayout {
+                                        padding: 14px;
+                                        spacing: 12px;
+
+                                        SettingToggleRow {
+                                            title: "Remoção de fundo (MediaPipe)";
+                                            description: root.video-source != 2 && !root.overlay-enabled
+                                                ? "Disponível ao usar Câmera como fonte principal ou Câmera sobreposta (PiP)."
+                                                : "Isola a pessoa na webcam com MediaPipe Selfie Segmentation.";
+                                            checked <=> root.bg-removal-enabled;
+                                            interactive: !root.recording && (root.video-source == 2 || root.overlay-enabled);
+                                            toggled => { root.bg-removal-toggled(); }
+                                        }
+
+                                        if root.bg-removal-enabled && (root.video-source == 2 || root.overlay-enabled) : VerticalLayout {
+                                            spacing: 12px;
+
+                                            Divider {}
+
+                                            HorizontalLayout {
+                                                height: 30px;
+                                                spacing: 8px;
+
+                                                FieldLabel { text: "Modo"; width: 64px; }
+                                                Chip {
+                                                    horizontal-stretch: 1;
+                                                    label: "Remover fundo";
+                                                    active: root.bg-removal-mode == 0;
+                                                    interactive: !root.recording;
+                                                    clicked => { root.bg-removal-mode = 0; root.settings-changed(); }
+                                                }
+                                                Chip {
+                                                    horizontal-stretch: 1;
+                                                    label: "Desfocar fundo";
+                                                    active: root.bg-removal-mode == 1;
+                                                    interactive: !root.recording;
+                                                    clicked => { root.bg-removal-mode = 1; root.settings-changed(); }
+                                                }
+                                            }
+
+                                            if root.bg-removal-mode == 1 : HorizontalLayout {
+                                                height: 24px;
+                                                spacing: 8px;
+
+                                                FieldLabel { text: "Desfoque"; width: 64px; }
+                                                Slider {
+                                                    horizontal-stretch: 1;
+                                                    minimum: 0;
+                                                    maximum: 100;
+                                                    step: 1;
+                                                    enabled: !root.recording;
+                                                    value <=> root.bg-removal-blur;
+                                                    changed(value) => { root.settings-changed(); }
+                                                }
+                                                Rectangle {
+                                                    width: 48px;
+                                                    height: 22px;
+                                                    border-radius: 5px;
+                                                    background: Tokens.bg-elevated;
+
+                                                    Text {
+                                                        text: Math.round(root.bg-removal-blur) + "%";
+                                                        color: Tokens.text-secondary;
+                                                        font-size: 11px;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                height: 30px;
+                                                spacing: 8px;
+
+                                                FieldLabel { text: "Qualidade"; width: 64px; }
+                                                Chip {
+                                                    horizontal-stretch: 1;
+                                                    label: "Auto";
+                                                    active: root.bg-removal-quality == 0;
+                                                    interactive: !root.recording;
+                                                    clicked => { root.bg-removal-quality = 0; root.settings-changed(); }
+                                                }
+                                                Chip {
+                                                    horizontal-stretch: 1;
+                                                    label: "Melhor";
+                                                    active: root.bg-removal-quality == 1;
+                                                    interactive: !root.recording;
+                                                    clicked => { root.bg-removal-quality = 1; root.settings-changed(); }
+                                                }
+                                                Chip {
+                                                    horizontal-stretch: 1;
+                                                    label: "Leve";
+                                                    active: root.bg-removal-quality == 2;
+                                                    interactive: !root.recording;
+                                                    clicked => { root.bg-removal-quality = 2; root.settings-changed(); }
+                                                }
+                                            }
+
+                                            Divider {}
+
+                                            HorizontalLayout {
+                                                height: 32px;
+                                                spacing: 8px;
+
+                                                Text {
+                                                    text: root.bg-removal-stats;
+                                                    color: Tokens.text-muted;
+                                                    font-size: 11px;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                    horizontal-stretch: 1;
+                                                }
+
+                                                ActionButton {
+                                                    text: root.bg-removal-preview-open ? "Focar preview" : "Abrir preview";
+                                                    variant: 0;
+                                                    clicked => { root.bg-removal-preview-clicked(); }
                                                 }
                                             }
                                         }
@@ -3099,6 +3237,192 @@ export component FloatingWidget inherits Window {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+// ---------- JANELA DE PREVIEW DA REMOÇÃO DE FUNDO ----------
+
+export component BgRemovalPreviewWindow inherits Window {
+    title: "DeskRec — Remoção de fundo";
+    icon: @image-url("icons/DeskRec.svg");
+    preferred-width: 640px;
+    preferred-height: 420px;
+    min-width: 420px;
+    min-height: 300px;
+    background: Tokens.bg-app;
+    default-font-size: 12px;
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
+
+    in property <image> preview-image;
+    in property <bool> preview-active: false;
+    in property <bool> preview-loading: false;
+    in property <bool> recording: false;
+    in property <int> mode: 0;
+    in property <string> camera-label: "Nenhuma câmera selecionada";
+    in property <string> stats-text: "MediaPipe Selfie Segmentation";
+    in property <string> error-text: "";
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 12px;
+
+        HorizontalLayout {
+            height: 28px;
+            spacing: 8px;
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: root.recording ? Tokens.danger
+                              : (root.preview-active ? Tokens.live : Tokens.accent);
+                }
+            }
+
+            Text {
+                text: "Remoção de fundo";
+                color: Tokens.text-primary;
+                font-size: 13px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: root.camera-label;
+                color: Tokens.text-secondary;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    height: 20px;
+                    border-radius: 6px;
+                    background: Tokens.accent-soft;
+                    border-width: 1px;
+                    border-color: Tokens.accent-border;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        Text {
+                            text: root.mode == 1 ? "Desfoque" : "Recorte";
+                            color: Tokens.on-accent;
+                            font-size: 10px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 56px;
+                    height: 20px;
+                    border-radius: 6px;
+                    background: root.recording ? Tokens.danger-soft
+                              : (root.preview-active ? Tokens.live-soft
+                              : (root.preview-loading ? Tokens.accent-soft : Tokens.bg-elevated));
+
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        spacing: 4px;
+                        alignment: center;
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: root.recording ? Tokens.danger
+                                          : (root.preview-active ? Tokens.live
+                                          : (root.preview-loading ? Tokens.accent : Tokens.text-muted));
+                            }
+                        }
+
+                        Text {
+                            text: root.recording ? "REC" : (root.preview-active ? "VIVO" : (root.preview-loading ? "..." : "OFF"));
+                            color: root.recording ? Tokens.danger
+                                 : (root.preview-active ? Tokens.live
+                                 : (root.preview-loading ? Tokens.accent : Tokens.text-muted));
+                            font-size: 10px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        Card {
+            vertical-stretch: 1;
+            background: Tokens.bg-preview;
+
+            if root.preview-active : Image {
+                width: 100%;
+                height: 100%;
+                source: root.preview-image;
+                image-fit: contain;
+            }
+
+            if !root.preview-active : VerticalLayout {
+                alignment: center;
+                spacing: 4px;
+                padding: 16px;
+
+                Text {
+                    text: root.error-text != "" ? "Remoção de fundo indisponível"
+                        : (root.preview-loading ? "Iniciando segmentação da webcam…"
+                        : "Aguardando quadros da webcam");
+                    color: Tokens.text-secondary;
+                    font-size: 12px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: root.error-text != "" ? root.error-text
+                        : "Ative a remoção de fundo com uma webcam selecionada para visualizar o recorte ao vivo.";
+                    color: Tokens.text-muted;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            height: 20px;
+            spacing: 8px;
+
+            Text {
+                text: root.stats-text;
+                color: Tokens.text-muted;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+
+            Text {
+                text: "MediaPipe Selfie Segmentation";
+                color: Tokens.text-faint;
+                font-size: 11px;
+                vertical-alignment: center;
             }
         }
     }

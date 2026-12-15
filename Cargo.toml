@@ -1,6 +1,6 @@
 [package]
 name = "deskrec"
-version = "0.10.3"
+version = "0.11.1"
 edition = "2024"
 rust-version = "1.95"          # MSRV real: slint 1.19
 description = "Gravador de tela nativo (Windows/Linux), Rust puro + Slint + FFmpeg via stdin"
@@ -20,6 +20,7 @@ rfd = "0.18"                   # diálogo nativo de pasta (Win32 / xdg-portal), 
 time = { version = "0.3", features = ["formatting", "local-offset"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tract-onnx = { version = "0.23.11", default-features = false } # inferência ONNX em Rust puro para o MediaPipe Selfie Segmentation (base bgmatte)
 
 # ---------- Windows: Windows.Graphics.Capture ----------
 [target.'cfg(windows)'.dependencies]
@@ -49,6 +50,30 @@ x11rb = "0.13"                 # fallback X11 puro (GetImage), sem dependência 
 
 [build-dependencies]
 slint-build = "1.19"
+
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package.tract-core]
+opt-level = 3
+[profile.dev.package.tract-data]
+opt-level = 3
+[profile.dev.package.tract-extra]
+opt-level = 3
+[profile.dev.package.tract-hir]
+opt-level = 3
+[profile.dev.package.tract-linalg]
+opt-level = 3
+[profile.dev.package.tract-nnef]
+opt-level = 3
+[profile.dev.package.tract-onnx]
+opt-level = 3
+[profile.dev.package.tract-onnx-opl]
+opt-level = 3
+[profile.dev.package.ndarray]
+opt-level = 3
+[profile.dev.package.matrixmultiply]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

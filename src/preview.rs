@@ -16,9 +16,12 @@ use std::time::{Duration, Instant};
 
 use crate::capture::{Frame, FrameSink};
 
-/// Tamanho máximo da imagem de preview.
+/// Tamanho máximo da imagem de preview na janela principal.
 pub const MAX_WIDTH: u32 = 480;
 pub const MAX_HEIGHT: u32 = 270;
+/// Tamanho máximo da imagem na janela dedicada de remoção de fundo.
+pub const MATTE_MAX_WIDTH: u32 = 640;
+pub const MATTE_MAX_HEIGHT: u32 = 360;
 
 /// No máximo ~30 atualizações por segundo no buffer (a captura roda mais rápido).
 ///
@@ -40,7 +43,20 @@ struct Slot {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
+    x_map_src_w: u32,
+    x_map: Vec<usize>,
     sequence: u64,
+}
+
+fn ensure_x_map(slot: &mut Slot, src_w: u32, dst_w: u32) {
+    let target = dst_w as usize;
+    if slot.x_map_src_w == src_w && slot.x_map.len() == target {
+        return;
+    }
+    slot.x_map.clear();
+    slot.x_map
+        .extend((0..target).map(|x| x * src_w as usize / target));
+    slot.x_map_src_w = src_w;
 }
 
 /// Último frame de preview, compartilhado entre a captura e a UI.
@@ -96,14 +112,61 @@ impl PreviewBuffer {
         }
 
         let (dst_w, dst_h) = fit(src_w, src_h);
-        let Ok(mut slot) = self.inner.lock() else {
-            return;
+        let mut slot = match self.inner.lock() {
+            Ok(slot) => slot,
+            Err(_) => return,
         };
+        let slot = &mut *slot;
 
         slot.width = dst_w;
         slot.height = dst_h;
         slot.rgba.resize(dst_w as usize * dst_h as usize * 4, 0);
-        downscale_bgra_to_rgba(src_w, src_h, src_bgra, dst_w, dst_h, &mut slot.rgba);
+        ensure_x_map(slot, src_w, dst_w);
+        downscale_bgra_to_rgba(
+            (src_w, src_h),
+            src_bgra,
+            (dst_w, dst_h),
+            &slot.x_map,
+            &mut slot.rgba,
+        );
+        slot.sequence += 1;
+    }
+
+    /// Publica um quadro da webcam segmentada para a janela dedicada de preview.
+    /// Quando `checkerboard` é `true`, pixels transparentes revelam grade xadrez escura.
+    pub fn update_matte(&self, src_w: u32, src_h: u32, src_bgra: &[u8], checkerboard: bool) {
+        if src_w == 0 || src_h == 0 {
+            return;
+        }
+
+        let (dst_w, dst_h) = fit_within(src_w, src_h, MATTE_MAX_WIDTH, MATTE_MAX_HEIGHT);
+        let mut slot = match self.inner.lock() {
+            Ok(slot) => slot,
+            Err(_) => return,
+        };
+        let slot = &mut *slot;
+
+        slot.width = dst_w;
+        slot.height = dst_h;
+        slot.rgba.resize(dst_w as usize * dst_h as usize * 4, 0);
+        ensure_x_map(slot, src_w, dst_w);
+        if checkerboard {
+            downscale_bgra_to_checkerboard_rgba(
+                (src_w, src_h),
+                src_bgra,
+                (dst_w, dst_h),
+                &slot.x_map,
+                &mut slot.rgba,
+            );
+        } else {
+            downscale_bgra_to_rgba(
+                (src_w, src_h),
+                src_bgra,
+                (dst_w, dst_h),
+                &slot.x_map,
+                &mut slot.rgba,
+            );
+        }
         slot.sequence += 1;
     }
 }
@@ -198,12 +261,16 @@ impl FrameSink for PreviewTap {
 
 /// Encaixa a fonte em `MAX_WIDTH`×`MAX_HEIGHT` mantendo a proporção, sem ampliar.
 pub fn fit(width: u32, height: u32) -> (u32, u32) {
+    fit_within(width, height, MAX_WIDTH, MAX_HEIGHT)
+}
+
+fn fit_within(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     if width == 0 || height == 0 {
         return (0, 0);
     }
 
-    let scale = (f64::from(MAX_WIDTH) / f64::from(width))
-        .min(f64::from(MAX_HEIGHT) / f64::from(height))
+    let scale = (f64::from(max_w) / f64::from(width))
+        .min(f64::from(max_h) / f64::from(height))
         .min(1.0);
 
     let dst_w = (f64::from(width) * scale).round().max(1.0) as u32;
@@ -212,28 +279,79 @@ pub fn fit(width: u32, height: u32) -> (u32, u32) {
     (dst_w, dst_h)
 }
 
-/// BGRA → RGBA com reamostragem por vizinhança mais próxima.
-fn downscale_bgra_to_rgba(
-    src_w: u32,
-    src_h: u32,
+fn downscale_bgra_to_checkerboard_rgba(
+    (src_w, src_h): (u32, u32),
     src: &[u8],
-    dst_w: u32,
-    dst_h: u32,
+    (dst_w, dst_h): (u32, u32),
+    x_map: &[usize],
     dst: &mut [u8],
 ) {
     let src_stride = src_w as usize * 4;
     let dst_stride = dst_w as usize * 4;
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || x_map.len() < dst_w as usize {
         return;
     }
     if src.len() < src_stride * src_h as usize || dst.len() < dst_stride * dst_h as usize {
         return;
     }
 
-    let x_map: Vec<usize> = (0..dst_w as usize)
-        .map(|x| x * src_w as usize / dst_w as usize)
-        .collect();
+    let x_map = &x_map[..dst_w as usize];
+    for y in 0..dst_h as usize {
+        let sy = y * src_h as usize / dst_h as usize;
+        let src_row = &src[sy * src_stride..sy * src_stride + src_stride];
+        let dst_row = &mut dst[y * dst_stride..y * dst_stride + dst_stride];
+        let (src_px, _) = src_row.as_chunks::<4>();
+        let (dst_px, _) = dst_row.as_chunks_mut::<4>();
+        let mut tile_step = 0usize;
+        let mut tile_light = (y / 10).is_multiple_of(2);
+        for (out_px, &sx) in dst_px.iter_mut().zip(x_map) {
+            let bg = if tile_light { 58u16 } else { 38u16 };
+            tile_step += 1;
+            if tile_step == 10 {
+                tile_step = 0;
+                tile_light = !tile_light;
+            }
+            let px = src_px[sx];
+            let alpha = u16::from(px[3]);
+            if alpha == 255 {
+                *out_px = [px[2], px[1], px[0], 255];
+            } else if alpha == 0 {
+                *out_px = [bg as u8, bg as u8, bg as u8, 255];
+            } else {
+                let inv = 255 - alpha;
+                let r = div_255(u32::from(px[2]) * u32::from(alpha) + u32::from(bg * inv));
+                let g = div_255(u32::from(px[1]) * u32::from(alpha) + u32::from(bg * inv));
+                let b = div_255(u32::from(px[0]) * u32::from(alpha) + u32::from(bg * inv));
+                *out_px = [r, g, b, 255];
+            }
+        }
+    }
+}
 
+#[inline(always)]
+fn div_255(value: u32) -> u8 {
+    let rounded = value + 128;
+    ((rounded + (rounded >> 8)) >> 8) as u8
+}
+
+/// BGRA → RGBA com reamostragem por vizinhança mais próxima.
+fn downscale_bgra_to_rgba(
+    (src_w, src_h): (u32, u32),
+    src: &[u8],
+    (dst_w, dst_h): (u32, u32),
+    x_map: &[usize],
+    dst: &mut [u8],
+) {
+    let src_stride = src_w as usize * 4;
+    let dst_stride = dst_w as usize * 4;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || x_map.len() < dst_w as usize {
+        return;
+    }
+    if src.len() < src_stride * src_h as usize || dst.len() < dst_stride * dst_h as usize {
+        return;
+    }
+
+    let x_map = &x_map[..dst_w as usize];
     let mut prev_sy: Option<usize> = None;
     for y in 0..dst_h as usize {
         let sy = y * src_h as usize / dst_h as usize;
@@ -249,7 +367,7 @@ fn downscale_bgra_to_rgba(
         let dst_row = &mut dst[dst_start..dst_start + dst_stride];
         let (src_px, _) = src_row.as_chunks::<4>();
         let (dst_px, _) = dst_row.as_chunks_mut::<4>();
-        for (out_px, &sx) in dst_px.iter_mut().zip(&x_map) {
+        for (out_px, &sx) in dst_px.iter_mut().zip(x_map) {
             let px = src_px[sx];
             *out_px = [px[2], px[1], px[0], 255];
         }
@@ -275,7 +393,7 @@ mod tests {
         let src = [255u8, 0, 0, 255, 0, 0, 255, 255];
         let mut dst = vec![0u8; 8];
 
-        downscale_bgra_to_rgba(2, 1, &src, 2, 1, &mut dst);
+        downscale_bgra_to_rgba((2, 1), &src, (2, 1), &[0, 1], &mut dst);
 
         assert_eq!(&dst[0..4], &[0, 0, 255, 255], "azul permanece azul");
         assert_eq!(&dst[4..8], &[255, 0, 0, 255], "vermelho permanece vermelho");
@@ -329,5 +447,20 @@ mod tests {
         assert_eq!(seen.0, 1);
         assert_eq!((seen.1, seen.2), (2, 1));
         assert_eq!(&seen.3[..], &[0, 0, 255, 255, 255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn update_matte_draws_checkerboard_behind_transparent_pixels() {
+        let buffer = PreviewBuffer::new();
+        // 20x10 BGRA totalmente transparente (A=0) para cruzar dois quadrados de 10px do xadrez.
+        let src = vec![0u8; 20 * 10 * 4];
+        buffer.update_matte(20, 10, &src, true);
+
+        let image = buffer.snapshot().expect("matte publicado");
+        assert_eq!((image.width, image.height), (20, 10));
+        // (0,0) está no bloco par (58), (10,0) no bloco ímpar (38).
+        assert_eq!(&image.rgba[0..4], &[58, 58, 58, 255]);
+        let right = 10 * 4;
+        assert_eq!(&image.rgba[right..right + 4], &[38, 38, 38, 255]);
     }
 }

@@ -314,17 +314,47 @@ pub fn corner_radius(
     max_radius * (roundness_percent.min(100) as f32 / 100.0)
 }
 
+#[inline(always)]
+fn div_255(value: u32) -> u8 {
+    let rounded = value + 128;
+    ((rounded + (rounded >> 8)) >> 8) as u8
+}
+
+#[inline]
+fn blend_pixel_alpha(dst: &mut [u8; 4], src: [u8; 4], corner_alpha: u16) {
+    if src[3] == 0 {
+        return;
+    }
+    let effective = if corner_alpha >= 255 {
+        u32::from(src[3])
+    } else {
+        u32::from(div_255(u32::from(corner_alpha) * u32::from(src[3])))
+    };
+    if effective >= 255 {
+        *dst = src;
+    } else if effective > 0 {
+        let inv = 255 - effective;
+        dst[0] = div_255(u32::from(src[0]) * effective + u32::from(dst[0]) * inv);
+        dst[1] = div_255(u32::from(src[1]) * effective + u32::from(dst[1]) * inv);
+        dst[2] = div_255(u32::from(src[2]) * effective + u32::from(dst[2]) * inv);
+        dst[3] = div_255(255 * effective + u32::from(dst[3]) * inv);
+    }
+}
+
 #[inline]
 fn blend_corner_pixel(dst: &mut [u8; 4], src: [u8; 4], dx: f32, dy: f32, radius: f32) {
+    if src[3] == 0 {
+        return;
+    }
     if dx <= 0.0 {
-        *dst = src;
+        blend_pixel_alpha(dst, src, 255);
         return;
     }
 
     let dist_sq = dx * dx + dy * dy;
     let inner = (radius - 0.5).max(0.0);
     if dist_sq <= inner * inner {
-        *dst = src;
+        blend_pixel_alpha(dst, src, 255);
         return;
     }
 
@@ -335,13 +365,8 @@ fn blend_corner_pixel(dst: &mut [u8; 4], src: [u8; 4], dx: f32, dy: f32, radius:
 
     let coverage = (0.5 - (dist_sq.sqrt() - radius)).clamp(0.0, 1.0);
     let alpha = (coverage * 255.0).round() as u16;
-    if alpha >= 255 {
-        *dst = src;
-    } else if alpha > 0 {
-        let inv = 255 - alpha;
-        for (d, s) in dst.iter_mut().zip(src) {
-            *d = ((u16::from(s) * alpha + u16::from(*d) * inv + 127) / 255) as u8;
-        }
+    if alpha > 0 {
+        blend_pixel_alpha(dst, src, alpha);
     }
 }
 
@@ -433,10 +458,19 @@ pub fn blit_bgra_rounded(
         let (out_px, _) = out_row.as_chunks_mut::<4>();
 
         if dy == 0.0 {
-            prev_sy = Some(sy);
+            let mut row_fully_opaque = true;
             for (dst_px, &sx) in out_px.iter_mut().zip(&x_map) {
-                *dst_px = cam_px[sx];
+                let src = cam_px[sx];
+                match src[3] {
+                    255 => *dst_px = src,
+                    0 => row_fully_opaque = false,
+                    _ => {
+                        row_fully_opaque = false;
+                        blend_pixel_alpha(dst_px, src, 255);
+                    }
+                }
             }
+            prev_sy = if row_fully_opaque { Some(sy) } else { None };
         } else {
             prev_sy = None;
             let left_end = (radius.ceil() as usize).min(width as usize);
@@ -452,7 +486,12 @@ pub fn blit_bgra_rounded(
                 .iter_mut()
                 .zip(&x_map[left_end..right_start])
             {
-                *dst_px = cam_px[sx];
+                let src = cam_px[sx];
+                match src[3] {
+                    255 => *dst_px = src,
+                    0 => {}
+                    _ => blend_pixel_alpha(dst_px, src, 255),
+                }
             }
             for (offset, &sx) in x_map[right_start..].iter().enumerate() {
                 let col = right_start + offset;
@@ -929,7 +968,7 @@ mod tests {
             20,
             20,
             Default::default(),
-            vec![240u8; 20 * 20 * 4],
+            [240u8, 240, 240, 255].repeat(20 * 20),
         ));
 
         let collector = Arc::new(MainCollector::default());
@@ -951,6 +990,64 @@ mod tests {
         let pixel = |x: usize, y: usize| &frame[(y * 40 + x) * 4..(y * 40 + x) * 4 + 4];
         // Retângulo começa em (0, 0) com 20x20 e raio 10 (100%): canto (0, 0) fica no fundo e centro (10, 10) na câmera.
         assert_eq!(pixel(0, 0), &[10, 10, 10, 10]);
-        assert_eq!(pixel(10, 10), &[240, 240, 240, 240]);
+        assert_eq!(pixel(10, 10), &[240, 240, 240, 255]);
+    }
+
+    #[test]
+    fn blit_respects_camera_alpha_over_screen_background() {
+        // Fundo com linhas distintas para provar que `copy_within` não borra transparência.
+        let mut out = vec![
+            10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, // linha 0
+            40, 50, 60, 255, 40, 50, 60, 255, 40, 50, 60, 255, // linha 1
+        ];
+        // Câmera 3x1 escalada para 3x2: transparente (A=0), semi (A=128), opaco (A=255).
+        let camera = vec![
+            200, 100, 50, 0, // A=0 -> preserva fundo
+            200, 100, 50, 128, // A=128 -> mescla
+            200, 100, 50, 255, // A=255 -> opaco
+        ];
+        let rect = OverlayRect {
+            x: 0,
+            y: 0,
+            width: 3,
+            height: 2,
+        };
+
+        blit_bgra(3, 1, &camera, 3, 2, &mut out, rect);
+
+        assert_eq!(&out[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&out[12..16], &[40, 50, 60, 255]);
+        assert_eq!(&out[8..12], &[200, 100, 50, 255]);
+        assert_eq!(&out[20..24], &[200, 100, 50, 255]);
+        assert!(out[4] > 10 && out[4] < 200);
+        assert_eq!(out[7], 255);
+    }
+
+    #[test]
+    fn blit_combines_rounded_corners_and_camera_alpha() {
+        let mut out = vec![10u8; 20 * 20 * 4];
+        let mut camera = [200u8, 200, 200, 255].repeat(20 * 20);
+        // Lado esquerdo da câmera transparente (fundo recortado), lado direito opaco.
+        for y in 0..20usize {
+            for x in 0..10usize {
+                let idx = (y * 20 + x) * 4;
+                camera[idx + 3] = 0;
+            }
+        }
+        let rect = OverlayRect {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 20,
+        };
+        blit_bgra_rounded(20, 20, &camera, 20, 20, &mut out, rect, 10.0);
+
+        let pixel = |x: usize, y: usize| &out[(y * 20 + x) * 4..(y * 20 + x) * 4 + 4];
+        // Dentro da pessoa (lado direito central): opaco câmera.
+        assert_eq!(pixel(14, 10), &[200, 200, 200, 255]);
+        // Lado esquerdo central: câmera tinha alpha 0 -> fundo preservado.
+        assert_eq!(pixel(4, 10), &[10, 10, 10, 10]);
+        // Canto superior direito fora do raio arredondado -> fundo preservado.
+        assert_eq!(pixel(19, 0), &[10, 10, 10, 10]);
     }
 }

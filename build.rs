@@ -8,6 +8,8 @@ fn main() {
 
     println!("cargo:rerun-if-changed=ui/icons/DeskRec.ico");
     println!("cargo:rerun-if-changed=ui/icons/DeskRec.svg");
+    println!("cargo:rerun-if-changed=models/selfie_segmenter_square.onnx");
+    println!("cargo:rerun-if-changed=models/selfie_segmenter_landscape.onnx");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && let Err(err) = embed_windows_icon()

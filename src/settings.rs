@@ -109,6 +109,65 @@ impl CameraOverlay {
     }
 }
 
+/// Modo de remoção de fundo da webcam com MediaPipe Selfie Segmentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundRemovalMode {
+    /// Isola a pessoa recortando o fundo (transparente na PiP).
+    #[default]
+    Remove,
+    /// Desfoca o fundo atrás da pessoa.
+    Blur,
+}
+
+/// Nível de qualidade da segmentação (espelha `bgmatte::Quality`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SegmentationQuality {
+    /// Mede o tempo dos primeiros quadros e adapta entre completo e leve.
+    #[default]
+    Auto,
+    /// Sempre usa o modelo Square 256×256 + guided filter.
+    Best,
+    /// Sempre usa o modelo Landscape 256×144 em ~15 fps.
+    Light,
+}
+
+/// Preferências da remoção de fundo da câmera (MediaPipe Selfie Segmentation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackgroundRemoval {
+    /// `true` = aplica segmentação na webcam (principal ou PiP).
+    pub enabled: bool,
+    pub mode: BackgroundRemovalMode,
+    /// Intensidade do desfoque (0–100) no modo [`BackgroundRemovalMode::Blur`].
+    pub blur_strength: u32,
+    pub quality: SegmentationQuality,
+}
+
+fn default_blur_strength() -> u32 {
+    60
+}
+
+impl Default for BackgroundRemoval {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: BackgroundRemovalMode::default(),
+            blur_strength: default_blur_strength(),
+            quality: SegmentationQuality::default(),
+        }
+    }
+}
+
+impl BackgroundRemoval {
+    /// Limita a intensidade de desfoque à faixa oferecida pela UI.
+    pub fn sanitized(mut self) -> Self {
+        self.blur_strength = self.blur_strength.min(100);
+        self
+    }
+}
+
 /// Um layout de gravação: tudo o que a tela inicial escolhe de uma vez.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -143,6 +202,7 @@ pub struct RecordingLayout {
     /// Atalho global de teclado para ativar este layout (ex.: `"Ctrl+Alt+1"`).
     pub shortcut: Option<String>,
     pub overlay: CameraOverlay,
+    pub background_removal: BackgroundRemoval,
 }
 
 impl Default for RecordingLayout {
@@ -166,6 +226,7 @@ impl Default for RecordingLayout {
             drop_frames: true,
             shortcut: None,
             overlay: CameraOverlay::default(),
+            background_removal: BackgroundRemoval::default(),
         }
     }
 }
@@ -192,6 +253,7 @@ impl RecordingLayout {
             .and_then(crate::hotkeys::Shortcut::parse)
             .map(|shortcut| shortcut.canonical());
         self.overlay = self.overlay.sanitized();
+        self.background_removal = self.background_removal.sanitized();
 
         self
     }
@@ -225,6 +287,15 @@ impl RecordingLayout {
 
         if self.overlay.enabled && self.source != CaptureSource::Camera {
             details.push_str(" · câmera sobreposta");
+        }
+
+        if self.background_removal.enabled
+            && (self.source == CaptureSource::Camera || self.overlay.enabled)
+        {
+            details.push_str(match self.background_removal.mode {
+                BackgroundRemovalMode::Remove => " · sem fundo",
+                BackgroundRemovalMode::Blur => " · fundo desfocado",
+            });
         }
 
         if self.audio_source.is_enabled() {
@@ -485,6 +556,12 @@ mod tests {
                 rounded_corners: true,
                 roundness_percent: 35,
             },
+            background_removal: BackgroundRemoval {
+                enabled: true,
+                mode: BackgroundRemovalMode::Blur,
+                blur_strength: 75,
+                quality: SegmentationQuality::Light,
+            },
         };
 
         let settings = AppSettings {
@@ -542,6 +619,19 @@ mod tests {
             partial.active().overlay.roundness_percent,
             20,
             "arredondamento padrão da webcam"
+        );
+        assert!(
+            !partial.active().background_removal.enabled,
+            "remoção de fundo deve iniciar desligada por padrão"
+        );
+        assert_eq!(
+            partial.active().background_removal.mode,
+            BackgroundRemovalMode::Remove
+        );
+        assert_eq!(partial.active().background_removal.blur_strength, 60);
+        assert_eq!(
+            partial.active().background_removal.quality,
+            SegmentationQuality::Auto
         );
         assert!(
             !partial.floating_widget_on_record,
@@ -602,6 +692,10 @@ mod tests {
                 roundness_percent: 250,
                 ..CameraOverlay::default()
             },
+            background_removal: BackgroundRemoval {
+                blur_strength: 250,
+                ..BackgroundRemoval::default()
+            },
             ..RecordingLayout::default()
         };
 
@@ -609,6 +703,7 @@ mod tests {
         assert_eq!(layout.overlay.size_percent, 5);
         assert_eq!(layout.overlay.margin_percent, 20);
         assert_eq!(layout.overlay.roundness_percent, 100);
+        assert_eq!(layout.background_removal.blur_strength, 100);
     }
 
     #[test]

@@ -39,8 +39,10 @@ use deskrec::hotkeys::{self, CaptureOutcome, HotkeyFailure, HotkeyManager, Short
 use deskrec::overlay::{CameraSlot, CameraTap, OverlaySink};
 use deskrec::pipeline::{self, PipelineStats, RecordingClock, RecordingConfig, RecordingHandle};
 use deskrec::preview::{PreviewBuffer, PreviewTap};
+use deskrec::segmentation::{self, MatteSink, MatteStats, SegmentationConfig};
 use deskrec::settings::{
-    AppSettings, CameraCorner, CameraOverlay, CaptureSource, DesktopIconViewMode, RecordingLayout,
+    AppSettings, BackgroundRemoval, BackgroundRemovalMode, CameraCorner, CameraOverlay,
+    CaptureSource, DesktopIconViewMode, RecordingLayout, SegmentationQuality,
 };
 use deskrec::shell::{self, DesktopIcons};
 use slint::{
@@ -48,7 +50,10 @@ use slint::{
     Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel, WindowPosition,
 };
 
-use crate::{AppWindow, DesktopIconItem, FloatingWidget, LayoutItem, MonitorItem, TrayIcon};
+use crate::{
+    AppWindow, BgRemovalPreviewWindow, DesktopIconItem, FloatingWidget, LayoutItem, MonitorItem,
+    TrayIcon,
+};
 
 /// Largura lógica configurada no `FloatingWidget` (`ui/app.slint`).
 const FLOATING_WIDGET_WIDTH: f32 = 540.0;
@@ -61,6 +66,11 @@ const FLOATING_WIDGET_WIDTH: f32 = 540.0;
 const PREVIEW_FPS: u32 = 30;
 /// Cadência do timer que copia o preview para a interface (~30 imagens/s).
 const PREVIEW_TICK: Duration = Duration::from_millis(33);
+/// Intervalo mínimo para atualizar o texto de estatísticas da remoção de fundo na UI.
+const BG_STATS_REFRESH: Duration = Duration::from_millis(250);
+/// Teto de resolução de segmentação para câmera sobreposta (PiP <= 35% da tela).
+const PIP_MATTE_MAX_SIZE: (u32, u32) = (640, 360);
+const PIP_DOWNSCALE_MAX_PERCENT: u32 = 35;
 /// Espera sem novas mudanças antes de guardar o layout e reiniciar o preview.
 ///
 /// Sliders e caixas de texto disparam `settings-changed` continuamente; sem o
@@ -168,8 +178,15 @@ pub fn run() -> Result<()> {
     let ui = AppWindow::new().context("falha ao criar a janela do Slint")?;
     let tray = TrayIcon::new().context("falha ao criar o ícone da bandeja do sistema")?;
     let floating = FloatingWidget::new().context("falha ao criar o widget flutuante")?;
+    let bg_preview = BgRemovalPreviewWindow::new()
+        .context("falha ao criar a janela de preview da remoção de fundo")?;
     let window_visible = Arc::new(AtomicBool::new(true));
     let preview_enabled = Arc::new(AtomicBool::new(true));
+    let bg_preview_visible = Arc::new(AtomicBool::new(false));
+    let bg_preview_enabled = Arc::new(AtomicBool::new(false));
+    let bg_preview_buffer = PreviewBuffer::new();
+    let bg_preview_shown = Rc::new(Cell::new(0u64));
+    let bg_matte_stats = Arc::new(Mutex::new(MatteStats::default()));
     let floating_visible = Arc::new(AtomicBool::new(false));
     let floating_positioned = Rc::new(Cell::new(false));
     let stopping = Arc::new(AtomicBool::new(false));
@@ -230,6 +247,8 @@ pub fn run() -> Result<()> {
     floating.set_recording(false);
     floating.set_elapsed_text("00:00:00".into());
     floating.set_stopping(false);
+    bg_preview.set_recording(false);
+    bg_preview.set_mode(bg_removal_mode_index(active_layout.background_removal.mode));
     ui.set_layout_name(active_layout.name.clone().into());
     ui.set_backend_text(backend.into());
     ui.set_status_text(status.into());
@@ -287,8 +306,12 @@ pub fn run() -> Result<()> {
     // Origem do cronômetro; `None` quando não há gravação em andamento.
     let session_start: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
     let ticker = Rc::new(Timer::default());
-    let (preview_worker, preview_events) =
-        PreviewWorker::spawn().context("falha ao iniciar thread de pré-visualização")?;
+    let (preview_worker, preview_events) = PreviewWorker::spawn(
+        bg_preview_buffer.clone(),
+        bg_preview_enabled.clone(),
+        bg_matte_stats.clone(),
+    )
+    .context("falha ao iniciar thread de pré-visualização")?;
     let preview_client = preview_worker.client();
     let preview_shown = Rc::new(Cell::new(0u64));
     // Pede ao timer do preview que (re)inicie a sessão ao vivo.
@@ -303,6 +326,13 @@ pub fn run() -> Result<()> {
         .spawn(encoder::warm_up_hardware_encoders)
     {
         log::debug!("não foi possível pré-aquecer encoders em segundo plano: {err}");
+    }
+    if layouts
+        .borrow()
+        .iter()
+        .any(|layout| layout.background_removal.enabled)
+    {
+        spawn_bg_model_warmup();
     }
 
     // Seleções do layout ativo e lista inicial de dispositivos de áudio.
@@ -329,8 +359,12 @@ pub fn run() -> Result<()> {
     // Timer da pré-visualização: aplica eventos do worker, pede atualização quando
     // necessário e copia o último frame para a interface (sem bloquear a UI).
     let preview_tick = Timer::default();
+    let last_bg_stats_text = Rc::new(RefCell::new(String::new()));
+    let last_bg_stats_at = Rc::new(Cell::new(None::<Instant>));
+    let last_bg_preview_meta = Rc::new(RefCell::new(BgPreviewMeta::default()));
     preview_tick.start(TimerMode::Repeated, PREVIEW_TICK, {
         let weak = ui.as_weak();
+        let weak_bg_preview = bg_preview.as_weak();
         let preview_client = preview_client.clone();
         let preview_events = preview_events;
         let preview_shown = preview_shown.clone();
@@ -345,6 +379,14 @@ pub fn run() -> Result<()> {
         let camera_scan = camera_scan.clone();
         let window_visible = window_visible.clone();
         let preview_enabled = preview_enabled.clone();
+        let bg_preview_visible = bg_preview_visible.clone();
+        let bg_preview_enabled = bg_preview_enabled.clone();
+        let bg_preview_buffer = bg_preview_buffer.clone();
+        let bg_preview_shown = bg_preview_shown.clone();
+        let bg_matte_stats = bg_matte_stats.clone();
+        let last_bg_stats_text = last_bg_stats_text.clone();
+        let last_bg_stats_at = last_bg_stats_at.clone();
+        let last_bg_preview_meta = last_bg_preview_meta.clone();
         let stopping = stopping.clone();
 
         move || {
@@ -392,10 +434,22 @@ pub fn run() -> Result<()> {
                 window_visible.load(Ordering::Acquire) && !ui.window().is_minimized();
             preview_enabled.store(show_preview, Ordering::Relaxed);
 
+            let bg_window = weak_bg_preview.upgrade();
+            let show_bg_preview = bg_preview_visible.load(Ordering::Acquire)
+                && bg_window
+                    .as_ref()
+                    .is_some_and(|win| !win.window().is_minimized())
+                && should_allow_bg_removal_preview(
+                    ui.get_video_source(),
+                    ui.get_overlay_enabled(),
+                    ui.get_bg_removal_enabled(),
+                );
+            bg_preview_enabled.store(show_bg_preview, Ordering::Relaxed);
+
             // Não consome o pedido enquanto a janela estiver na bandeja, a
             // gravação não terminar ou uma enumeração de câmeras estiver aberta.
             if preview_dirty.load(Ordering::Relaxed)
-                && show_preview
+                && (show_preview || show_bg_preview)
                 && !ui.get_recording()
                 && !stopping.load(Ordering::Acquire)
                 && capture_worker.borrow().is_none()
@@ -406,16 +460,74 @@ pub fn run() -> Result<()> {
                 preview_client.update(req);
             }
 
-            if show_preview {
-                let sequence = preview_client.buffer.sequence();
-                if sequence != 0 && sequence != preview_shown.get() {
-                    let updated = preview_client.buffer.with_latest(|seq, w, h, rgba| {
-                        preview_shown.set(seq);
-                        ui.set_preview_image(to_slint_image(w, h, rgba));
-                    });
-                    if updated.is_some() {
-                        ui.set_preview_loading(false);
-                        ui.set_preview_active(true);
+            if show_preview || show_bg_preview {
+                let matte_stats = bg_matte_stats
+                    .lock()
+                    .ok()
+                    .map(|guard| guard.clone())
+                    .unwrap_or_default();
+                let stats_text = bg_stats_text(&ui, &matte_stats);
+                let stats_refresh_due = last_bg_stats_at
+                    .get()
+                    .is_none_or(|last| last.elapsed() >= BG_STATS_REFRESH);
+                let urgent_change =
+                    matte_stats.unavailable.is_some() || !ui.get_bg_removal_enabled();
+                if (stats_refresh_due || urgent_change)
+                    && *last_bg_stats_text.borrow() != stats_text
+                {
+                    *last_bg_stats_text.borrow_mut() = stats_text.clone();
+                    last_bg_stats_at.set(Some(Instant::now()));
+                    ui.set_bg_removal_stats(stats_text.as_str().into());
+                }
+
+                if show_preview {
+                    let sequence = preview_client.buffer.sequence();
+                    if sequence != 0 && sequence != preview_shown.get() {
+                        let updated = preview_client.buffer.with_latest(|seq, w, h, rgba| {
+                            preview_shown.set(seq);
+                            ui.set_preview_image(to_slint_image(w, h, rgba));
+                        });
+                        if updated.is_some() {
+                            ui.set_preview_loading(false);
+                            ui.set_preview_active(true);
+                        }
+                    }
+                }
+
+                if show_bg_preview && let Some(bg_win) = bg_window.as_ref() {
+                    let cam_list = cameras.borrow();
+                    let shown_stats = last_bg_stats_text.borrow();
+                    let effective_stats = if shown_stats.is_empty() {
+                        stats_text.as_str()
+                    } else {
+                        shown_stats.as_str()
+                    };
+                    sync_bg_preview_metadata_cached(
+                        bg_win,
+                        &ui,
+                        &cam_list,
+                        &matte_stats,
+                        effective_stats,
+                        &mut last_bg_preview_meta.borrow_mut(),
+                    );
+                    let seq = bg_preview_buffer.sequence();
+                    if seq != 0 && seq != bg_preview_shown.get() {
+                        let updated = bg_preview_buffer.with_latest(|s, w, h, rgba| {
+                            bg_preview_shown.set(s);
+                            bg_win.set_preview_image(to_slint_image(w, h, rgba));
+                        });
+                        if updated.is_some() {
+                            bg_win.set_preview_loading(false);
+                            bg_win.set_preview_active(true);
+                        }
+                    } else if seq == 0 {
+                        if bg_win.get_preview_active() {
+                            bg_win.set_preview_active(false);
+                        }
+                        let loading = matte_stats.unavailable.is_none();
+                        if bg_win.get_preview_loading() != loading {
+                            bg_win.set_preview_loading(loading);
+                        }
                     }
                 }
             }
@@ -426,6 +538,7 @@ pub fn run() -> Result<()> {
         let weak = ui.as_weak();
         let weak_tray = tray.as_weak();
         let weak_floating = floating.as_weak();
+        let weak_bg_preview = bg_preview.as_weak();
         let capturer = capturer.clone();
         let displays = displays.clone();
         let windows = windows.clone();
@@ -444,6 +557,9 @@ pub fn run() -> Result<()> {
         let preview_client = preview_client.clone();
         let preview_enabled = preview_enabled.clone();
         let preview_shown = preview_shown.clone();
+        let bg_preview_enabled = bg_preview_enabled.clone();
+        let bg_preview_buffer = bg_preview_buffer.clone();
+        let bg_matte_stats = bg_matte_stats.clone();
         let preview_dirty = preview_dirty.clone();
         let ticker = ticker.clone();
         let desktop_icons = Arc::clone(&desktop_icons);
@@ -555,6 +671,7 @@ pub fn run() -> Result<()> {
             let slot = CameraSlot::new();
             let initial_overlay_cfg = overlay_config(&ui);
             let shared_overlay = Arc::new(RwLock::new(initial_overlay_cfg.clone()));
+            let initial_bg_removal = background_removal_config(&ui);
             sink = Box::new(OverlaySink::shared(
                 Some(sink),
                 slot.clone(),
@@ -609,7 +726,15 @@ pub fn run() -> Result<()> {
                 _ => String::new(),
             };
 
-            let shared_camera = SharedCamera::new(slot, shared_overlay, live_sink.clone());
+            let shared_camera = SharedCamera::new(
+                slot,
+                shared_overlay,
+                live_sink.clone(),
+                initial_bg_removal.clone(),
+                bg_preview_buffer.clone(),
+                bg_preview_enabled.clone(),
+                bg_matte_stats.clone(),
+            );
             let live_recording = LiveRecording {
                 sink: live_sink,
                 target: target.clone(),
@@ -648,6 +773,7 @@ pub fn run() -> Result<()> {
                         audio_anchor_tx,
                         initial_overlay_cam,
                         initial_overlay_cfg,
+                        initial_bg_removal,
                         warm_camera,
                         commands_rx,
                         events_tx,
@@ -655,6 +781,9 @@ pub fn run() -> Result<()> {
                 }) {
                 Ok(join) => join,
                 Err(err) => {
+                    if let Some(bg_preview) = weak_bg_preview.upgrade() {
+                        bg_preview.set_recording(false);
+                    }
                     if let (Some(floating), Some(tray)) =
                         (weak_floating.upgrade(), weak_tray.upgrade())
                     {
@@ -807,6 +936,9 @@ pub fn run() -> Result<()> {
                 floating.set_stopping(false);
                 floating.set_elapsed_text("00:00:00".into());
             }
+            if let Some(bg_preview) = weak_bg_preview.upgrade() {
+                bg_preview.set_recording(true);
+            }
             ui.set_status_text(
                 format!(
                     "Gravando · {} · {}×{} · {fps} fps · {} · {}{overlay_note}{floating_note} · {}",
@@ -824,6 +956,7 @@ pub fn run() -> Result<()> {
                 let weak = weak.clone();
                 let weak_tray = weak_tray.clone();
                 let weak_floating = weak_floating.clone();
+                let weak_bg_preview = weak_bg_preview.clone();
                 let session = session.clone();
                 let capture_worker = capture_worker.clone();
                 let audio_slot = audio_slot.clone();
@@ -921,6 +1054,7 @@ pub fn run() -> Result<()> {
                                 let weak_ui = ui.as_weak();
                                 let weak_tray = weak_tray.clone();
                                 let weak_floating = weak_floating.clone();
+                                let weak_bg_preview = weak_bg_preview.clone();
                                 let window_visible = window_visible.clone();
                                 let floating_visible = floating_visible.clone();
                                 let desktop_icons = Arc::clone(&desktop_icons);
@@ -977,6 +1111,9 @@ pub fn run() -> Result<()> {
                                                 floating_visible.load(Ordering::Acquire),
                                             );
                                         }
+                                        if let Some(bg_preview) = weak_bg_preview.upgrade() {
+                                            bg_preview.set_recording(false);
+                                        }
                                         if let Some(ui) = weak_ui.upgrade() {
                                             ui.set_recording(false);
                                             ui.set_preview_active(false);
@@ -1014,6 +1151,7 @@ pub fn run() -> Result<()> {
         let weak = ui.as_weak();
         let weak_tray = tray.as_weak();
         let weak_floating = floating.as_weak();
+        let weak_bg_preview = bg_preview.as_weak();
         let capture_worker = capture_worker.clone();
         let recording_container = recording_container.clone();
         let recording_separate = recording_separate.clone();
@@ -1071,6 +1209,7 @@ pub fn run() -> Result<()> {
             let weak_ui = ui.as_weak();
             let weak_tray = weak_tray.clone();
             let weak_floating = weak_floating.clone();
+            let weak_bg_preview = weak_bg_preview.clone();
             let window_visible = window_visible.clone();
             let floating_visible = floating_visible.clone();
             let desktop_icons = Arc::clone(&desktop_icons);
@@ -1111,6 +1250,9 @@ pub fn run() -> Result<()> {
                         tray.set_recording(false);
                         tray.set_stopping(false);
                         tray.set_floating_widget_visible(floating_visible.load(Ordering::Acquire));
+                    }
+                    if let Some(bg_preview) = weak_bg_preview.upgrade() {
+                        bg_preview.set_recording(false);
                     }
 
                     let Some(ui) = weak_ui.upgrade() else { return };
@@ -1223,6 +1365,7 @@ pub fn run() -> Result<()> {
         let weak = ui.as_weak();
         let weak_tray = tray.as_weak();
         let weak_floating = floating.as_weak();
+        let weak_bg_preview = bg_preview.as_weak();
         let capturer = capturer.clone();
         let displays = displays.clone();
         let windows = windows.clone();
@@ -1238,6 +1381,10 @@ pub fn run() -> Result<()> {
         let preview_dirty = preview_dirty.clone();
         let last_source = last_source.clone();
         let desktop_icon_entries = desktop_icon_entries.clone();
+        let bg_preview_visible = bg_preview_visible.clone();
+        let bg_preview_enabled = bg_preview_enabled.clone();
+        let bg_preview_buffer = bg_preview_buffer.clone();
+        let bg_preview_shown = bg_preview_shown.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -1258,6 +1405,17 @@ pub fn run() -> Result<()> {
 
             if ui.get_overlay_enabled() && source != 2 && !cameras_loaded.get() {
                 camera_scan.start();
+            }
+
+            if let Some(bg_preview) = weak_bg_preview.upgrade() {
+                maybe_hide_bg_preview_if_disallowed(
+                    &bg_preview,
+                    &ui,
+                    &bg_preview_visible,
+                    &bg_preview_enabled,
+                    &bg_preview_buffer,
+                    &bg_preview_shown,
+                );
             }
 
             store_active(
@@ -1289,6 +1447,7 @@ pub fn run() -> Result<()> {
         let weak = ui.as_weak();
         let weak_tray = tray.as_weak();
         let weak_floating = floating.as_weak();
+        let weak_bg_preview = bg_preview.as_weak();
         let capturer = capturer.clone();
         let displays = displays.clone();
         let windows = windows.clone();
@@ -1304,6 +1463,10 @@ pub fn run() -> Result<()> {
         let capture_worker = capture_worker.clone();
         let preview_dirty = preview_dirty.clone();
         let desktop_icon_entries = desktop_icon_entries.clone();
+        let bg_preview_visible = bg_preview_visible.clone();
+        let bg_preview_enabled = bg_preview_enabled.clone();
+        let bg_preview_buffer = bg_preview_buffer.clone();
+        let bg_preview_shown = bg_preview_shown.clone();
         let stopping = stopping.clone();
         let hotkeys = hotkeys.clone();
 
@@ -1352,6 +1515,16 @@ pub fn run() -> Result<()> {
                     &cameras,
                     &capture_worker,
                 );
+                if let Some(bg_preview) = weak_bg_preview.upgrade() {
+                    maybe_hide_bg_preview_if_disallowed(
+                        &bg_preview,
+                        &ui,
+                        &bg_preview_visible,
+                        &bg_preview_enabled,
+                        &bg_preview_buffer,
+                        &bg_preview_shown,
+                    );
+                }
                 persist(&ui, &layouts, active.get(), &desktop_icon_entries);
                 match result {
                     Ok(()) => ui.set_status_text(
@@ -1379,6 +1552,16 @@ pub fn run() -> Result<()> {
                 sync_layouts(&ui, &tray, &floating, &layouts.borrow(), active.get());
             } else {
                 ui.set_layouts(layout_model(&layouts.borrow()));
+            }
+            if let Some(bg_preview) = weak_bg_preview.upgrade() {
+                maybe_hide_bg_preview_if_disallowed(
+                    &bg_preview,
+                    &ui,
+                    &bg_preview_visible,
+                    &bg_preview_enabled,
+                    &bg_preview_buffer,
+                    &bg_preview_shown,
+                );
             }
             persist(&ui, &layouts, active.get(), &desktop_icon_entries);
             ui.set_status_text(
@@ -1516,6 +1699,7 @@ pub fn run() -> Result<()> {
         let weak = ui.as_weak();
         let weak_tray = tray.as_weak();
         let weak_floating = floating.as_weak();
+        let weak_bg_preview = bg_preview.as_weak();
         let capturer = capturer.clone();
         let displays = displays.clone();
         let windows = windows.clone();
@@ -1530,6 +1714,10 @@ pub fn run() -> Result<()> {
         let active = active.clone();
         let preview_dirty = preview_dirty.clone();
         let desktop_icon_entries = desktop_icon_entries.clone();
+        let bg_preview_visible = bg_preview_visible.clone();
+        let bg_preview_enabled = bg_preview_enabled.clone();
+        let bg_preview_buffer = bg_preview_buffer.clone();
+        let bg_preview_shown = bg_preview_shown.clone();
         let hotkeys = hotkeys.clone();
 
         move || {
@@ -1567,6 +1755,16 @@ pub fn run() -> Result<()> {
             } else {
                 ui.set_selected_layout(index as i32);
                 ui.set_layouts(layout_model(&layouts.borrow()));
+            }
+            if let Some(bg_preview) = weak_bg_preview.upgrade() {
+                maybe_hide_bg_preview_if_disallowed(
+                    &bg_preview,
+                    &ui,
+                    &bg_preview_visible,
+                    &bg_preview_enabled,
+                    &bg_preview_buffer,
+                    &bg_preview_shown,
+                );
             }
             sync_hotkeys(&hotkeys, &ui, &layouts.borrow(), false);
             persist(&ui, &layouts, active.get(), &desktop_icon_entries);
@@ -1973,6 +2171,157 @@ pub fn run() -> Result<()> {
         }
     });
 
+    ui.on_bg_removal_toggled({
+        let weak = ui.as_weak();
+        let weak_tray = tray.as_weak();
+        let weak_floating = floating.as_weak();
+        let weak_bg_preview = bg_preview.as_weak();
+        let displays = displays.clone();
+        let windows = windows.clone();
+        let cameras = cameras.clone();
+        let cameras_loaded = cameras_loaded.clone();
+        let camera_scan = camera_scan.clone();
+        let audio = AudioDevices {
+            mic: mic_devices.clone(),
+            system: system_devices.clone(),
+        };
+        let layouts = layouts.clone();
+        let active = active.clone();
+        let preview_dirty = preview_dirty.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
+        let bg_preview_visible = bg_preview_visible.clone();
+        let bg_preview_enabled = bg_preview_enabled.clone();
+        let bg_preview_buffer = bg_preview_buffer.clone();
+        let bg_preview_shown = bg_preview_shown.clone();
+
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_recording() {
+                return;
+            }
+            let enabled = ui.get_bg_removal_enabled();
+            if enabled {
+                spawn_bg_model_warmup();
+            }
+            if enabled
+                && !cameras_loaded.get()
+                && !camera_scan.is_running()
+                && (ui.get_video_source() == 2 || ui.get_overlay_enabled())
+            {
+                camera_scan.start();
+            }
+            if let Some(bg_preview) = weak_bg_preview.upgrade() {
+                maybe_hide_bg_preview_if_disallowed(
+                    &bg_preview,
+                    &ui,
+                    &bg_preview_visible,
+                    &bg_preview_enabled,
+                    &bg_preview_buffer,
+                    &bg_preview_shown,
+                );
+            }
+            store_active(
+                &ui, &layouts, &active, &displays, &windows, &cameras, &audio,
+            );
+            if let (Some(tray), Some(floating)) = (weak_tray.upgrade(), weak_floating.upgrade()) {
+                sync_layouts(&ui, &tray, &floating, &layouts.borrow(), active.get());
+            } else {
+                ui.set_layouts(layout_model(&layouts.borrow()));
+            }
+            persist(&ui, &layouts, active.get(), &desktop_icon_entries);
+            preview_dirty.store(true, Ordering::Relaxed);
+            ui.set_status_text(
+                if !enabled {
+                    "Remoção de fundo desativada."
+                } else if ui.get_bg_removal_mode() == 1 {
+                    "Desfoque de fundo (MediaPipe) ativado."
+                } else {
+                    "Remoção de fundo (MediaPipe) ativada."
+                }
+                .into(),
+            );
+        }
+    });
+
+    ui.on_bg_removal_preview_clicked({
+        let weak = ui.as_weak();
+        let weak_bg_preview = bg_preview.as_weak();
+        let cameras = cameras.clone();
+        let cameras_loaded = cameras_loaded.clone();
+        let camera_scan = camera_scan.clone();
+        let preview_dirty = preview_dirty.clone();
+        let bg_preview_visible = bg_preview_visible.clone();
+        let bg_preview_enabled = bg_preview_enabled.clone();
+        let bg_matte_stats = bg_matte_stats.clone();
+
+        move || {
+            let (Some(ui), Some(bg_preview)) = (weak.upgrade(), weak_bg_preview.upgrade()) else {
+                return;
+            };
+            if !should_allow_bg_removal_preview(
+                ui.get_video_source(),
+                ui.get_overlay_enabled(),
+                ui.get_bg_removal_enabled(),
+            ) {
+                ui.set_status_text(
+                    "Ative a webcam e a remoção de fundo para abrir o preview.".into(),
+                );
+                return;
+            }
+            if !cameras_loaded.get() && !camera_scan.is_running() {
+                camera_scan.start();
+            }
+            let was_open = bg_preview_visible.load(Ordering::Acquire);
+            let stats = bg_matte_stats
+                .lock()
+                .ok()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            let cam_list = cameras.borrow();
+            show_bg_preview_window(
+                &bg_preview,
+                &ui,
+                &cam_list,
+                &bg_preview_visible,
+                &bg_preview_enabled,
+                &preview_dirty,
+                &stats,
+            );
+            ui.set_status_text(
+                if was_open {
+                    "Janela de preview da remoção de fundo focada."
+                } else {
+                    "Janela de preview da remoção de fundo aberta."
+                }
+                .into(),
+            );
+        }
+    });
+
+    bg_preview.window().on_close_requested({
+        let weak = ui.as_weak();
+        let weak_bg_preview = bg_preview.as_weak();
+        let bg_preview_visible = bg_preview_visible.clone();
+        let bg_preview_enabled = bg_preview_enabled.clone();
+        let bg_preview_buffer = bg_preview_buffer.clone();
+        let bg_preview_shown = bg_preview_shown.clone();
+
+        move || {
+            if let (Some(ui), Some(bg_preview)) = (weak.upgrade(), weak_bg_preview.upgrade()) {
+                hide_bg_preview_window(
+                    &bg_preview,
+                    &ui,
+                    &bg_preview_visible,
+                    &bg_preview_enabled,
+                    &bg_preview_buffer,
+                    &bg_preview_shown,
+                );
+                ui.set_status_text("Janela de preview da remoção de fundo fechada.".into());
+            }
+            CloseRequestResponse::HideWindow
+        }
+    });
+
     // Proteção antecipada do widget flutuante no setup do renderizador e logo
     // após o início do loop de eventos, antes mesmo de ser exibido.
     if let Err(err) = floating.window().set_rendering_notifier({
@@ -2096,12 +2445,17 @@ pub fn run() -> Result<()> {
         let weak = ui.as_weak();
         let weak_tray = tray.as_weak();
         let weak_floating = floating.as_weak();
+        let weak_bg_preview = bg_preview.as_weak();
         let window_visible = window_visible.clone();
         let floating_visible = floating_visible.clone();
         let floating_positioned = floating_positioned.clone();
         let preview_enabled = preview_enabled.clone();
         let preview_client = preview_client.clone();
         let preview_dirty = preview_dirty.clone();
+        let bg_preview_visible = bg_preview_visible.clone();
+        let bg_preview_enabled = bg_preview_enabled.clone();
+        let bg_preview_buffer = bg_preview_buffer.clone();
+        let bg_preview_shown = bg_preview_shown.clone();
         move || {
             let (Some(ui), Some(tray), Some(floating)) =
                 (weak.upgrade(), weak_tray.upgrade(), weak_floating.upgrade())
@@ -2113,11 +2467,16 @@ pub fn run() -> Result<()> {
                     &ui,
                     &tray,
                     &floating,
+                    weak_bg_preview.upgrade().as_ref(),
                     &window_visible,
                     &floating_visible,
                     &floating_positioned,
                     &preview_enabled,
                     &preview_client,
+                    &bg_preview_visible,
+                    &bg_preview_enabled,
+                    &bg_preview_buffer,
+                    &bg_preview_shown,
                 );
             } else {
                 show_main_window(
@@ -2205,7 +2564,11 @@ pub fn run() -> Result<()> {
         let weak = ui.as_weak();
         let weak_tray = tray.as_weak();
         let weak_floating = floating.as_weak();
+        let weak_bg_preview = bg_preview.as_weak();
         move || {
+            if let Some(bg_preview) = weak_bg_preview.upgrade() {
+                let _ = bg_preview.hide();
+            }
             if let Some(floating) = weak_floating.upgrade() {
                 let _ = floating.hide();
             }
@@ -2225,11 +2588,16 @@ pub fn run() -> Result<()> {
         let weak = ui.as_weak();
         let weak_tray = tray.as_weak();
         let weak_floating = floating.as_weak();
+        let weak_bg_preview = bg_preview.as_weak();
         let window_visible = window_visible.clone();
         let floating_visible = floating_visible.clone();
         let floating_positioned = floating_positioned.clone();
         let preview_enabled = preview_enabled.clone();
         let preview_client = preview_client.clone();
+        let bg_preview_visible = bg_preview_visible.clone();
+        let bg_preview_enabled = bg_preview_enabled.clone();
+        let bg_preview_buffer = bg_preview_buffer.clone();
+        let bg_preview_shown = bg_preview_shown.clone();
         move || {
             if let (Some(ui), Some(tray), Some(floating)) =
                 (weak.upgrade(), weak_tray.upgrade(), weak_floating.upgrade())
@@ -2238,11 +2606,16 @@ pub fn run() -> Result<()> {
                     &ui,
                     &tray,
                     &floating,
+                    weak_bg_preview.upgrade().as_ref(),
                     &window_visible,
                     &floating_visible,
                     &floating_positioned,
                     &preview_enabled,
                     &preview_client,
+                    &bg_preview_visible,
+                    &bg_preview_enabled,
+                    &bg_preview_buffer,
+                    &bg_preview_shown,
                 );
             }
             CloseRequestResponse::HideWindow
@@ -2254,6 +2627,7 @@ pub fn run() -> Result<()> {
         .context("falha ao exibir o ícone na bandeja do sistema")?;
     let result = slint::run_event_loop().context("erro no loop de eventos do Slint");
 
+    let _ = bg_preview.hide();
     let _ = floating.hide();
     let _ = ui.hide();
     let _ = tray.hide();
@@ -2507,11 +2881,16 @@ fn hide_main_window(
     ui: &AppWindow,
     tray: &TrayIcon,
     floating: &FloatingWidget,
+    bg_preview: Option<&BgRemovalPreviewWindow>,
     window_visible: &Arc<AtomicBool>,
     floating_visible: &Arc<AtomicBool>,
     floating_positioned: &Rc<Cell<bool>>,
     preview_enabled: &Arc<AtomicBool>,
     preview_client: &PreviewClient,
+    bg_preview_visible: &Arc<AtomicBool>,
+    bg_preview_enabled: &Arc<AtomicBool>,
+    bg_preview_buffer: &PreviewBuffer,
+    bg_preview_shown: &Cell<u64>,
 ) {
     if let Err(err) = ui.hide() {
         log::warn!("falha ao ocultar a janela principal: {err}");
@@ -2519,6 +2898,18 @@ fn hide_main_window(
     window_visible.store(false, Ordering::Release);
     preview_enabled.store(false, Ordering::Relaxed);
     tray.set_window_visible(false);
+    if let Some(bg_preview) = bg_preview
+        && bg_preview_visible.load(Ordering::Acquire)
+    {
+        hide_bg_preview_window(
+            bg_preview,
+            ui,
+            bg_preview_visible,
+            bg_preview_enabled,
+            bg_preview_buffer,
+            bg_preview_shown,
+        );
+    }
     if !ui.get_recording() {
         preview_client.stop_background();
         ui.set_preview_active(false);
@@ -2529,6 +2920,168 @@ fn hide_main_window(
         if !note.is_empty() {
             ui.set_status_text(note.trim_start_matches(" · ").into());
         }
+    }
+}
+
+fn bg_stats_text(ui: &AppWindow, stats: &MatteStats) -> String {
+    if !ui.get_bg_removal_enabled() {
+        return "MediaPipe Selfie Segmentation".to_string();
+    }
+    if ui.get_video_source() != 2 && !ui.get_overlay_enabled() {
+        return "Ative uma webcam (fonte ou sobreposição)".to_string();
+    }
+    if stats.unavailable.is_some() || stats.active {
+        return stats.summary();
+    }
+    "Aguardando quadros da câmera…".to_string()
+}
+
+#[derive(Default)]
+struct BgPreviewMeta {
+    initialized: bool,
+    recording: bool,
+    mode: i32,
+    camera_label: String,
+    stats_text: String,
+    error_text: String,
+}
+
+fn spawn_bg_model_warmup() {
+    if let Err(err) = std::thread::Builder::new()
+        .name("deskrec-bgmatte-warmup".into())
+        .spawn(|| segmentation::warm_up_models(None))
+    {
+        log::debug!("não foi possível pré-aquecer modelos da remoção de fundo: {err}");
+    }
+}
+
+fn pip_max_size_for_overlay(overlay: &CameraOverlay) -> Option<(u32, u32)> {
+    (overlay.enabled && overlay.size_percent <= PIP_DOWNSCALE_MAX_PERCENT)
+        .then_some(PIP_MATTE_MAX_SIZE)
+}
+
+fn sync_bg_preview_metadata(
+    bg_preview: &BgRemovalPreviewWindow,
+    ui: &AppWindow,
+    cameras: &[CameraInfo],
+    stats: &MatteStats,
+) {
+    bg_preview.set_recording(ui.get_recording());
+    bg_preview.set_mode(ui.get_bg_removal_mode());
+    bg_preview.set_camera_label(bg_preview_camera_label(ui, cameras).into());
+    bg_preview.set_stats_text(bg_stats_text(ui, stats).into());
+    bg_preview.set_error_text(stats.unavailable.as_deref().unwrap_or_default().into());
+}
+
+fn sync_bg_preview_metadata_cached(
+    bg_preview: &BgRemovalPreviewWindow,
+    ui: &AppWindow,
+    cameras: &[CameraInfo],
+    stats: &MatteStats,
+    stats_text: &str,
+    cache: &mut BgPreviewMeta,
+) {
+    let recording = ui.get_recording();
+    let mode = ui.get_bg_removal_mode();
+    let camera_label = bg_preview_camera_label(ui, cameras);
+    let error_text = stats.unavailable.as_deref().unwrap_or_default();
+
+    if !cache.initialized || cache.recording != recording {
+        bg_preview.set_recording(recording);
+        cache.recording = recording;
+    }
+    if !cache.initialized || cache.mode != mode {
+        bg_preview.set_mode(mode);
+        cache.mode = mode;
+    }
+    if !cache.initialized || cache.camera_label != camera_label {
+        bg_preview.set_camera_label(camera_label.as_str().into());
+        cache.camera_label = camera_label;
+    }
+    if !cache.initialized || cache.stats_text != stats_text {
+        bg_preview.set_stats_text(stats_text.into());
+        cache.stats_text.clear();
+        cache.stats_text.push_str(stats_text);
+    }
+    if !cache.initialized || cache.error_text != error_text {
+        bg_preview.set_error_text(error_text.into());
+        cache.error_text.clear();
+        cache.error_text.push_str(error_text);
+    }
+    cache.initialized = true;
+}
+
+fn show_bg_preview_window(
+    bg_preview: &BgRemovalPreviewWindow,
+    ui: &AppWindow,
+    cameras: &[CameraInfo],
+    bg_preview_visible: &Arc<AtomicBool>,
+    bg_preview_enabled: &Arc<AtomicBool>,
+    preview_dirty: &Arc<AtomicBool>,
+    stats: &MatteStats,
+) {
+    bg_preview_visible.store(true, Ordering::Release);
+    bg_preview_enabled.store(true, Ordering::Relaxed);
+    ui.set_bg_removal_preview_open(true);
+    sync_bg_preview_metadata(bg_preview, ui, cameras, stats);
+    if !bg_preview.get_preview_active() {
+        let has_cam = ui.get_video_source() == 2 || ui.get_overlay_enabled();
+        bg_preview.set_preview_loading(has_cam && stats.unavailable.is_none());
+    }
+    if let Err(err) = bg_preview.show() {
+        log::warn!("falha ao abrir a janela de preview da remoção de fundo: {err}");
+    }
+    if let Some(hwnd) = native_hwnd(bg_preview.window()) {
+        shell::focus_window(hwnd);
+    }
+    if !ui.get_recording() {
+        preview_dirty.store(true, Ordering::Relaxed);
+    }
+}
+
+fn hide_bg_preview_window(
+    bg_preview: &BgRemovalPreviewWindow,
+    ui: &AppWindow,
+    bg_preview_visible: &Arc<AtomicBool>,
+    bg_preview_enabled: &Arc<AtomicBool>,
+    bg_preview_buffer: &PreviewBuffer,
+    bg_preview_shown: &Cell<u64>,
+) {
+    if let Err(err) = bg_preview.hide() {
+        log::warn!("falha ao ocultar a janela de preview da remoção de fundo: {err}");
+    }
+    bg_preview_visible.store(false, Ordering::Release);
+    bg_preview_enabled.store(false, Ordering::Relaxed);
+    bg_preview.set_preview_active(false);
+    bg_preview.set_preview_loading(false);
+    bg_preview_buffer.clear();
+    bg_preview_shown.set(0);
+    ui.set_bg_removal_preview_open(false);
+}
+
+fn maybe_hide_bg_preview_if_disallowed(
+    bg_preview: &BgRemovalPreviewWindow,
+    ui: &AppWindow,
+    bg_preview_visible: &Arc<AtomicBool>,
+    bg_preview_enabled: &Arc<AtomicBool>,
+    bg_preview_buffer: &PreviewBuffer,
+    bg_preview_shown: &Cell<u64>,
+) {
+    if bg_preview_visible.load(Ordering::Acquire)
+        && !should_allow_bg_removal_preview(
+            ui.get_video_source(),
+            ui.get_overlay_enabled(),
+            ui.get_bg_removal_enabled(),
+        )
+    {
+        hide_bg_preview_window(
+            bg_preview,
+            ui,
+            bg_preview_visible,
+            bg_preview_enabled,
+            bg_preview_buffer,
+            bg_preview_shown,
+        );
     }
 }
 
@@ -2961,8 +3514,12 @@ impl EnvPrep {
 struct SharedCamera {
     slot: Arc<CameraSlot>,
     overlay_config: Arc<RwLock<CameraOverlay>>,
+    segmentation_config: Arc<RwLock<SegmentationConfig>>,
     main_sink: Arc<SwitchSink>,
     forward_to_main: Arc<AtomicBool>,
+    bg_preview_buffer: Arc<PreviewBuffer>,
+    bg_preview_enabled: Arc<AtomicBool>,
+    bg_matte_stats: Arc<Mutex<MatteStats>>,
     session: Option<CameraSession>,
     relay: Option<RelaySink>,
     name: Option<String>,
@@ -2973,12 +3530,23 @@ impl SharedCamera {
         slot: Arc<CameraSlot>,
         overlay_config: Arc<RwLock<CameraOverlay>>,
         main_sink: Arc<SwitchSink>,
+        initial_bg_removal: BackgroundRemoval,
+        bg_preview_buffer: Arc<PreviewBuffer>,
+        bg_preview_enabled: Arc<AtomicBool>,
+        bg_matte_stats: Arc<Mutex<MatteStats>>,
     ) -> Self {
         Self {
             slot,
             overlay_config,
+            segmentation_config: Arc::new(RwLock::new(SegmentationConfig::from_settings(
+                &initial_bg_removal,
+                false,
+            ))),
             main_sink,
             forward_to_main: Arc::new(AtomicBool::new(false)),
+            bg_preview_buffer,
+            bg_preview_enabled,
+            bg_matte_stats,
             session: None,
             relay: None,
             name: None,
@@ -2988,12 +3556,21 @@ impl SharedCamera {
     fn adopt(&mut self, handover: CameraHandover) {
         self.stop();
         self.forward_to_main.store(false, Ordering::Release);
+        let cam_fps = handover.session.fps().max(1);
         let tap = CameraTap::routed(
             self.slot.clone(),
             self.main_sink.handle(),
             self.forward_to_main.clone(),
         );
-        drop(handover.relay.swap(Some(Box::new(tap))));
+        let matte = MatteSink::spawn(
+            Box::new(tap),
+            cam_fps,
+            self.segmentation_config.clone(),
+            self.bg_preview_buffer.clone(),
+            self.bg_preview_enabled.clone(),
+            self.bg_matte_stats.clone(),
+        );
+        drop(handover.relay.swap(Some(Box::new(matte))));
         self.session = Some(handover.session);
         self.relay = Some(handover.relay);
         self.name = Some(handover.name);
@@ -3035,13 +3612,35 @@ impl SharedCamera {
             self.main_sink.handle(),
             self.forward_to_main.clone(),
         );
-        let session = camera::start(camera, cam_fps, Box::new(tap))?;
+        let matte = MatteSink::spawn(
+            Box::new(tap),
+            cam_fps,
+            self.segmentation_config.clone(),
+            self.bg_preview_buffer.clone(),
+            self.bg_preview_enabled.clone(),
+            self.bg_matte_stats.clone(),
+        );
+        let session = camera::start(camera, cam_fps, Box::new(matte))?;
         self.session = Some(session);
         self.name = Some(camera.name.clone());
         Ok(())
     }
 
-    fn set_mode(&mut self, as_main: bool, overlay_cfg: CameraOverlay) {
+    fn set_mode(
+        &mut self,
+        as_main: bool,
+        overlay_cfg: CameraOverlay,
+        bg_removal: &BackgroundRemoval,
+    ) {
+        let pip_max = if as_main {
+            None
+        } else {
+            pip_max_size_for_overlay(&overlay_cfg)
+        };
+        if let Ok(mut guard) = self.segmentation_config.write() {
+            *guard =
+                SegmentationConfig::from_settings(bg_removal, as_main).with_pip_max_size(pip_max);
+        }
         if as_main {
             self.slot.clear();
             if let Ok(mut guard) = self.overlay_config.write() {
@@ -3072,6 +3671,7 @@ impl SharedCamera {
         }
         self.relay = None;
         self.slot.clear();
+        self.bg_preview_buffer.clear();
         self.name = None;
     }
 }
@@ -3111,6 +3711,7 @@ struct SwitchPayload {
     target: RecordingTarget,
     camera: Option<CameraInfo>,
     overlay: CameraOverlay,
+    bg_removal: BackgroundRemoval,
     layout: String,
 }
 
@@ -3147,6 +3748,7 @@ impl CaptureWorker {
         target: RecordingTarget,
         camera: Option<CameraInfo>,
         overlay: CameraOverlay,
+        bg_removal: BackgroundRemoval,
         layout: String,
     ) -> Result<()> {
         self.commands
@@ -3154,6 +3756,7 @@ impl CaptureWorker {
                 target,
                 camera,
                 overlay,
+                bg_removal,
                 layout,
             })))
             .map_err(|_| anyhow::anyhow!("a thread de captura já foi encerrada"))
@@ -3186,6 +3789,7 @@ fn capture_loop(
     audio_anchor_tx: Option<Sender<Option<Instant>>>,
     initial_overlay_cam: Option<CameraInfo>,
     initial_overlay_cfg: CameraOverlay,
+    initial_bg_removal: BackgroundRemoval,
     warm_camera: Option<CameraInfo>,
     commands: Receiver<CaptureCommand>,
     events: Sender<CaptureEvent>,
@@ -3252,6 +3856,7 @@ fn capture_loop(
                             camera: Some(cam.name.clone()),
                             ..initial_overlay_cfg.clone()
                         },
+                        &initial_bg_removal,
                     );
                     if let Err(err) = recording.camera.ensure_open(&cam, recording.fps) {
                         log::warn!("falha ao abrir a câmera sobreposta: {err:#}");
@@ -3262,6 +3867,7 @@ fn capture_loop(
                                 camera: None,
                                 ..initial_overlay_cfg
                             },
+                            &initial_bg_removal,
                         );
                         start_note = format!(" · câmera sobreposta indisponível: {err:#}");
                     }
@@ -3273,6 +3879,7 @@ fn capture_loop(
                             camera: None,
                             ..initial_overlay_cfg
                         },
+                        &initial_bg_removal,
                     );
                     if let Err(err) = recording.camera.ensure_open(&cam, recording.fps) {
                         log::debug!("pré-aquecimento de câmera ignorado: {err:#}");
@@ -3289,6 +3896,7 @@ fn capture_loop(
                     camera: None,
                     ..initial_overlay_cfg.clone()
                 },
+                &initial_bg_removal,
             );
             if let Err(err) = recording.camera.ensure_open(camera, recording.fps) {
                 recording.stop(&capturer);
@@ -3321,7 +3929,9 @@ fn capture_loop(
 
             let anchor = recording_clock.anchor(Instant::now());
             send_audio_anchor(&audio_anchor_tx, anchor);
-            recording.camera.set_mode(true, initial_overlay_cfg);
+            recording
+                .camera
+                .set_mode(true, initial_overlay_cfg, &initial_bg_removal);
             anchor
         }
     };
@@ -3343,9 +3953,17 @@ fn capture_loop(
                     target,
                     camera,
                     overlay,
+                    bg_removal,
                     layout,
                 } = *payload;
-                let note = switch_capture(&mut recording, &capturer, target, camera, overlay);
+                let note = switch_capture(
+                    &mut recording,
+                    &capturer,
+                    target,
+                    camera,
+                    overlay,
+                    &bg_removal,
+                );
                 let _ = events.send(CaptureEvent::Switched {
                     label: recording.label(),
                     layout,
@@ -3367,6 +3985,7 @@ fn switch_capture(
     next: RecordingTarget,
     overlay_camera: Option<CameraInfo>,
     overlay_config: CameraOverlay,
+    bg_removal: &BackgroundRemoval,
 ) -> String {
     let mut notes: Vec<String> = Vec::new();
 
@@ -3378,7 +3997,7 @@ fn switch_capture(
                 } else {
                     stop_screen_capture(capturer);
                     recording.target = next;
-                    recording.camera.set_mode(true, overlay_config);
+                    recording.camera.set_mode(true, overlay_config, bg_removal);
                     return notes.join("");
                 }
             }
@@ -3391,6 +4010,7 @@ fn switch_capture(
                             camera: None,
                             ..overlay_config.clone()
                         },
+                        bg_removal,
                     );
                     match start_screen_capture(
                         &next,
@@ -3403,7 +4023,7 @@ fn switch_capture(
                         }
                         Err(err) => {
                             notes.push(format!(" · fonte não trocada: {err:#}"));
-                            recording.camera.set_mode(true, overlay_config);
+                            recording.camera.set_mode(true, overlay_config, bg_removal);
                             return notes.join("");
                         }
                     }
@@ -3434,7 +4054,7 @@ fn switch_capture(
     }
 
     if matches!(recording.target, RecordingTarget::Camera { .. }) {
-        recording.camera.set_mode(true, overlay_config);
+        recording.camera.set_mode(true, overlay_config, bg_removal);
         return notes.join("");
     }
 
@@ -3449,6 +4069,7 @@ fn switch_capture(
                             camera: Some(camera.name.clone()),
                             ..overlay_config
                         },
+                        bg_removal,
                     );
                     notes.push(format!(" · câmera sobreposta: {}", camera.name));
                 }
@@ -3461,6 +4082,7 @@ fn switch_capture(
                             camera: None,
                             ..overlay_config
                         },
+                        bg_removal,
                     );
                     notes.push(format!(" · câmera sobreposta indisponível: {err:#}"));
                 }
@@ -3473,6 +4095,7 @@ fn switch_capture(
                     camera: None,
                     ..overlay_config
                 },
+                bg_removal,
             );
             notes.push(" · câmera sobreposta: nenhuma câmera disponível".to_string());
         }
@@ -3484,6 +4107,7 @@ fn switch_capture(
                 camera: None,
                 ..overlay_config
             },
+            bg_removal,
         );
     }
 
@@ -3613,6 +4237,7 @@ struct PreviewRequest {
     source: PreviewSource,
     label: String,
     overlay: Option<(CameraInfo, CameraOverlay)>,
+    bg_removal: BackgroundRemoval,
 }
 
 enum PreviewCommand {
@@ -3687,7 +4312,11 @@ struct PreviewWorker {
 }
 
 impl PreviewWorker {
-    fn spawn() -> Result<(Self, Receiver<PreviewEvent>)> {
+    fn spawn(
+        bg_preview_buffer: Arc<PreviewBuffer>,
+        bg_preview_enabled: Arc<AtomicBool>,
+        bg_matte_stats: Arc<Mutex<MatteStats>>,
+    ) -> Result<(Self, Receiver<PreviewEvent>)> {
         let buffer = PreviewBuffer::new();
         let (commands_tx, commands_rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
@@ -3696,7 +4325,14 @@ impl PreviewWorker {
         let join = std::thread::Builder::new()
             .name("deskrec-preview".into())
             .spawn(move || {
-                preview_loop(worker_buffer, commands_rx, events_tx);
+                preview_loop(
+                    worker_buffer,
+                    bg_preview_buffer,
+                    bg_preview_enabled,
+                    bg_matte_stats,
+                    commands_rx,
+                    events_tx,
+                );
             })
             .context("falha ao criar a thread de pré-visualização")?;
 
@@ -3728,6 +4364,10 @@ impl PreviewWorker {
 
 struct PreviewRunner {
     buffer: Arc<PreviewBuffer>,
+    bg_preview_buffer: Arc<PreviewBuffer>,
+    bg_preview_enabled: Arc<AtomicBool>,
+    bg_matte_stats: Arc<Mutex<MatteStats>>,
+    segmentation_config: Arc<RwLock<SegmentationConfig>>,
     screen_capturer: Option<Box<dyn ScreenCapturer>>,
     screen_target: Option<CaptureTarget>,
     camera_session: Option<CameraSession>,
@@ -3740,9 +4380,18 @@ struct PreviewRunner {
 }
 
 impl PreviewRunner {
-    fn new(buffer: Arc<PreviewBuffer>) -> Self {
+    fn new(
+        buffer: Arc<PreviewBuffer>,
+        bg_preview_buffer: Arc<PreviewBuffer>,
+        bg_preview_enabled: Arc<AtomicBool>,
+        bg_matte_stats: Arc<Mutex<MatteStats>>,
+    ) -> Self {
         Self {
             buffer,
+            bg_preview_buffer,
+            bg_preview_enabled,
+            bg_matte_stats,
+            segmentation_config: Arc::new(RwLock::new(SegmentationConfig::default())),
             screen_capturer: None,
             screen_target: None,
             camera_session: None,
@@ -3777,6 +4426,7 @@ impl PreviewRunner {
         self.camera_relay = None;
         self.camera_name = None;
         self.camera_slot.clear();
+        self.bg_preview_buffer.clear();
     }
 
     fn stop_all(&mut self) {
@@ -3906,8 +4556,19 @@ impl PreviewRunner {
                 .map(|(_, cfg)| cfg.clone())
                 .unwrap_or_default(),
         };
+        let is_camera_main = matches!(req.source, PreviewSource::Camera(_));
+        let pip_max = if is_camera_main {
+            None
+        } else {
+            pip_max_size_for_overlay(&overlay_cfg)
+        };
         if let Ok(mut guard) = self.overlay_config.write() {
             *guard = overlay_cfg;
+        }
+        let seg_cfg = SegmentationConfig::from_settings(&req.bg_removal, is_camera_main)
+            .with_pip_max_size(pip_max);
+        if let Ok(mut guard) = self.segmentation_config.write() {
+            *guard = seg_cfg;
         }
 
         if self
@@ -3938,7 +4599,15 @@ impl PreviewRunner {
                         Box::new(PreviewTap::new(None, self.buffer.clone())),
                         self.forward_camera.clone(),
                     );
-                    let relay = RelaySink::new(Box::new(tap));
+                    let matte = MatteSink::spawn(
+                        Box::new(tap),
+                        fps,
+                        self.segmentation_config.clone(),
+                        self.bg_preview_buffer.clone(),
+                        self.bg_preview_enabled.clone(),
+                        self.bg_matte_stats.clone(),
+                    );
+                    let relay = RelaySink::new(Box::new(matte));
                     match camera::start(camera, fps, Box::new(relay.clone())) {
                         Ok(session) => {
                             self.camera_session = Some(session);
@@ -4019,7 +4688,15 @@ impl PreviewRunner {
                         Box::new(PreviewTap::new(None, self.buffer.clone())),
                         self.forward_camera.clone(),
                     );
-                    let relay = RelaySink::new(Box::new(tap));
+                    let matte = MatteSink::spawn(
+                        Box::new(tap),
+                        fps,
+                        self.segmentation_config.clone(),
+                        self.bg_preview_buffer.clone(),
+                        self.bg_preview_enabled.clone(),
+                        self.bg_matte_stats.clone(),
+                    );
+                    let relay = RelaySink::new(Box::new(matte));
                     match camera::start(&camera, fps, Box::new(relay.clone())) {
                         Ok(session) => {
                             self.camera_session = Some(session);
@@ -4046,10 +4723,18 @@ impl PreviewRunner {
 
 fn preview_loop(
     buffer: Arc<PreviewBuffer>,
+    bg_preview_buffer: Arc<PreviewBuffer>,
+    bg_preview_enabled: Arc<AtomicBool>,
+    bg_matte_stats: Arc<Mutex<MatteStats>>,
     commands: Receiver<PreviewCommand>,
     events: Sender<PreviewEvent>,
 ) {
-    let mut runner = PreviewRunner::new(buffer);
+    let mut runner = PreviewRunner::new(
+        buffer,
+        bg_preview_buffer,
+        bg_preview_enabled,
+        bg_matte_stats,
+    );
     let mut pending: Option<PreviewCommand> = None;
 
     loop {
@@ -4134,6 +4819,7 @@ fn preview_request(
         source,
         label,
         overlay,
+        bg_removal: background_removal_config(ui),
     })
 }
 
@@ -4248,7 +4934,13 @@ fn switch_layout_live(
         None
     };
 
-    worker.switch(target, camera, layout.overlay.clone(), layout.name.clone())
+    worker.switch(
+        target,
+        camera,
+        layout.overlay.clone(),
+        layout.background_removal.clone(),
+        layout.name.clone(),
+    )
 }
 
 fn overlay_config(ui: &AppWindow) -> CameraOverlay {
@@ -4546,6 +5238,76 @@ fn apply_layout(ui: &AppWindow, layout: &RecordingLayout) {
     ui.set_overlay_corner(corner_index(layout.overlay.corner));
     ui.set_overlay_rounded_corners(layout.overlay.rounded_corners);
     ui.set_overlay_roundness(layout.overlay.roundness_percent as f32);
+    ui.set_bg_removal_enabled(layout.background_removal.enabled);
+    ui.set_bg_removal_mode(bg_removal_mode_index(layout.background_removal.mode));
+    ui.set_bg_removal_blur(layout.background_removal.blur_strength as f32);
+    ui.set_bg_removal_quality(bg_removal_quality_index(layout.background_removal.quality));
+}
+
+fn bg_removal_mode_index(mode: BackgroundRemovalMode) -> i32 {
+    match mode {
+        BackgroundRemovalMode::Remove => 0,
+        BackgroundRemovalMode::Blur => 1,
+    }
+}
+
+fn bg_removal_mode_from_index(index: i32) -> BackgroundRemovalMode {
+    match index {
+        1 => BackgroundRemovalMode::Blur,
+        _ => BackgroundRemovalMode::Remove,
+    }
+}
+
+fn bg_removal_quality_index(quality: SegmentationQuality) -> i32 {
+    match quality {
+        SegmentationQuality::Auto => 0,
+        SegmentationQuality::Best => 1,
+        SegmentationQuality::Light => 2,
+    }
+}
+
+fn bg_removal_quality_from_index(index: i32) -> SegmentationQuality {
+    match index {
+        1 => SegmentationQuality::Best,
+        2 => SegmentationQuality::Light,
+        _ => SegmentationQuality::Auto,
+    }
+}
+
+fn background_removal_config(ui: &AppWindow) -> BackgroundRemoval {
+    BackgroundRemoval {
+        enabled: ui.get_bg_removal_enabled(),
+        mode: bg_removal_mode_from_index(ui.get_bg_removal_mode()),
+        blur_strength: ui.get_bg_removal_blur().round().clamp(0.0, 100.0) as u32,
+        quality: bg_removal_quality_from_index(ui.get_bg_removal_quality()),
+    }
+    .sanitized()
+}
+
+fn should_allow_bg_removal_preview(
+    video_source: i32,
+    overlay_enabled: bool,
+    bg_removal_enabled: bool,
+) -> bool {
+    bg_removal_enabled && (video_source == 2 || overlay_enabled)
+}
+
+fn bg_preview_camera_label(ui: &AppWindow, cameras: &[CameraInfo]) -> String {
+    if ui.get_video_source() == 2 {
+        return cameras
+            .get(ui.get_selected_camera().max(0) as usize)
+            .map(|cam| cam.name.clone())
+            .unwrap_or_else(|| "Nenhuma câmera selecionada".to_string());
+    }
+    if ui.get_overlay_enabled() {
+        return cameras
+            .get(ui.get_overlay_camera().max(0) as usize)
+            .or_else(|| cameras.get(ui.get_selected_camera().max(0) as usize))
+            .or_else(|| cameras.first())
+            .map(|cam| cam.name.clone())
+            .unwrap_or_else(|| "Nenhuma câmera sobreposta disponível".to_string());
+    }
+    "Ative uma webcam como fonte ou sobreposição".to_string()
 }
 
 /// Seleciona, nas listas atuais, as fontes salvas no layout.
@@ -4757,6 +5519,7 @@ fn layout_from_ui(
         drop_frames: ui.get_drop_frames(),
         shortcut: previous.and_then(|layout| layout.shortcut.clone()),
         overlay,
+        background_removal: background_removal_config(ui),
     }
 }
 
@@ -5278,5 +6041,48 @@ mod tests {
         assert!(can_toggle_floating_widget_from_tray(true, true, false));
         assert!(!can_toggle_floating_widget_from_tray(true, false, true));
         assert!(!can_toggle_floating_widget_from_tray(true, true, true));
+    }
+
+    #[test]
+    fn should_allow_bg_removal_preview_requires_enabled_and_webcam_source_or_overlay() {
+        assert!(!should_allow_bg_removal_preview(0, false, false));
+        assert!(!should_allow_bg_removal_preview(0, false, true));
+        assert!(!should_allow_bg_removal_preview(1, false, true));
+        assert!(should_allow_bg_removal_preview(0, true, true));
+        assert!(should_allow_bg_removal_preview(1, true, true));
+        assert!(should_allow_bg_removal_preview(2, false, true));
+        assert!(should_allow_bg_removal_preview(2, true, true));
+        assert!(!should_allow_bg_removal_preview(2, false, false));
+    }
+
+    #[test]
+    fn bg_removal_index_helpers_roundtrip_and_clamp_unknown_indices() {
+        for mode in [BackgroundRemovalMode::Remove, BackgroundRemovalMode::Blur] {
+            assert_eq!(
+                bg_removal_mode_from_index(bg_removal_mode_index(mode)),
+                mode
+            );
+        }
+        assert_eq!(
+            bg_removal_mode_from_index(-1),
+            BackgroundRemovalMode::Remove
+        );
+        assert_eq!(
+            bg_removal_mode_from_index(99),
+            BackgroundRemovalMode::Remove
+        );
+
+        for quality in [
+            SegmentationQuality::Auto,
+            SegmentationQuality::Best,
+            SegmentationQuality::Light,
+        ] {
+            assert_eq!(
+                bg_removal_quality_from_index(bg_removal_quality_index(quality)),
+                quality
+            );
+        }
+        assert_eq!(bg_removal_quality_from_index(-5), SegmentationQuality::Auto);
+        assert_eq!(bg_removal_quality_from_index(42), SegmentationQuality::Auto);
     }
 }
