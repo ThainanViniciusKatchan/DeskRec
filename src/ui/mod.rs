@@ -31,7 +31,8 @@ use anyhow::{Context, Result, bail};
 use deskrec::audio::{self, AudioDevice, AudioRequest, AudioRole, AudioSession, AudioSource};
 use deskrec::camera::{self, CameraInfo, CameraSession};
 use deskrec::capture::{
-    self, CaptureTarget, DisplayInfo, Frame, FrameSink, ScreenCapturer, SwitchSink, WindowInfo,
+    self, CaptureTarget, DisplayInfo, Frame, FrameSink, ScreenCapturer, SwitchSink,
+    WindowCaptureStatus, WindowInfo,
 };
 use deskrec::config;
 use deskrec::encoder::{self, Container, PixelFormat, VideoCodec};
@@ -423,6 +424,9 @@ pub fn run() -> Result<()> {
                         active,
                         label,
                     } => {
+                        if !active {
+                            preview_shown.set(0);
+                        }
                         ui.set_preview_loading(loading);
                         ui.set_preview_active(active);
                         ui.set_preview_label(label.into());
@@ -4370,6 +4374,7 @@ struct PreviewRunner {
     segmentation_config: Arc<RwLock<SegmentationConfig>>,
     screen_capturer: Option<Box<dyn ScreenCapturer>>,
     screen_target: Option<CaptureTarget>,
+    last_window_status: Option<WindowCaptureStatus>,
     camera_session: Option<CameraSession>,
     camera_relay: Option<RelaySink>,
     camera_name: Option<String>,
@@ -4394,6 +4399,7 @@ impl PreviewRunner {
             segmentation_config: Arc::new(RwLock::new(SegmentationConfig::default())),
             screen_capturer: None,
             screen_target: None,
+            last_window_status: None,
             camera_session: None,
             camera_relay: None,
             camera_name: None,
@@ -4411,6 +4417,7 @@ impl PreviewRunner {
             log::warn!("falha ao encerrar o preview: {err}");
         }
         self.screen_target = None;
+        self.last_window_status = None;
     }
 
     fn stop_camera(&mut self) {
@@ -4510,17 +4517,80 @@ impl PreviewRunner {
             }
         }
 
-        if let Some(cap) = &self.screen_capturer
-            && !cap.is_capturing()
-        {
-            self.stop_screen();
-            self.stop_camera();
-            self.last_request = None;
-            let _ = events.send(PreviewEvent::Status {
-                loading: false,
-                active: false,
-                label: "Fonte indisponível.".into(),
-            });
+        if let Some(cap) = &self.screen_capturer {
+            if !cap.is_capturing() {
+                let was_closed = cap.window_status() == WindowCaptureStatus::Closed;
+                self.stop_screen();
+                self.stop_camera();
+                self.buffer.clear();
+                self.last_request = None;
+                let _ = events.send(PreviewEvent::Status {
+                    loading: false,
+                    active: false,
+                    label: if was_closed {
+                        "Janela fechada."
+                    } else {
+                        "Fonte indisponível."
+                    }
+                    .into(),
+                });
+            } else if matches!(self.screen_target, Some(CaptureTarget::Window(_))) {
+                let win_status = cap.window_status();
+                if self.last_window_status != Some(win_status) {
+                    self.last_window_status = Some(win_status);
+                    let base_label = self
+                        .last_request
+                        .as_ref()
+                        .map(|req| req.label.as_str())
+                        .unwrap_or("Janela");
+                    match win_status {
+                        WindowCaptureStatus::Live => {
+                            let has_frame = self.buffer.sequence() != 0;
+                            let _ = events.send(PreviewEvent::Status {
+                                loading: false,
+                                active: has_frame,
+                                label: base_label.to_string(),
+                            });
+                        }
+                        WindowCaptureStatus::MinimizedFrozen => {
+                            let _ = events.send(PreviewEvent::Status {
+                                loading: false,
+                                active: true,
+                                label: format!("{base_label} · minimizada (último quadro)"),
+                            });
+                        }
+                        WindowCaptureStatus::MinimizedWaiting => {
+                            self.buffer.clear();
+                            let _ = events.send(PreviewEvent::Status {
+                                loading: false,
+                                active: false,
+                                label: format!(
+                                    "{base_label} · minimizada (aguardando ficar visível)"
+                                ),
+                            });
+                        }
+                        WindowCaptureStatus::HiddenInTray => {
+                            self.buffer.clear();
+                            let _ = events.send(PreviewEvent::Status {
+                                loading: false,
+                                active: false,
+                                label: "Janela oculta (na bandeja do sistema).".into(),
+                            });
+                        }
+                        WindowCaptureStatus::Closed => {
+                            self.stop_screen();
+                            self.stop_camera();
+                            self.buffer.clear();
+                            self.last_request = None;
+                            let _ = events.send(PreviewEvent::Status {
+                                loading: false,
+                                active: false,
+                                label: "Janela fechada.".into(),
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -4646,6 +4716,7 @@ impl PreviewRunner {
 
                 if needs_screen_restart {
                     self.stop_screen();
+                    self.buffer.clear();
                     let mut capturer = match capture::create() {
                         Ok(cap) => cap,
                         Err(err) => {
@@ -4659,6 +4730,7 @@ impl PreviewRunner {
                             return;
                         }
                     };
+                    capturer.set_blank_when_hidden(false);
                     let sink: Box<dyn FrameSink> = Box::new(OverlaySink::shared(
                         Some(Box::new(PreviewTap::new(None, self.buffer.clone()))),
                         self.camera_slot.clone(),
@@ -4674,6 +4746,8 @@ impl PreviewRunner {
                         });
                         return;
                     }
+                    self.last_window_status = matches!(target, CaptureTarget::Window(_))
+                        .then(|| capturer.window_status());
                     self.screen_capturer = Some(capturer);
                     self.screen_target = Some(*target);
                 }
@@ -4709,10 +4783,33 @@ impl PreviewRunner {
                         }
                     }
                 }
+
+                let (active, final_label) = match self.last_window_status {
+                    Some(WindowCaptureStatus::MinimizedFrozen) => {
+                        (true, format!("{status_label} · minimizada (último quadro)"))
+                    }
+                    Some(WindowCaptureStatus::MinimizedWaiting) => {
+                        self.buffer.clear();
+                        (
+                            false,
+                            format!("{status_label} · minimizada (aguardando ficar visível)"),
+                        )
+                    }
+                    Some(WindowCaptureStatus::HiddenInTray) => {
+                        self.buffer.clear();
+                        (false, "Janela oculta (na bandeja do sistema).".to_string())
+                    }
+                    Some(WindowCaptureStatus::Closed) => {
+                        self.buffer.clear();
+                        (false, "Janela fechada.".to_string())
+                    }
+                    Some(WindowCaptureStatus::Live) => (self.buffer.sequence() != 0, status_label),
+                    None => (true, status_label),
+                };
                 let _ = events.send(PreviewEvent::Status {
                     loading: false,
-                    active: true,
-                    label: status_label,
+                    active,
+                    label: final_label,
                 });
             }
         }
@@ -4740,7 +4837,7 @@ fn preview_loop(
     loop {
         let cmd = match pending.take() {
             Some(cmd) => cmd,
-            None => match commands.recv_timeout(Duration::from_millis(250)) {
+            None => match commands.recv_timeout(Duration::from_millis(100)) {
                 Ok(cmd) => cmd,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     runner.check_liveness(&events);
@@ -4984,10 +5081,10 @@ fn refresh_windows(
             ui.set_selected_window(selected);
             ui.set_status_text(
                 if list.is_empty() {
-                    "Nenhuma janela ativa no momento. Janelas minimizadas não são listadas."
+                    "Nenhuma janela disponível no momento. Janelas fechadas ou na bandeja do sistema não são listadas."
                         .to_string()
                 } else {
-                    format!("{} janela(s) ativa(s) no momento.", list.len())
+                    format!("{} janela(s) disponível(is).", list.len())
                 }
                 .into(),
             );
@@ -5680,16 +5777,23 @@ fn monitor_model(displays: &[DisplayInfo]) -> ModelRc<MonitorItem> {
     ModelRc::new(VecModel::from(items))
 }
 
+fn window_details(window: &WindowInfo) -> String {
+    let mut details = format!("{}×{}", window.width, window.height);
+    if !window.app.is_empty() {
+        details.push_str(&format!(" · {}", window.app));
+    }
+    if window.minimized {
+        details.push_str(" · minimizada");
+    }
+    details
+}
+
 fn window_model(windows: &[WindowInfo]) -> ModelRc<MonitorItem> {
     let items = windows
         .iter()
         .map(|window| MonitorItem {
             name: window.title.clone().into(),
-            details: if window.app.is_empty() {
-                format!("{}×{}", window.width, window.height).into()
-            } else {
-                format!("{}×{} · {}", window.width, window.height, window.app).into()
-            },
+            details: window_details(window).into(),
         })
         .collect::<Vec<_>>();
 
@@ -6084,5 +6188,33 @@ mod tests {
         }
         assert_eq!(bg_removal_quality_from_index(-5), SegmentationQuality::Auto);
         assert_eq!(bg_removal_quality_from_index(42), SegmentationQuality::Auto);
+    }
+
+    #[test]
+    fn window_details_formats_active_and_minimized_windows() {
+        let active = WindowInfo {
+            id: deskrec::capture::WindowId(1),
+            title: "Editor".into(),
+            app: "code.exe".into(),
+            width: 1920,
+            height: 1080,
+            minimized: false,
+        };
+        assert_eq!(window_details(&active), "1920×1080 · code.exe");
+
+        let minimized = WindowInfo {
+            minimized: true,
+            ..active
+        };
+        assert_eq!(
+            window_details(&minimized),
+            "1920×1080 · code.exe · minimizada"
+        );
+
+        let no_app = WindowInfo {
+            app: String::new(),
+            ..minimized
+        };
+        assert_eq!(window_details(&no_app), "1920×1080 · minimizada");
     }
 }

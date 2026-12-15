@@ -51,6 +51,24 @@ pub struct WindowInfo {
     pub app: String,
     pub width: u32,
     pub height: u32,
+    /// `true` quando a janela está minimizada na barra de tarefas (continua na
+    /// lista, mas fica congelada no último quadro até voltar a ficar visível).
+    pub minimized: bool,
+}
+
+/// Estado visível do alvo de janela durante uma sessão de captura.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCaptureStatus {
+    /// Janela aberta/visível e entregando quadros ao vivo (ou captura de monitor).
+    Live,
+    /// Janela minimizada com o último quadro capturado congelado na saída.
+    MinimizedFrozen,
+    /// Janela minimizada antes de qualquer quadro ter sido capturado.
+    MinimizedWaiting,
+    /// Janela oculta na bandeja do sistema (systray).
+    HiddenInTray,
+    /// Janela fechada (não existe mais).
+    Closed,
 }
 
 /// O que será capturado na sessão.
@@ -114,9 +132,9 @@ pub trait ScreenCapturer: Send {
     /// Enumera monitores. Não deve abrir diálogos de permissão.
     fn displays(&mut self) -> Result<Vec<DisplayInfo>>;
 
-    /// Enumera janelas graváveis que estão visíveis agora: janelas de processos
-    /// em segundo plano (ocultas, minimizadas, outra área de trabalho) ficam de
-    /// fora. Não deve abrir diálogos de permissão.
+    /// Enumera janelas graváveis abertas ou minimizadas na barra de tarefas:
+    /// janelas fechadas, ocultas (bandeja do sistema / systray) ou em segundo
+    /// plano invisíveis ficam de fora. Não deve abrir diálogos de permissão.
     fn windows(&mut self) -> Result<Vec<WindowInfo>>;
 
     /// Inicia a captura de `target` na cadência pedida, enviando ao `sink`.
@@ -126,6 +144,17 @@ pub trait ScreenCapturer: Send {
     fn stop(&mut self) -> Result<()>;
 
     fn is_capturing(&self) -> bool;
+
+    /// Estado atual da captura de janela (monitores e backends simples retornam `Live`).
+    fn window_status(&self) -> WindowCaptureStatus {
+        WindowCaptureStatus::Live
+    }
+
+    /// Define se a captura de janela deve emitir quadro preto opaco quando a
+    /// janela estiver fechada, oculta na bandeja do sistema ou minimizada sem
+    /// quadro prévio (útil na gravação para manter a cadência do arquivo; o
+    /// preview desabilita para ocultar a imagem e exibir aviso).
+    fn set_blank_when_hidden(&mut self, _enabled: bool) {}
 }
 
 struct CachedXMap {
