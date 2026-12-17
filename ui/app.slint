@@ -1131,6 +1131,15 @@ export component AppWindow inherits Window {
     // 0 = lista, 1 = grade
     in-out property <int> desktop-icons-view-mode: 0;
 
+    // ---------- modo vertical (9:16) ----------
+    in-out property <bool> vertical-enabled: false;
+    in-out property <float> vertical-smoothness: 65;
+    in-out property <float> vertical-deadzone: 20;
+    in-out property <float> vertical-zoom: 100;
+    // 0 = Flutuante (PiP), 1 = Dividido (Tela em cima), 2 = Dividido (Câmera em cima)
+    in-out property <int> vertical-pip-style: 0;
+    in-out property <float> vertical-split-camera-percent: 35;
+
     callback start-clicked();
     callback stop-clicked();
     callback browse-clicked();
@@ -1155,6 +1164,8 @@ export component AppWindow inherits Window {
     callback desktop-icons-view-changed(int);
     callback bg-removal-toggled();
     callback bg-removal-preview-clicked();
+    callback vertical-toggled();
+    callback vertical-settings-changed();
 
     VerticalLayout {
         padding: 18px;
@@ -1191,6 +1202,56 @@ export component AppWindow inherits Window {
                 }
 
                 Rectangle { horizontal-stretch: 1; }
+
+                Rectangle {
+                    height: 34px;
+                    border-radius: 9px;
+                    background: Tokens.bg-card;
+                    border-width: 1px;
+                    border-color: root.vertical-enabled ? Tokens.accent-border : Tokens.border;
+
+                    HorizontalLayout {
+                        padding: 3px;
+                        spacing: 3px;
+
+                        Chip {
+                            height: 28px;
+                            label: "Horizontal";
+                            active: !root.vertical-enabled;
+                            interactive: !root.recording;
+                            clicked => {
+                                if root.vertical-enabled {
+                                    root.vertical-enabled = false;
+                                    root.vertical-toggled();
+                                }
+                            }
+                        }
+
+                        Chip {
+                            height: 28px;
+                            label: "Vertical 9:16";
+                            active: root.vertical-enabled;
+                            interactive: !root.recording;
+                            clicked => {
+                                if !root.vertical-enabled {
+                                    root.vertical-enabled = true;
+                                    root.vertical-toggled();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.vertical-enabled : ActionButton {
+                    text: "Ajustes 9:16";
+                    variant: 3;
+                    height: 34px;
+                    clicked => {
+                        root.settings-tab = 1;
+                        root.general-section = 3;
+                        root.page = 1;
+                    }
+                }
 
                 ActionButton {
                     text: "Configurações";
@@ -2483,6 +2544,13 @@ export component AppWindow inherits Window {
                             active: root.general-section == 2;
                             clicked => { root.general-section = 2; }
                         }
+
+                        SidebarNavItem {
+                            title: "Modo vertical (9:16)";
+                            subtitle: root.vertical-enabled ? "Ativo · 1080×1920" : "Desligado";
+                            active: root.general-section == 3;
+                            clicked => { root.general-section = 3; }
+                        }
                     }
                 }
 
@@ -2879,6 +2947,313 @@ export component AppWindow inherits Window {
                                             color: Tokens.text-muted;
                                             font-size: 11px;
                                             wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ---------- CATEGORIA 3: MODO VERTICAL (9:16) ----------
+                        if root.general-section == 3 : VerticalLayout {
+                            spacing: 12px;
+
+                            Card {
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 12px;
+
+                                    SectionTitle { text: "Formato vertical (Reels, TikTok, Shorts)"; }
+
+                                    SettingToggleRow {
+                                        title: "Gravar vídeo na vertical (9:16)";
+                                        description: "Recorta a captura em 1080×1920 e acompanha o cursor do mouse automaticamente. Aplicado sobre qualquer layout selecionado.";
+                                        checked <=> root.vertical-enabled;
+                                        interactive: !root.recording;
+                                        toggled => { root.vertical-toggled(); }
+                                    }
+
+                                    Rectangle {
+                                        border-radius: 7px;
+                                        background: Tokens.bg-app;
+                                        border-width: 1px;
+                                        border-color: Tokens.border-subtle;
+
+                                        VerticalLayout {
+                                            padding: 10px;
+
+                                            Text {
+                                                text: "Saída fixa em 1080×1920. Em telas e janelas, acompanha o cursor do mouse (pausando ao sair da área). Em layouts somente de câmera, acompanha o rosto da pessoa automaticamente.";
+                                                color: Tokens.text-muted;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.vertical-enabled : Card {
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 12px;
+
+                                    SectionTitle { text: "Rastreamento do cursor e zoom"; }
+
+                                    VerticalLayout {
+                                        spacing: 4px;
+
+                                        HorizontalLayout {
+                                            height: 24px;
+                                            spacing: 8px;
+
+                                            FieldLabel { text: "Suavidade"; width: 88px; }
+                                            Slider {
+                                                horizontal-stretch: 1;
+                                                minimum: 0;
+                                                maximum: 100;
+                                                step: 1;
+                                                enabled: !root.recording;
+                                                value <=> root.vertical-smoothness;
+                                                changed(value) => { root.vertical-settings-changed(); }
+                                            }
+                                            Rectangle {
+                                                width: 78px;
+                                                height: 22px;
+                                                border-radius: 5px;
+                                                background: Tokens.bg-elevated;
+
+                                                Text {
+                                                    text: Math.round(root.vertical-smoothness) == 0
+                                                        ? "Instantâneo"
+                                                        : Math.round(root.vertical-smoothness) + "%";
+                                                    color: Tokens.text-secondary;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "Controla a maciez do deslize ao seguir o mouse (0% acompanha instantaneamente; valores maiores suavizam o movimento).";
+                                            color: Tokens.text-muted;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    Divider {}
+
+                                    VerticalLayout {
+                                        spacing: 4px;
+
+                                        HorizontalLayout {
+                                            height: 24px;
+                                            spacing: 8px;
+
+                                            FieldLabel { text: "Zona morta"; width: 88px; }
+                                            Slider {
+                                                horizontal-stretch: 1;
+                                                minimum: 0;
+                                                maximum: 50;
+                                                step: 1;
+                                                enabled: !root.recording;
+                                                value <=> root.vertical-deadzone;
+                                                changed(value) => { root.vertical-settings-changed(); }
+                                            }
+                                            Rectangle {
+                                                width: 52px;
+                                                height: 22px;
+                                                border-radius: 5px;
+                                                background: Tokens.bg-elevated;
+
+                                                Text {
+                                                    text: Math.round(root.vertical-deadzone) + "%";
+                                                    color: Tokens.text-secondary;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "Área central onde pequenos movimentos do cursor não deslocam o vídeo, evitando trepidação.";
+                                            color: Tokens.text-muted;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    Divider {}
+
+                                    VerticalLayout {
+                                        spacing: 4px;
+
+                                        HorizontalLayout {
+                                            height: 24px;
+                                            spacing: 8px;
+
+                                            FieldLabel { text: "Zoom"; width: 88px; }
+                                            Slider {
+                                                horizontal-stretch: 1;
+                                                minimum: 100;
+                                                maximum: 250;
+                                                step: 10;
+                                                enabled: !root.recording;
+                                                value <=> root.vertical-zoom;
+                                                changed(value) => { root.vertical-settings-changed(); }
+                                            }
+
+                                            if Math.round(root.vertical-zoom) != 100 && !root.recording : ActionButton {
+                                                text: "1,0×";
+                                                variant: 3;
+                                                min-width: 44px;
+                                                height: 22px;
+                                                clicked => {
+                                                    root.vertical-zoom = 100;
+                                                    root.vertical-settings-changed();
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                width: 52px;
+                                                height: 22px;
+                                                border-radius: 5px;
+                                                background: Math.round(root.vertical-zoom) != 100 ? Tokens.accent-soft : Tokens.bg-elevated;
+
+                                                Text {
+                                                    text: Math.floor(Math.round(root.vertical-zoom / 10) / 10)
+                                                        + ","
+                                                        + Math.mod(Math.round(root.vertical-zoom / 10), 10)
+                                                        + "×";
+                                                    color: Math.round(root.vertical-zoom) != 100 ? Tokens.on-accent : Tokens.text-secondary;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "1,0× usa a altura máxima da tela (segue na horizontal). Acima de 1,0× aproxima o conteúdo e acompanha o cursor também na vertical.";
+                                            color: Tokens.text-muted;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.vertical-enabled : Card {
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 12px;
+
+                                    SectionTitle { text: "Câmera sobreposta no modo vertical"; }
+
+                                    Text {
+                                        text: "Define como a câmera sobreposta (PiP) do layout é combinada no vídeo vertical. Layouts sem câmera sobreposta usam 100% da tela.";
+                                        color: Tokens.text-muted;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    HorizontalLayout {
+                                        height: 30px;
+                                        spacing: 6px;
+
+                                        Chip {
+                                            horizontal-stretch: 1;
+                                            label: "Flutuante (PiP)";
+                                            active: root.vertical-pip-style == 0;
+                                            interactive: !root.recording;
+                                            clicked => {
+                                                root.vertical-pip-style = 0;
+                                                root.vertical-settings-changed();
+                                            }
+                                        }
+                                        Chip {
+                                            horizontal-stretch: 1;
+                                            label: "Tela em cima";
+                                            active: root.vertical-pip-style == 1;
+                                            interactive: !root.recording;
+                                            clicked => {
+                                                root.vertical-pip-style = 1;
+                                                root.vertical-settings-changed();
+                                            }
+                                        }
+                                        Chip {
+                                            horizontal-stretch: 1;
+                                            label: "Câmera em cima";
+                                            active: root.vertical-pip-style == 2;
+                                            interactive: !root.recording;
+                                            clicked => {
+                                                root.vertical-pip-style = 2;
+                                                root.vertical-settings-changed();
+                                            }
+                                        }
+                                    }
+
+                                    if root.vertical-pip-style != 0 : VerticalLayout {
+                                        spacing: 6px;
+
+                                        Divider {}
+
+                                        HorizontalLayout {
+                                            height: 24px;
+                                            spacing: 8px;
+
+                                            FieldLabel { text: "Altura câmera"; width: 88px; }
+                                            Slider {
+                                                horizontal-stretch: 1;
+                                                minimum: 25;
+                                                maximum: 65;
+                                                step: 1;
+                                                enabled: !root.recording;
+                                                value <=> root.vertical-split-camera-percent;
+                                                changed(value) => { root.vertical-settings-changed(); }
+                                            }
+
+                                            if Math.round(root.vertical-split-camera-percent) != 35 && !root.recording : ActionButton {
+                                                text: "Padrão";
+                                                variant: 3;
+                                                min-width: 56px;
+                                                height: 22px;
+                                                clicked => {
+                                                    root.vertical-split-camera-percent = 35;
+                                                    root.vertical-settings-changed();
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                width: 48px;
+                                                height: 22px;
+                                                border-radius: 5px;
+                                                background: Tokens.bg-elevated;
+
+                                                Text {
+                                                    text: Math.round(root.vertical-split-camera-percent) + "%";
+                                                    color: Tokens.text-secondary;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "Divisão atual: "
+                                                + (100 - Math.round(root.vertical-split-camera-percent))
+                                                + "% tela · "
+                                                + Math.round(root.vertical-split-camera-percent)
+                                                + "% câmera.";
+                                            color: Tokens.text-muted;
+                                            font-size: 11px;
                                         }
                                     }
                                 }

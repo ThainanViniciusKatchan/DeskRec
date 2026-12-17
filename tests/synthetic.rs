@@ -8,11 +8,17 @@
 //! o relógio da sessão, não com a quantidade de frames que chegaram ao encoder.
 
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use deskrec::audio;
+use deskrec::capture::FrameSink;
 use deskrec::encoder::{Container, PixelFormat, VideoCodec};
+use deskrec::face_tracker::FaceTrackSource;
+use deskrec::overlay::{CameraSlot, CameraTap};
 use deskrec::pipeline::{Frame, RecordingConfig, RecordingHandle, start};
+use deskrec::settings::{CameraOverlay, VerticalPipStyle, VerticalSettings};
+use deskrec::vertical::{CursorLocator, VERTICAL_HEIGHT, VERTICAL_WIDTH, VerticalSink};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 240;
@@ -538,6 +544,236 @@ fn container_must_match_extension() {
     assert!(
         error.to_string().contains("não corresponde"),
         "erro inesperado: {error}"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+struct MockCursor(Mutex<Option<(f32, f32)>>);
+
+impl CursorLocator for MockCursor {
+    fn locate(&self) -> Option<(f32, f32)> {
+        *self.0.lock().expect("cursor")
+    }
+}
+
+#[test]
+fn vertical_sink_produces_valid_1080x1920_video() {
+    if !tools_present() {
+        return;
+    }
+
+    let dir = temp_dir("vertical-9x16");
+    std::fs::create_dir_all(&dir).unwrap();
+    let output = dir.join("vertical.mp4");
+
+    let mut config = RecordingConfig::new(
+        &output,
+        VERTICAL_WIDTH,
+        VERTICAL_HEIGHT,
+        FPS,
+        PixelFormat::Bgra8,
+    );
+    config.codec = VideoCodec::H264;
+    config.container = Container::Mp4;
+    config.drop_frames = false;
+
+    let handle = start(config).expect("pipeline vertical não iniciou");
+
+    let camera_slot = CameraSlot::new();
+    let cam_tap = CameraTap::new(camera_slot.clone());
+    let mut cam_frame = vec![0u8; 320 * 180 * 4];
+    for px in cam_frame.as_chunks_mut::<4>().0 {
+        *px = [40, 180, 60, 255];
+    }
+    cam_tap.push(Frame::new(320, 180, Duration::ZERO, cam_frame));
+
+    let overlay_cfg = Arc::new(RwLock::new(CameraOverlay {
+        enabled: true,
+        size_percent: 25,
+        ..CameraOverlay::default()
+    }));
+    let vertical_cfg = Arc::new(RwLock::new(VerticalSettings {
+        enabled: true,
+        smoothness: 65,
+        deadzone_percent: 20,
+        zoom_percent: 120,
+        pip_style: VerticalPipStyle::Floating,
+        split_camera_percent: 35,
+    }));
+    let cursor = Arc::new(MockCursor(Mutex::new(Some((0.1, 0.5)))));
+
+    let vsink = VerticalSink::new(
+        Some(Box::new(handle.sink())),
+        camera_slot,
+        overlay_cfg,
+        vertical_cfg.clone(),
+        cursor.clone(),
+    );
+    let screen = vsink.screen_handle();
+    let cam_main = vsink.camera_main_handle();
+
+    let src_w = 640u32;
+    let src_h = 360u32;
+    let total = FPS; // 1 segundo
+    let begin = Instant::now();
+
+    for i in 0..total {
+        let progress = i as f32 / (total - 1).max(1) as f32;
+        *cursor.0.lock().expect("cursor") = Some((0.1 + 0.8 * progress, 0.3 + 0.4 * progress));
+
+        if i == total / 3 {
+            vertical_cfg.write().unwrap().pip_style = VerticalPipStyle::SplitScreenTop;
+        }
+
+        wait_until(begin, i);
+        if i >= (total * 2) / 3 {
+            let mut data = cam_main.acquire();
+            data.resize(Frame::frame_bytes(320, 180), 200);
+            assert!(cam_main.push(Frame::new(320, 180, Duration::ZERO, data)));
+        } else {
+            let mut data = screen.acquire();
+            data.resize(Frame::frame_bytes(src_w, src_h), 0);
+            for (idx, px) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let x = (idx % src_w as usize) as u32;
+                let y = (idx / src_w as usize) as u32;
+                *px = [(x * 255 / src_w) as u8, (y * 255 / src_h) as u8, 180, 255];
+            }
+            assert!(screen.push(Frame::new(src_w, src_h, Duration::ZERO, data)));
+        }
+    }
+
+    // Libera os handles que seguram o clone de `handle.sink()` antes de
+    // finalizar, espelhando o encerramento da captura antes de `handle.finish()`.
+    drop(screen);
+    drop(cam_main);
+    drop(vsink);
+
+    let summary = handle.finish().expect("pipeline vertical não finalizou");
+    assert!(
+        summary.encoder.bytes > 0,
+        "arquivo vertical não pode ficar vazio"
+    );
+
+    let probe = ffprobe_video(&output);
+    assert!(
+        probe.contains("codec_name=h264"),
+        "codec inválido:\n{probe}"
+    );
+    assert!(
+        probe.contains("width=1080"),
+        "largura deveria ser 1080:\n{probe}"
+    );
+    assert!(
+        probe.contains("height=1920"),
+        "altura deveria ser 1920:\n{probe}"
+    );
+
+    let duration = ffprobe_duration(&output);
+    assert!(
+        (0.7..=1.8).contains(&duration),
+        "duração vertical inesperada: {duration:.2}s"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+struct MockFaceTrack(Mutex<Option<(f32, f32)>>);
+
+impl FaceTrackSource for MockFaceTrack {
+    fn submit_bgra(&self, _width: u32, _height: u32, _bgra: &[u8]) {}
+
+    fn latest(&self) -> Option<(f32, f32)> {
+        *self.0.lock().expect("face")
+    }
+
+    fn reset(&self) {
+        *self.0.lock().expect("face") = None;
+    }
+}
+
+#[test]
+fn vertical_camera_main_tracks_face_in_1080x1920_video() {
+    if !tools_present() {
+        return;
+    }
+
+    let dir = temp_dir("vertical-face-track");
+    std::fs::create_dir_all(&dir).unwrap();
+    let output = dir.join("camera-face.mp4");
+
+    let mut config = RecordingConfig::new(
+        &output,
+        VERTICAL_WIDTH,
+        VERTICAL_HEIGHT,
+        FPS,
+        PixelFormat::Bgra8,
+    );
+    config.codec = VideoCodec::H264;
+    config.container = Container::Mp4;
+    config.drop_frames = false;
+
+    let handle = start(config).expect("pipeline vertical câmera não iniciou");
+
+    let camera_slot = CameraSlot::new();
+    let overlay_cfg = Arc::new(RwLock::new(CameraOverlay::default()));
+    let vertical_cfg = Arc::new(RwLock::new(VerticalSettings {
+        enabled: true,
+        smoothness: 60,
+        deadzone_percent: 15,
+        zoom_percent: 130,
+        ..VerticalSettings::default()
+    }));
+    let cursor = Arc::new(MockCursor(Mutex::new(None)));
+    let face = Arc::new(MockFaceTrack(Mutex::new(Some((0.2, 0.35)))));
+
+    let vsink = VerticalSink::with_dimensions_and_face_tracker(
+        Some(Box::new(handle.sink())),
+        VERTICAL_WIDTH,
+        VERTICAL_HEIGHT,
+        camera_slot,
+        overlay_cfg,
+        vertical_cfg,
+        cursor,
+        face.clone(),
+    );
+    let cam_main = vsink.camera_main_handle();
+
+    let cam_w = 640u32;
+    let cam_h = 360u32;
+    let total = FPS; // 1 segundo
+    let begin = Instant::now();
+
+    for i in 0..total {
+        let t = i as f32 / (total - 1).max(1) as f32;
+        *face.0.lock().expect("face") = Some((0.2 + 0.6 * t, 0.35 + 0.1 * t));
+        wait_until(begin, i);
+
+        let mut data = cam_main.acquire();
+        data.resize(Frame::frame_bytes(cam_w, cam_h), 0);
+        for (idx, px) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = (idx % cam_w as usize) as u32;
+            let y = (idx / cam_w as usize) as u32;
+            *px = [(x * 255 / cam_w) as u8, 120, (y * 255 / cam_h) as u8, 255];
+        }
+        assert!(cam_main.push(Frame::new(cam_w, cam_h, Duration::ZERO, data)));
+    }
+
+    drop(cam_main);
+    drop(vsink);
+
+    let summary = handle.finish().expect("pipeline vertical câmera não finalizou");
+    assert!(summary.encoder.bytes > 0);
+
+    let probe = ffprobe_video(&output);
+    assert!(probe.contains("codec_name=h264"), "codec inválido:\n{probe}");
+    assert!(probe.contains("width=1080"), "largura esperada 1080:\n{probe}");
+    assert!(probe.contains("height=1920"), "altura esperada 1920:\n{probe}");
+
+    let duration = ffprobe_duration(&output);
+    assert!(
+        (0.7..=1.8).contains(&duration),
+        "duração inesperada: {duration:.2}s"
     );
 
     std::fs::remove_dir_all(&dir).ok();

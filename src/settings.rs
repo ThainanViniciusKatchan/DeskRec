@@ -168,6 +168,77 @@ impl BackgroundRemoval {
     }
 }
 
+/// Estilo de composição da câmera sobreposta (PiP) no modo vertical (9:16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerticalPipStyle {
+    /// Câmera flutuante no canto escolhido no layout, sobre o quadro 9:16.
+    #[default]
+    Floating,
+    /// Tela na parte superior e câmera na parte inferior (split-screen).
+    SplitScreenTop,
+    /// Câmera na parte superior e tela na parte inferior (split-screen).
+    SplitCameraTop,
+}
+
+/// Preferências globais do modo de gravação vertical (9:16 — Reels/TikTok/Shorts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VerticalSettings {
+    /// `true` = grava e pré-visualiza em 9:16 (1080×1920) seguindo o cursor.
+    pub enabled: bool,
+    /// Suavidade do rastreamento do mouse (`0` = instantâneo, `100` = bem suave).
+    pub smoothness: u32,
+    /// Zona morta central em porcentagem da área recortada (`0..=50`).
+    pub deadzone_percent: u32,
+    /// Zoom de aproximação em porcentagem (`100` = 1,0× até `250` = 2,5×).
+    pub zoom_percent: u32,
+    /// Como a câmera sobreposta (PiP) é composta quando o modo vertical está ativo.
+    pub pip_style: VerticalPipStyle,
+    /// Altura reservada para a câmera no modo dividido, em porcentagem (`25..=65`).
+    pub split_camera_percent: u32,
+}
+
+fn default_vertical_smoothness() -> u32 {
+    65
+}
+
+fn default_vertical_deadzone() -> u32 {
+    20
+}
+
+fn default_vertical_zoom() -> u32 {
+    100
+}
+
+fn default_vertical_split_camera() -> u32 {
+    35
+}
+
+impl Default for VerticalSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            smoothness: default_vertical_smoothness(),
+            deadzone_percent: default_vertical_deadzone(),
+            zoom_percent: default_vertical_zoom(),
+            pip_style: VerticalPipStyle::default(),
+            split_camera_percent: default_vertical_split_camera(),
+        }
+    }
+}
+
+impl VerticalSettings {
+    /// Limita suavidade, zona morta, zoom e proporção dividida ao que a UI oferece.
+    pub fn sanitized(mut self) -> Self {
+        self.smoothness = self.smoothness.min(100);
+        self.deadzone_percent = self.deadzone_percent.min(50);
+        self.zoom_percent = self.zoom_percent.clamp(100, 250);
+        self.split_camera_percent = self.split_camera_percent.clamp(25, 65);
+        self
+    }
+}
+
 /// Um layout de gravação: tudo o que a tela inicial escolhe de uma vez.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -351,6 +422,8 @@ pub struct AppSettings {
     pub visible_desktop_icons: Vec<String>,
     /// Modo de visualização dos ícones da área de trabalho (lista ou grade).
     pub desktop_icons_view: DesktopIconViewMode,
+    /// Preferências globais do modo de gravação vertical (9:16).
+    pub vertical: VerticalSettings,
 }
 
 impl Default for AppSettings {
@@ -382,6 +455,7 @@ impl Default for AppSettings {
             block_notifications_on_record: false,
             visible_desktop_icons: Vec::new(),
             desktop_icons_view: DesktopIconViewMode::List,
+            vertical: VerticalSettings::default(),
         }
     }
 }
@@ -437,6 +511,7 @@ impl AppSettings {
         self.active_layout = self.active_layout.min(self.layouts.len().saturating_sub(1));
         self.visible_desktop_icons =
             crate::shell::normalize_icon_names(&self.visible_desktop_icons);
+        self.vertical = self.vertical.sanitized();
         self.mirror_from_active();
 
         self
@@ -574,6 +649,14 @@ mod tests {
             block_notifications_on_record: true,
             visible_desktop_icons: vec!["Lixeira".to_string(), "Este Computador".to_string()],
             desktop_icons_view: DesktopIconViewMode::Grid,
+            vertical: VerticalSettings {
+                enabled: true,
+                smoothness: 78,
+                deadzone_percent: 25,
+                zoom_percent: 145,
+                pip_style: VerticalPipStyle::SplitScreenTop,
+                split_camera_percent: 40,
+            },
             ..AppSettings::default()
         };
 
@@ -645,6 +728,11 @@ mod tests {
             partial.desktop_icons_view,
             DesktopIconViewMode::List,
             "visualização padrão deve ser lista"
+        );
+        assert_eq!(
+            partial.vertical,
+            VerticalSettings::default(),
+            "modo vertical deve iniciar desligado com valores padrão"
         );
 
         // Volumes fora da faixa são limitados a 400%.
@@ -754,5 +842,35 @@ mod tests {
         assert_eq!(settings.layouts[0].shortcut.as_deref(), Some("Ctrl+Alt+1"));
         assert_eq!(settings.layouts[1].shortcut, None);
         assert_eq!(settings.layouts[2].shortcut, None);
+    }
+
+    #[test]
+    fn vertical_settings_limits_are_clamped() {
+        let clamped_high = VerticalSettings {
+            enabled: true,
+            smoothness: 500,
+            deadzone_percent: 90,
+            zoom_percent: 999,
+            pip_style: VerticalPipStyle::SplitCameraTop,
+            split_camera_percent: 95,
+        }
+        .sanitized();
+
+        assert!(clamped_high.enabled);
+        assert_eq!(clamped_high.smoothness, 100);
+        assert_eq!(clamped_high.deadzone_percent, 50);
+        assert_eq!(clamped_high.zoom_percent, 250);
+        assert_eq!(clamped_high.pip_style, VerticalPipStyle::SplitCameraTop);
+        assert_eq!(clamped_high.split_camera_percent, 65);
+
+        let clamped_low = VerticalSettings {
+            zoom_percent: 10,
+            split_camera_percent: 5,
+            ..VerticalSettings::default()
+        }
+        .sanitized();
+
+        assert_eq!(clamped_low.zoom_percent, 100);
+        assert_eq!(clamped_low.split_camera_percent, 25);
     }
 }

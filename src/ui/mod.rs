@@ -43,9 +43,11 @@ use deskrec::preview::{PreviewBuffer, PreviewTap};
 use deskrec::segmentation::{self, MatteSink, MatteStats, SegmentationConfig};
 use deskrec::settings::{
     AppSettings, BackgroundRemoval, BackgroundRemovalMode, CameraCorner, CameraOverlay,
-    CaptureSource, DesktopIconViewMode, RecordingLayout, SegmentationQuality,
+    CaptureSource, DesktopIconViewMode, RecordingLayout, SegmentationQuality, VerticalPipStyle,
+    VerticalSettings,
 };
 use deskrec::shell::{self, DesktopIcons};
+use deskrec::vertical::{self, SystemCursorLocator, VerticalSink};
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, PhysicalPosition, RenderingState,
     Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel, WindowPosition,
@@ -259,6 +261,7 @@ pub fn run() -> Result<()> {
     ui.set_floating_widget_on_record(settings.floating_widget_on_record);
     ui.set_block_notifications_on_record(settings.block_notifications_on_record);
     ui.set_desktop_icons_view_mode(desktop_icons_view_index(settings.desktop_icons_view));
+    apply_vertical_settings(&ui, &settings.vertical);
     refresh_desktop_icons(
         &ui,
         &desktop_icon_entries,
@@ -334,6 +337,13 @@ pub fn run() -> Result<()> {
         .any(|layout| layout.background_removal.enabled)
     {
         spawn_bg_model_warmup();
+    } else if settings.vertical.enabled
+        && layouts
+            .borrow()
+            .iter()
+            .any(|layout| layout.source == CaptureSource::Camera)
+    {
+        spawn_face_model_warmup();
     }
 
     // Seleções do layout ativo e lista inicial de dispositivos de áudio.
@@ -609,6 +619,12 @@ pub fn run() -> Result<()> {
             };
 
             let fps = target.fps();
+            let vertical_cfg = vertical_settings_from_ui(&ui);
+            let (out_width, out_height) = if vertical_cfg.enabled {
+                (vertical::VERTICAL_WIDTH, vertical::VERTICAL_HEIGHT)
+            } else {
+                (target.width(), target.height())
+            };
             let codec = if ui.get_codec() == 1 {
                 VideoCodec::H265
             } else {
@@ -623,8 +639,8 @@ pub fn run() -> Result<()> {
             let path = config::unique_output_path(&dir, container);
             let mut recording = RecordingConfig::new(
                 &path,
-                target.width(),
-                target.height(),
+                out_width,
+                out_height,
                 fps,
                 PixelFormat::Bgra8,
             );
@@ -663,7 +679,7 @@ pub fn run() -> Result<()> {
                 );
             }
 
-            let mut sink: Box<dyn FrameSink> = Box::new(PreviewTap::with_enabled(
+            let preview_tap: Box<dyn FrameSink> = Box::new(PreviewTap::with_enabled(
                 Some(Box::new(handle.sink())),
                 buffer,
                 preview_enabled.clone(),
@@ -676,15 +692,39 @@ pub fn run() -> Result<()> {
             let initial_overlay_cfg = overlay_config(&ui);
             let shared_overlay = Arc::new(RwLock::new(initial_overlay_cfg.clone()));
             let initial_bg_removal = background_removal_config(&ui);
-            sink = Box::new(OverlaySink::shared(
-                Some(sink),
-                slot.clone(),
-                shared_overlay.clone(),
-            ));
 
             // Sink estável: a fonte (tela/janela/câmera) pode ser trocada no
             // meio da gravação sem reabrir o pipeline nem o arquivo.
-            let live_sink = SwitchSink::new(sink, target.width(), target.height());
+            let live_sink = if vertical_cfg.enabled {
+                let initial_target = match &target {
+                    RecordingTarget::Screen { target, .. } => Some(*target),
+                    RecordingTarget::Camera { .. } => None,
+                };
+                let tracked_target = Arc::new(RwLock::new(initial_target));
+                let locator = SystemCursorLocator::new(tracked_target.clone());
+                let vsink = VerticalSink::new(
+                    Some(preview_tap),
+                    slot.clone(),
+                    shared_overlay.clone(),
+                    Arc::new(RwLock::new(vertical_cfg.clone())),
+                    locator,
+                );
+                RecordingSink::Vertical {
+                    sink: vsink,
+                    tracked_target,
+                }
+            } else {
+                let overlay_sink: Box<dyn FrameSink> = Box::new(OverlaySink::shared(
+                    Some(preview_tap),
+                    slot.clone(),
+                    shared_overlay.clone(),
+                ));
+                RecordingSink::Horizontal(SwitchSink::new(
+                    overlay_sink,
+                    out_width,
+                    out_height,
+                ))
+            };
 
             let initial_overlay_cam =
                 if matches!(target, RecordingTarget::Screen { .. }) && initial_overlay_cfg.enabled {
@@ -735,6 +775,7 @@ pub fn run() -> Result<()> {
                 shared_overlay,
                 live_sink.clone(),
                 initial_bg_removal.clone(),
+                vertical_cfg.clone(),
                 bg_preview_buffer.clone(),
                 bg_preview_enabled.clone(),
                 bg_matte_stats.clone(),
@@ -742,6 +783,9 @@ pub fn run() -> Result<()> {
             let live_recording = LiveRecording {
                 sink: live_sink,
                 target: target.clone(),
+                out_width,
+                out_height,
+                vertical_enabled: vertical_cfg.enabled,
                 fps,
                 camera: shared_camera,
             };
@@ -825,13 +869,15 @@ pub fn run() -> Result<()> {
                 join: Some(join),
                 fps,
             });
+            let format_tag = if vertical_cfg.enabled { " (9:16)" } else { "" };
+            let vertical_note = if vertical_cfg.enabled { " · 9:16" } else { "" };
             ui.set_preview_active(!matches!(target, RecordingTarget::Camera { .. }));
             ui.set_preview_label(
                 format!(
-                    "{} · {}×{} · {fps} fps",
+                    "{} · {}×{}{format_tag} · {fps} fps",
                     target.label(),
-                    target.width(),
-                    target.height()
+                    out_width,
+                    out_height
                 )
                 .into(),
             );
@@ -945,10 +991,10 @@ pub fn run() -> Result<()> {
             }
             ui.set_status_text(
                 format!(
-                    "Gravando · {} · {}×{} · {fps} fps · {} · {}{overlay_note}{floating_note} · {}",
+                    "Gravando · {} · {}×{}{vertical_note} · {fps} fps · {} · {}{overlay_note}{floating_note} · {}",
                     target.label(),
-                    target.width(),
-                    target.height(),
+                    out_width,
+                    out_height,
                     container.label(),
                     codec.label(),
                     path.display()
@@ -1405,6 +1451,10 @@ pub fn run() -> Result<()> {
                 }
                 2 if !cameras_loaded.get() => camera_scan.start(),
                 _ => {}
+            }
+
+            if source == 2 && ui.get_vertical_enabled() {
+                spawn_face_model_warmup();
             }
 
             if ui.get_overlay_enabled() && source != 2 && !cameras_loaded.get() {
@@ -2172,6 +2222,65 @@ pub fn run() -> Result<()> {
                 }
                 .into(),
             );
+        }
+    });
+
+    let vertical_persist_debounce = Rc::new(Timer::default());
+    ui.on_vertical_toggled({
+        let weak = ui.as_weak();
+        let layouts = layouts.clone();
+        let active = active.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
+        let preview_dirty = preview_dirty.clone();
+
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_recording() {
+                return;
+            }
+            let enabled = ui.get_vertical_enabled();
+            if enabled && ui.get_video_source() == 2 {
+                spawn_face_model_warmup();
+            }
+            persist(&ui, &layouts, active.get(), &desktop_icon_entries);
+            preview_dirty.store(true, Ordering::Relaxed);
+            ui.set_status_text(
+                if enabled {
+                    "Modo vertical (9:16 · 1080×1920) ativado."
+                } else {
+                    "Modo horizontal (padrão) restaurado."
+                }
+                .into(),
+            );
+        }
+    });
+
+    ui.on_vertical_settings_changed({
+        let weak = ui.as_weak();
+        let layouts = layouts.clone();
+        let active = active.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
+        let preview_dirty = preview_dirty.clone();
+        let debounce = vertical_persist_debounce.clone();
+
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_recording() {
+                return;
+            }
+            // Preview atualiza no próximo frame ao arrastar sliders; apenas o JSON usa debounce.
+            preview_dirty.store(true, Ordering::Relaxed);
+            debounce.start(TimerMode::SingleShot, SETTINGS_DEBOUNCE, {
+                let weak = weak.clone();
+                let layouts = layouts.clone();
+                let active = active.clone();
+                let desktop_icon_entries = desktop_icon_entries.clone();
+                move || {
+                    if let Some(ui) = weak.upgrade() {
+                        persist(&ui, &layouts, active.get(), &desktop_icon_entries);
+                    }
+                }
+            });
         }
     });
 
@@ -2959,7 +3068,23 @@ fn spawn_bg_model_warmup() {
     }
 }
 
-fn pip_max_size_for_overlay(overlay: &CameraOverlay) -> Option<(u32, u32)> {
+fn spawn_face_model_warmup() {
+    if let Err(err) = std::thread::Builder::new()
+        .name("deskrec-face-warmup".into())
+        .spawn(|| segmentation::warm_up_models(Some(segmentation::ModelShape::Landscape)))
+    {
+        log::debug!("não foi possível pré-aquecer modelo do rastreamento facial: {err}");
+    }
+}
+
+fn pip_max_size_for_overlay(
+    overlay: &CameraOverlay,
+    vertical: &VerticalSettings,
+) -> Option<(u32, u32)> {
+    // No modo dividido a webcam ocupa toda a largura (1080px): mantém resolução cheia.
+    if vertical.enabled && vertical.pip_style != VerticalPipStyle::Floating {
+        return None;
+    }
     (overlay.enabled && overlay.size_percent <= PIP_DOWNSCALE_MAX_PERCENT)
         .then_some(PIP_MATTE_MAX_SIZE)
 }
@@ -3512,14 +3637,58 @@ impl EnvPrep {
     }
 }
 
+/// Sink estável da gravação (horizontal ou vertical 9:16).
+#[derive(Clone)]
+enum RecordingSink {
+    Horizontal(Arc<SwitchSink>),
+    Vertical {
+        sink: Arc<VerticalSink>,
+        tracked_target: Arc<RwLock<Option<CaptureTarget>>>,
+    },
+}
+
+impl RecordingSink {
+    fn screen_handle(&self) -> Box<dyn FrameSink> {
+        match self {
+            Self::Horizontal(sink) => sink.handle(),
+            Self::Vertical { sink, .. } => sink.screen_handle(),
+        }
+    }
+
+    fn camera_main_handle(&self) -> Box<dyn FrameSink> {
+        match self {
+            Self::Horizontal(sink) => sink.handle(),
+            Self::Vertical { sink, .. } => sink.camera_main_handle(),
+        }
+    }
+
+    fn update_tracked_target(&self, target: &RecordingTarget) {
+        if let Self::Vertical {
+            sink,
+            tracked_target,
+        } = self
+        {
+            let next = match target {
+                RecordingTarget::Screen { target, .. } => Some(*target),
+                RecordingTarget::Camera { .. } => None,
+            };
+            if let Ok(mut guard) = tracked_target.write() {
+                *guard = next;
+            }
+            sink.reset_tracking();
+        }
+    }
+}
+
 /// Câmera única compartilhada durante toda a gravação: alterna entre
-/// sobreposição (`CameraSlot`) e fonte principal (`SwitchSink`) sem reabrir
+/// sobreposição (`CameraSlot`) e fonte principal (`RecordingSink`) sem reabrir
 /// o dispositivo ao trocar de layout.
 struct SharedCamera {
     slot: Arc<CameraSlot>,
     overlay_config: Arc<RwLock<CameraOverlay>>,
     segmentation_config: Arc<RwLock<SegmentationConfig>>,
-    main_sink: Arc<SwitchSink>,
+    vertical_config: VerticalSettings,
+    main_sink: RecordingSink,
     forward_to_main: Arc<AtomicBool>,
     bg_preview_buffer: Arc<PreviewBuffer>,
     bg_preview_enabled: Arc<AtomicBool>,
@@ -3530,11 +3699,13 @@ struct SharedCamera {
 }
 
 impl SharedCamera {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         slot: Arc<CameraSlot>,
         overlay_config: Arc<RwLock<CameraOverlay>>,
-        main_sink: Arc<SwitchSink>,
+        main_sink: RecordingSink,
         initial_bg_removal: BackgroundRemoval,
+        vertical_config: VerticalSettings,
         bg_preview_buffer: Arc<PreviewBuffer>,
         bg_preview_enabled: Arc<AtomicBool>,
         bg_matte_stats: Arc<Mutex<MatteStats>>,
@@ -3546,6 +3717,7 @@ impl SharedCamera {
                 &initial_bg_removal,
                 false,
             ))),
+            vertical_config,
             main_sink,
             forward_to_main: Arc::new(AtomicBool::new(false)),
             bg_preview_buffer,
@@ -3563,7 +3735,7 @@ impl SharedCamera {
         let cam_fps = handover.session.fps().max(1);
         let tap = CameraTap::routed(
             self.slot.clone(),
-            self.main_sink.handle(),
+            self.main_sink.camera_main_handle(),
             self.forward_to_main.clone(),
         );
         let matte = MatteSink::spawn(
@@ -3613,7 +3785,7 @@ impl SharedCamera {
         let cam_fps = fps.min(camera.fps.max(1)).max(1);
         let tap = CameraTap::routed(
             self.slot.clone(),
-            self.main_sink.handle(),
+            self.main_sink.camera_main_handle(),
             self.forward_to_main.clone(),
         );
         let matte = MatteSink::spawn(
@@ -3639,7 +3811,7 @@ impl SharedCamera {
         let pip_max = if as_main {
             None
         } else {
-            pip_max_size_for_overlay(&overlay_cfg)
+            pip_max_size_for_overlay(&overlay_cfg, &self.vertical_config)
         };
         if let Ok(mut guard) = self.segmentation_config.write() {
             *guard =
@@ -3686,8 +3858,11 @@ impl SharedCamera {
 /// reconstrói só a captura (e mantém a webcam compartilhada), então o arquivo
 /// continua o mesmo.
 struct LiveRecording {
-    sink: Arc<SwitchSink>,
+    sink: RecordingSink,
     target: RecordingTarget,
+    out_width: u32,
+    out_height: u32,
+    vertical_enabled: bool,
     /// Cadência da captura; o fps do arquivo é o do início.
     fps: u32,
     camera: SharedCamera,
@@ -3695,13 +3870,23 @@ struct LiveRecording {
 
 impl LiveRecording {
     fn label(&self) -> String {
-        format!(
-            "{} · {}×{} · {} fps",
-            self.target.label(),
-            self.target.width(),
-            self.target.height(),
-            self.fps
-        )
+        if self.vertical_enabled {
+            format!(
+                "{} · {}×{} (9:16) · {} fps",
+                self.target.label(),
+                self.out_width,
+                self.out_height,
+                self.fps
+            )
+        } else {
+            format!(
+                "{} · {}×{} · {} fps",
+                self.target.label(),
+                self.target.width(),
+                self.target.height(),
+                self.fps
+            )
+        }
     }
 
     /// Encerra as sessões abertas (fora da thread da UI).
@@ -3844,7 +4029,7 @@ fn capture_loop(
                 &recording.target,
                 &capturer,
                 recording.fps,
-                recording.sink.handle(),
+                recording.sink.screen_handle(),
             ) {
                 recording.stop(&capturer);
                 let _ = events.send(CaptureEvent::StartFailed(format!("{err:#}")));
@@ -4001,6 +4186,7 @@ fn switch_capture(
                 } else {
                     stop_screen_capture(capturer);
                     recording.target = next;
+                    recording.sink.update_tracked_target(&recording.target);
                     recording.camera.set_mode(true, overlay_config, bg_removal);
                     return notes.join("");
                 }
@@ -4016,17 +4202,19 @@ fn switch_capture(
                         },
                         bg_removal,
                     );
+                    recording.sink.update_tracked_target(&next);
                     match start_screen_capture(
                         &next,
                         capturer,
                         recording.fps,
-                        recording.sink.handle(),
+                        recording.sink.screen_handle(),
                     ) {
                         Ok(()) => {
                             recording.target = next;
                         }
                         Err(err) => {
                             notes.push(format!(" · fonte não trocada: {err:#}"));
+                            recording.sink.update_tracked_target(&recording.target);
                             recording.camera.set_mode(true, overlay_config, bg_removal);
                             return notes.join("");
                         }
@@ -4034,19 +4222,21 @@ fn switch_capture(
                 } else {
                     let previous = std::mem::replace(&mut recording.target, next);
                     stop_screen_capture(capturer);
+                    recording.sink.update_tracked_target(&recording.target);
                     if let Err(err) = start_screen_capture(
                         &recording.target,
                         capturer,
                         recording.fps,
-                        recording.sink.handle(),
+                        recording.sink.screen_handle(),
                     ) {
                         notes.push(format!(" · fonte não trocada: {err:#}"));
                         recording.target = previous;
+                        recording.sink.update_tracked_target(&recording.target);
                         if let Err(back) = start_screen_capture(
                             &recording.target,
                             capturer,
                             recording.fps,
-                            recording.sink.handle(),
+                            recording.sink.screen_handle(),
                         ) {
                             log::warn!("falha ao retomar a fonte anterior: {back:#}");
                             notes.push(format!(" · fonte anterior indisponível: {back:#}"));
@@ -4242,6 +4432,33 @@ struct PreviewRequest {
     label: String,
     overlay: Option<(CameraInfo, CameraOverlay)>,
     bg_removal: BackgroundRemoval,
+    vertical: VerticalSettings,
+}
+
+/// Roteia frames do preview entre o caminho horizontal e o vertical sem
+/// precisar reiniciar a sessão de captura (WGC ou DirectShow) ao alternar.
+struct PreviewRouteSink {
+    vertical_enabled: Arc<AtomicBool>,
+    horizontal: Box<dyn FrameSink>,
+    vertical: Box<dyn FrameSink>,
+}
+
+impl FrameSink for PreviewRouteSink {
+    fn acquire(&self) -> Vec<u8> {
+        if self.vertical_enabled.load(Ordering::Acquire) {
+            self.vertical.acquire()
+        } else {
+            self.horizontal.acquire()
+        }
+    }
+
+    fn push(&self, frame: Frame) -> bool {
+        if self.vertical_enabled.load(Ordering::Acquire) {
+            self.vertical.push(frame)
+        } else {
+            self.horizontal.push(frame)
+        }
+    }
 }
 
 enum PreviewCommand {
@@ -4380,6 +4597,10 @@ struct PreviewRunner {
     camera_name: Option<String>,
     camera_slot: Arc<CameraSlot>,
     overlay_config: Arc<RwLock<CameraOverlay>>,
+    vertical_enabled: Arc<AtomicBool>,
+    vertical_config: Arc<RwLock<VerticalSettings>>,
+    vertical_target: Arc<RwLock<Option<CaptureTarget>>>,
+    vertical_sink: Arc<VerticalSink>,
     forward_camera: Arc<AtomicBool>,
     last_request: Option<PreviewRequest>,
 }
@@ -4391,6 +4612,22 @@ impl PreviewRunner {
         bg_preview_enabled: Arc<AtomicBool>,
         bg_matte_stats: Arc<Mutex<MatteStats>>,
     ) -> Self {
+        let camera_slot = CameraSlot::new();
+        let overlay_config = Arc::new(RwLock::new(CameraOverlay::default()));
+        let vertical_config = Arc::new(RwLock::new(VerticalSettings::default()));
+        let vertical_target = Arc::new(RwLock::new(None));
+        let locator = SystemCursorLocator::new(vertical_target.clone());
+        // No preview renderizamos direto na resolução máxima exibida (270×480),
+        // mantendo 1:1 de nitidez com 16× menos CPU do que escalar 1080×1920 à toa.
+        let vertical_sink = VerticalSink::with_dimensions(
+            Some(Box::new(PreviewTap::new(None, buffer.clone()))),
+            deskrec::preview::MAX_HEIGHT,
+            deskrec::preview::MAX_WIDTH,
+            camera_slot.clone(),
+            overlay_config.clone(),
+            vertical_config.clone(),
+            locator,
+        );
         Self {
             buffer,
             bg_preview_buffer,
@@ -4403,8 +4640,12 @@ impl PreviewRunner {
             camera_session: None,
             camera_relay: None,
             camera_name: None,
-            camera_slot: CameraSlot::new(),
-            overlay_config: Arc::new(RwLock::new(CameraOverlay::default())),
+            camera_slot,
+            overlay_config,
+            vertical_enabled: Arc::new(AtomicBool::new(false)),
+            vertical_config,
+            vertical_target,
+            vertical_sink,
             forward_camera: Arc::new(AtomicBool::new(false)),
             last_request: None,
         }
@@ -4626,11 +4867,21 @@ impl PreviewRunner {
                 .map(|(_, cfg)| cfg.clone())
                 .unwrap_or_default(),
         };
+        let prev_vertical_enabled = self
+            .vertical_enabled
+            .swap(req.vertical.enabled, Ordering::AcqRel);
+        if let Ok(mut guard) = self.vertical_config.write() {
+            *guard = req.vertical.clone();
+        }
+        if prev_vertical_enabled != req.vertical.enabled {
+            self.vertical_sink.reset_tracking();
+        }
+
         let is_camera_main = matches!(req.source, PreviewSource::Camera(_));
         let pip_max = if is_camera_main {
             None
         } else {
-            pip_max_size_for_overlay(&overlay_cfg)
+            pip_max_size_for_overlay(&overlay_cfg, &req.vertical)
         };
         if let Ok(mut guard) = self.overlay_config.write() {
             *guard = overlay_cfg;
@@ -4654,7 +4905,14 @@ impl PreviewRunner {
 
         match &req.source {
             PreviewSource::Camera(camera) => {
+                let switched_from_screen = self.screen_capturer.is_some();
                 self.stop_screen();
+                if let Ok(mut guard) = self.vertical_target.write() {
+                    *guard = None;
+                }
+                if switched_from_screen {
+                    self.vertical_sink.reset_tracking();
+                }
                 if self.camera_session.is_none() {
                     self.buffer.clear();
                     let _ = events.send(PreviewEvent::Status {
@@ -4664,9 +4922,14 @@ impl PreviewRunner {
                     });
                     self.forward_camera.store(true, Ordering::Release);
                     let fps = PREVIEW_FPS.min(camera.fps.max(1)).max(1);
+                    let camera_main_sink: Box<dyn FrameSink> = Box::new(PreviewRouteSink {
+                        vertical_enabled: self.vertical_enabled.clone(),
+                        horizontal: Box::new(PreviewTap::new(None, self.buffer.clone())),
+                        vertical: self.vertical_sink.camera_main_handle(),
+                    });
                     let tap = CameraTap::routed(
                         self.camera_slot.clone(),
-                        Box::new(PreviewTap::new(None, self.buffer.clone())),
+                        camera_main_sink,
                         self.forward_camera.clone(),
                     );
                     let matte = MatteSink::spawn(
@@ -4708,6 +4971,9 @@ impl PreviewRunner {
             }
             PreviewSource::Screen(target) => {
                 self.forward_camera.store(false, Ordering::Release);
+                if let Ok(mut guard) = self.vertical_target.write() {
+                    *guard = Some(*target);
+                }
                 let needs_screen_restart = self.screen_target != Some(*target)
                     || self
                         .screen_capturer
@@ -4717,6 +4983,7 @@ impl PreviewRunner {
                 if needs_screen_restart {
                     self.stop_screen();
                     self.buffer.clear();
+                    self.vertical_sink.reset_tracking();
                     let mut capturer = match capture::create() {
                         Ok(cap) => cap,
                         Err(err) => {
@@ -4731,11 +4998,15 @@ impl PreviewRunner {
                         }
                     };
                     capturer.set_blank_when_hidden(false);
-                    let sink: Box<dyn FrameSink> = Box::new(OverlaySink::shared(
-                        Some(Box::new(PreviewTap::new(None, self.buffer.clone()))),
-                        self.camera_slot.clone(),
-                        self.overlay_config.clone(),
-                    ));
+                    let sink: Box<dyn FrameSink> = Box::new(PreviewRouteSink {
+                        vertical_enabled: self.vertical_enabled.clone(),
+                        horizontal: Box::new(OverlaySink::shared(
+                            Some(Box::new(PreviewTap::new(None, self.buffer.clone()))),
+                            self.camera_slot.clone(),
+                            self.overlay_config.clone(),
+                        )),
+                        vertical: self.vertical_sink.screen_handle(),
+                    });
                     if let Err(err) = capturer.start(*target, PREVIEW_FPS, sink) {
                         log::warn!("falha ao iniciar a pré-visualização: {err:#}");
                         self.last_request = None;
@@ -4757,9 +5028,14 @@ impl PreviewRunner {
                     && self.camera_session.is_none()
                 {
                     let fps = PREVIEW_FPS.min(camera.fps.max(1)).max(1);
+                    let camera_main_sink: Box<dyn FrameSink> = Box::new(PreviewRouteSink {
+                        vertical_enabled: self.vertical_enabled.clone(),
+                        horizontal: Box::new(PreviewTap::new(None, self.buffer.clone())),
+                        vertical: self.vertical_sink.camera_main_handle(),
+                    });
                     let tap = CameraTap::routed(
                         self.camera_slot.clone(),
-                        Box::new(PreviewTap::new(None, self.buffer.clone())),
+                        camera_main_sink,
                         self.forward_camera.clone(),
                     );
                     let matte = MatteSink::spawn(
@@ -4908,6 +5184,15 @@ fn preview_request(
         PreviewSource::Camera(_) => None,
     };
 
+    let vertical = vertical_settings_from_ui(ui);
+    if vertical.enabled {
+        label.push_str(&format!(
+            " · 9:16 ({}×{})",
+            vertical::VERTICAL_WIDTH,
+            vertical::VERTICAL_HEIGHT
+        ));
+    }
+
     if let Some((camera, _)) = &overlay {
         label.push_str(&format!(" · câmera: {}", camera.name));
     }
@@ -4917,6 +5202,7 @@ fn preview_request(
         label,
         overlay,
         bg_removal: background_removal_config(ui),
+        vertical,
     })
 }
 
@@ -5381,6 +5667,46 @@ fn background_removal_config(ui: &AppWindow) -> BackgroundRemoval {
     .sanitized()
 }
 
+fn vertical_pip_style_index(style: VerticalPipStyle) -> i32 {
+    match style {
+        VerticalPipStyle::Floating => 0,
+        VerticalPipStyle::SplitScreenTop => 1,
+        VerticalPipStyle::SplitCameraTop => 2,
+    }
+}
+
+fn vertical_pip_style_from_index(index: i32) -> VerticalPipStyle {
+    match index {
+        1 => VerticalPipStyle::SplitScreenTop,
+        2 => VerticalPipStyle::SplitCameraTop,
+        _ => VerticalPipStyle::Floating,
+    }
+}
+
+fn apply_vertical_settings(ui: &AppWindow, vertical: &VerticalSettings) {
+    ui.set_vertical_enabled(vertical.enabled);
+    ui.set_vertical_smoothness(vertical.smoothness as f32);
+    ui.set_vertical_deadzone(vertical.deadzone_percent as f32);
+    ui.set_vertical_zoom(vertical.zoom_percent as f32);
+    ui.set_vertical_pip_style(vertical_pip_style_index(vertical.pip_style));
+    ui.set_vertical_split_camera_percent(vertical.split_camera_percent as f32);
+}
+
+fn vertical_settings_from_ui(ui: &AppWindow) -> VerticalSettings {
+    VerticalSettings {
+        enabled: ui.get_vertical_enabled(),
+        smoothness: ui.get_vertical_smoothness().round().clamp(0.0, 100.0) as u32,
+        deadzone_percent: ui.get_vertical_deadzone().round().clamp(0.0, 50.0) as u32,
+        zoom_percent: ui.get_vertical_zoom().round().clamp(100.0, 250.0) as u32,
+        pip_style: vertical_pip_style_from_index(ui.get_vertical_pip_style()),
+        split_camera_percent: ui
+            .get_vertical_split_camera_percent()
+            .round()
+            .clamp(25.0, 65.0) as u32,
+    }
+    .sanitized()
+}
+
 fn should_allow_bg_removal_preview(
     video_source: i32,
     overlay_enabled: bool,
@@ -5683,6 +6009,7 @@ fn settings_from_ui(
         block_notifications_on_record: ui.get_block_notifications_on_record(),
         visible_desktop_icons: selected_visible_icons(&desktop_icons.borrow()),
         desktop_icons_view: desktop_icons_view_from_index(ui.get_desktop_icons_view_mode()),
+        vertical: vertical_settings_from_ui(ui),
     })
 }
 
@@ -6216,5 +6543,58 @@ mod tests {
             ..minimized
         };
         assert_eq!(window_details(&no_app), "1920×1080 · minimizada");
+    }
+
+    #[test]
+    fn vertical_pip_style_index_roundtrips_and_clamps_unknown_indices() {
+        for style in [
+            VerticalPipStyle::Floating,
+            VerticalPipStyle::SplitScreenTop,
+            VerticalPipStyle::SplitCameraTop,
+        ] {
+            assert_eq!(
+                vertical_pip_style_from_index(vertical_pip_style_index(style)),
+                style
+            );
+        }
+        assert_eq!(
+            vertical_pip_style_from_index(-1),
+            VerticalPipStyle::Floating
+        );
+        assert_eq!(
+            vertical_pip_style_from_index(99),
+            VerticalPipStyle::Floating
+        );
+    }
+
+    #[test]
+    fn pip_max_size_keeps_full_resolution_in_vertical_split_mode() {
+        let overlay = CameraOverlay {
+            enabled: true,
+            size_percent: 22,
+            ..CameraOverlay::default()
+        };
+        let horizontal = VerticalSettings::default();
+        assert_eq!(
+            pip_max_size_for_overlay(&overlay, &horizontal),
+            Some(PIP_MATTE_MAX_SIZE)
+        );
+
+        let vertical_floating = VerticalSettings {
+            enabled: true,
+            pip_style: VerticalPipStyle::Floating,
+            ..VerticalSettings::default()
+        };
+        assert_eq!(
+            pip_max_size_for_overlay(&overlay, &vertical_floating),
+            Some(PIP_MATTE_MAX_SIZE)
+        );
+
+        let vertical_split = VerticalSettings {
+            enabled: true,
+            pip_style: VerticalPipStyle::SplitScreenTop,
+            ..VerticalSettings::default()
+        };
+        assert_eq!(pip_max_size_for_overlay(&overlay, &vertical_split), None);
     }
 }

@@ -36,7 +36,7 @@ use windows_capture::window::Window;
 
 use super::{
     CaptureTarget, DisplayId, DisplayInfo, Frame, FrameSink, ScreenCapturer, WindowCaptureStatus,
-    WindowId, WindowInfo, resample_bgra,
+    WindowId, WindowInfo, normalize_point_in_rect, resample_bgra,
 };
 
 /// Número máximo de últimos quadros de janela mantidos em memória (LRU).
@@ -123,13 +123,15 @@ fn status_from_u8(value: u8) -> WindowCaptureStatus {
 mod win32 {
     use std::ffi::c_void;
 
+    use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongW, GetWindowPlacement, GetWindowThreadProcessId, IsIconic,
-        IsWindow, IsWindowVisible, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_EX_TOOLWINDOW,
+        GWL_EXSTYLE, GetCursorPos, GetWindowLongW, GetWindowPlacement, GetWindowRect,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, WINDOWPLACEMENT,
+        WPF_RESTORETOMAXIMIZED, WS_EX_TOOLWINDOW,
     };
 
     use super::{WindowState, classify_window_state};
@@ -144,7 +146,69 @@ mod win32 {
         ) -> i32;
     }
 
+    const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
     const DWMWA_CLOAKED: u32 = 14;
+
+    pub fn cursor_pos() -> Option<(i32, i32)> {
+        let mut pt = POINT { x: 0, y: 0 };
+        // SAFETY: `&mut pt` é uma struct POD válida na pilha.
+        if unsafe { GetCursorPos(&mut pt) } != 0 {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+
+    pub fn monitor_rect(hmonitor: *mut c_void) -> Option<(i32, i32, i32, i32)> {
+        if hmonitor.is_null() {
+            return None;
+        }
+        let mut info: MONITORINFO = unsafe {
+            // SAFETY: `MONITORINFO` é uma struct C POD de inteiros e `RECT`.
+            std::mem::zeroed()
+        };
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        // SAFETY: `hmonitor` é não-nulo e `info.cbSize` foi inicializado.
+        if unsafe { GetMonitorInfoW(hmonitor, &mut info) } != 0 {
+            let r = info.rcMonitor;
+            Some((r.left, r.top, r.right, r.bottom))
+        } else {
+            None
+        }
+    }
+
+    /// Retângulo visível da janela sem as sombras invisíveis do DWM (fallback
+    /// para `GetWindowRect` se a composição DWM não responder).
+    pub fn window_visible_rect(hwnd: *mut c_void) -> Option<(i32, i32, i32, i32)> {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: `hwnd` é consultado em modo somente leitura e `rect` é POD na pilha.
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut rect as *mut RECT).cast::<c_void>(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+        };
+        if hr >= 0 && rect.right > rect.left && rect.bottom > rect.top {
+            return Some((rect.left, rect.top, rect.right, rect.bottom));
+        }
+
+        // SAFETY: `hwnd` é consultado em modo somente leitura e `rect` é POD na pilha.
+        if unsafe { GetWindowRect(hwnd, &mut rect) } != 0
+            && rect.right > rect.left
+            && rect.bottom > rect.top
+        {
+            Some((rect.left, rect.top, rect.right, rect.bottom))
+        } else {
+            None
+        }
+    }
 
     pub fn exists(hwnd: *mut c_void) -> bool {
         // SAFETY: `IsWindow` aceita qualquer ponteiro HWND e apenas consulta
@@ -1098,6 +1162,49 @@ enum ActiveSession {
         pacer: Pacer,
     },
     Window(WindowSession),
+}
+
+/// Rastreador leve da posição normalizada do cursor dentro de um monitor ou
+/// janela capturada no Windows.
+#[derive(Default)]
+pub(super) struct WindowsCursorTracker {
+    cached_monitor: Option<(DisplayId, usize)>,
+}
+
+impl WindowsCursorTracker {
+    pub(super) fn cursor_position(&mut self, target: CaptureTarget) -> Option<(f32, f32)> {
+        let (px, py) = win32::cursor_pos()?;
+
+        match target {
+            CaptureTarget::Display(display_id) => {
+                let rect = self.resolve_monitor_rect(display_id)?;
+                normalize_point_in_rect(px, py, rect.0, rect.1, rect.2, rect.3)
+            }
+            CaptureTarget::Window(window_id) => {
+                let hwnd = window_id.0 as usize as *mut c_void;
+                if win32::window_state(hwnd) != WindowState::Visible {
+                    return None;
+                }
+                let rect = win32::window_visible_rect(hwnd)?;
+                normalize_point_in_rect(px, py, rect.0, rect.1, rect.2, rect.3)
+            }
+        }
+    }
+
+    fn resolve_monitor_rect(&mut self, display_id: DisplayId) -> Option<(i32, i32, i32, i32)> {
+        if let Some((cached_id, hmon)) = self.cached_monitor
+            && cached_id == display_id
+            && let Some(rect) = win32::monitor_rect(hmon as *mut c_void)
+        {
+            return Some(rect);
+        }
+
+        let monitors = Monitor::enumerate().ok()?;
+        let monitor = monitors.into_iter().nth(display_id.0 as usize)?;
+        let hmon = monitor.as_raw_hmonitor() as usize;
+        self.cached_monitor = Some((display_id, hmon));
+        win32::monitor_rect(hmon as *mut c_void)
+    }
 }
 
 pub struct WindowsCapturer {

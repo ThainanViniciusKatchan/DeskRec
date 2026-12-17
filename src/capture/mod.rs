@@ -339,6 +339,58 @@ pub fn resample_bgra(src_w: u32, src_h: u32, src: &[u8], dst_w: u32, dst_h: u32,
     resample_bgra_with_x_map(src_w, src_h, src, dst_w, dst_h, dst, &x_map);
 }
 
+/// Normaliza um ponto `(px, py)` para `(0.0..=1.0, 0.0..=1.0)` dentro do
+/// retângulo `[left..right, top..bottom]`. Retorna `None` quando o ponto está
+/// fora da área ou o retângulo é degenerado.
+pub(crate) fn normalize_point_in_rect(
+    px: i32,
+    py: i32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> Option<(f32, f32)> {
+    let width = i64::from(right) - i64::from(left);
+    let height = i64::from(bottom) - i64::from(top);
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    if px < left || px >= right || py < top || py >= bottom {
+        return None;
+    }
+    let nx = ((i64::from(px) - i64::from(left)) as f64 / width as f64) as f32;
+    let ny = ((i64::from(py) - i64::from(top)) as f64 / height as f64) as f32;
+    Some((nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0)))
+}
+
+/// Consulta a posição normalizada (`0.0..=1.0`) do cursor dentro do alvo
+/// capturado (monitor ou janela), mantendo cache leve do handle do monitor.
+#[derive(Default)]
+pub struct TargetCursorTracker {
+    #[cfg(windows)]
+    inner: windows::WindowsCursorTracker,
+}
+
+impl TargetCursorTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Retorna `Some((nx, ny))` se o cursor estiver dentro do monitor/janela
+    /// visível, ou `None` quando estiver fora ou indisponível.
+    pub fn cursor_position(&mut self, target: CaptureTarget) -> Option<(f32, f32)> {
+        #[cfg(windows)]
+        {
+            self.inner.cursor_position(target)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = target;
+            None
+        }
+    }
+}
+
 /// Backend nativo da plataforma atual.
 pub fn create() -> Result<Box<dyn ScreenCapturer>> {
     #[cfg(windows)]
@@ -475,5 +527,24 @@ mod tests {
             }
             assert_eq!(dst, expected, "geometria {dst_w}x{dst_h}");
         }
+    }
+
+    #[test]
+    fn normalize_point_in_rect_handles_negative_origins_and_outside_points() {
+        assert_eq!(
+            normalize_point_in_rect(960, 540, 0, 0, 1920, 1080),
+            Some((0.5, 0.5))
+        );
+        // Monitor secundário à esquerda (coordenadas negativas no Windows).
+        assert_eq!(
+            normalize_point_in_rect(-960, 270, -1920, 0, 0, 1080),
+            Some((0.5, 0.25))
+        );
+        // Fora das bordas (inclui right/bottom exclusivos).
+        assert_eq!(normalize_point_in_rect(-1, 100, 0, 0, 1920, 1080), None);
+        assert_eq!(normalize_point_in_rect(1920, 100, 0, 0, 1920, 1080), None);
+        assert_eq!(normalize_point_in_rect(100, 1080, 0, 0, 1920, 1080), None);
+        // Retângulo vazio/inválido.
+        assert_eq!(normalize_point_in_rect(10, 10, 20, 0, 20, 100), None);
     }
 }

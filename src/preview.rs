@@ -259,9 +259,14 @@ impl FrameSink for PreviewTap {
     }
 }
 
-/// Encaixa a fonte em `MAX_WIDTH`×`MAX_HEIGHT` mantendo a proporção, sem ampliar.
+/// Encaixa a fonte em `MAX_WIDTH`×`MAX_HEIGHT` (ou `MAX_HEIGHT`×`MAX_WIDTH`
+/// para vídeos verticais) mantendo a proporção, sem ampliar.
 pub fn fit(width: u32, height: u32) -> (u32, u32) {
-    fit_within(width, height, MAX_WIDTH, MAX_HEIGHT)
+    if height > width {
+        fit_within(width, height, MAX_HEIGHT, MAX_WIDTH)
+    } else {
+        fit_within(width, height, MAX_WIDTH, MAX_HEIGHT)
+    }
 }
 
 fn fit_within(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -383,7 +388,9 @@ mod tests {
         assert_eq!(fit(1920, 1080), (480, 270));
         assert_eq!(fit(1280, 720), (480, 270));
         assert_eq!(fit(1024, 768), (360, 270));
+        assert_eq!(fit(1080, 1920), (270, 480), "vídeo vertical mantém nitidez");
         assert_eq!(fit(320, 240), (320, 240), "fonte pequena não é ampliada");
+        assert_eq!(fit(180, 320), (180, 320), "vertical pequena não é ampliada");
         assert_eq!(fit(0, 240), (0, 0));
     }
 
