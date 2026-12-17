@@ -202,15 +202,14 @@ pub fn run() -> Result<()> {
     // Controle dos ícones da área de trabalho: só oculta durante a gravação
     // (mantendo visíveis as exceções escolhidas) e restaura ao parar.
     let desktop_icons = Arc::new(DesktopIcons::spawn(Duration::from_millis(500)));
-    let mut backend = "indisponível".to_string();
-    let mut status = "Backend de captura indisponível nesta plataforma.".to_string();
+    let mut status = "Captura indisponível nesta plataforma.".to_string();
 
     if let Some(capturer) = capturer.as_mut() {
-        backend = capturer.backend_name().to_string();
+        log::info!("backend de captura: {}", capturer.backend_name());
 
         match capturer.displays() {
             Ok(list) if !list.is_empty() => {
-                status = format!("Pronto. {} monitor(es) detectado(s).", list.len());
+                status = "Pronto para gravar.".to_string();
                 displays = list;
             }
             Ok(_) => status = "Nenhum monitor detectado.".to_string(),
@@ -253,7 +252,6 @@ pub fn run() -> Result<()> {
     bg_preview.set_recording(false);
     bg_preview.set_mode(bg_removal_mode_index(active_layout.background_removal.mode));
     ui.set_layout_name(active_layout.name.clone().into());
-    ui.set_backend_text(backend.into());
     ui.set_status_text(status.into());
     ui.set_output_dir(settings.output_dir.to_string_lossy().to_string().into());
     ui.set_hide_desktop_icons_on_record(settings.hide_desktop_icons_on_record);
@@ -817,8 +815,6 @@ pub fn run() -> Result<()> {
             let live_recording = LiveRecording {
                 sink: live_sink,
                 target: target.clone(),
-                out_width,
-                out_height,
                 vertical_enabled: vertical_cfg.enabled,
                 fps,
                 camera: shared_camera,
@@ -903,18 +899,9 @@ pub fn run() -> Result<()> {
                 join: Some(join),
                 fps,
             });
-            let format_tag = if vertical_cfg.enabled { " (9:16)" } else { "" };
             let vertical_note = if vertical_cfg.enabled { " · 9:16" } else { "" };
             ui.set_preview_active(!matches!(target, RecordingTarget::Camera { .. }));
-            ui.set_preview_label(
-                format!(
-                    "{} · {}×{}{format_tag} · {fps} fps",
-                    target.label(),
-                    out_width,
-                    out_height
-                )
-                .into(),
-            );
+            ui.set_preview_label(format!("{}{vertical_note}", target.label()).into());
 
             // Áudio aguarda a âncora definida pelo `capture_loop` após abrir a
             // fonte e preparar o ambiente, alinhando `t = 0` com o vídeo.
@@ -1025,13 +1012,8 @@ pub fn run() -> Result<()> {
             }
             ui.set_status_text(
                 format!(
-                    "Gravando · {} · {}×{}{vertical_note} · {fps} fps · {} · {}{overlay_note}{floating_note} · {}",
+                    "Gravando {}{vertical_note}{overlay_note}{floating_note}",
                     target.label(),
-                    out_width,
-                    out_height,
-                    container.label(),
-                    codec.label(),
-                    path.display()
                 )
                 .into(),
             );
@@ -1358,6 +1340,8 @@ pub fn run() -> Result<()> {
 
     ui.on_audio_source_changed({
         let weak = ui.as_weak();
+        let weak_tray = tray.as_weak();
+        let weak_floating = floating.as_weak();
         let audio = AudioDevices {
             mic: mic_devices.clone(),
             system: system_devices.clone(),
@@ -1380,6 +1364,11 @@ pub fn run() -> Result<()> {
             store_active(
                 &ui, &layouts, &active, &displays, &windows, &cameras, &audio,
             );
+            if let (Some(tray), Some(floating)) = (weak_tray.upgrade(), weak_floating.upgrade()) {
+                sync_layouts(&ui, &tray, &floating, &layouts.borrow(), active.get());
+            } else {
+                ui.set_layouts(layout_model(&layouts.borrow()));
+            }
             persist(&ui, &layouts, active.get(), &desktop_icon_entries);
         }
     });
@@ -3145,15 +3134,9 @@ fn hide_main_window(
 
 fn bg_stats_text(ui: &AppWindow, stats: &MatteStats) -> String {
     if !ui.get_bg_removal_enabled() {
-        return "MediaPipe Selfie Segmentation".to_string();
+        return String::new();
     }
-    if ui.get_video_source() != 2 && !ui.get_overlay_enabled() {
-        return "Ative uma webcam (fonte ou sobreposição)".to_string();
-    }
-    if stats.unavailable.is_some() || stats.active {
-        return stats.summary();
-    }
-    "Aguardando quadros da câmera…".to_string()
+    stats.unavailable.clone().unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -3967,8 +3950,6 @@ impl SharedCamera {
 struct LiveRecording {
     sink: RecordingSink,
     target: RecordingTarget,
-    out_width: u32,
-    out_height: u32,
     vertical_enabled: bool,
     /// Cadência da captura; o fps do arquivo é o do início.
     fps: u32,
@@ -3978,21 +3959,9 @@ struct LiveRecording {
 impl LiveRecording {
     fn label(&self) -> String {
         if self.vertical_enabled {
-            format!(
-                "{} · {}×{} (9:16) · {} fps",
-                self.target.label(),
-                self.out_width,
-                self.out_height,
-                self.fps
-            )
+            format!("{} · 9:16", self.target.label())
         } else {
-            format!(
-                "{} · {}×{} · {} fps",
-                self.target.label(),
-                self.target.width(),
-                self.target.height(),
-                self.fps
-            )
+            self.target.label().to_string()
         }
     }
 
@@ -5304,21 +5273,17 @@ fn preview_request(
     };
 
     if vertical.enabled {
-        label.push_str(&format!(
-            " · 9:16 ({}×{})",
-            vertical::VERTICAL_WIDTH,
-            vertical::VERTICAL_HEIGHT
-        ));
+        label.push_str(" · 9:16");
     }
 
     if vertical.uses_split_image() && matches!(source, PreviewSource::Screen(_)) {
         if split_image_slot.has_image()
             && let Some(name) = split_image_display_name(vertical.split_image.as_deref())
         {
-            label.push_str(&format!(" · imagem: {name}"));
+            label.push_str(&format!(" · Imagem: {name}"));
         }
-    } else if let Some((camera, _)) = &overlay {
-        label.push_str(&format!(" · câmera: {}", camera.name));
+    } else if overlay.is_some() {
+        label.push_str(" · Câmera");
     }
 
     Some(PreviewRequest {
@@ -5341,15 +5306,15 @@ fn preview_source(
         1 => {
             let window = windows.get(ui.get_selected_window().max(0) as usize)?;
             let label = if window.app.is_empty() {
-                format!("Janela — {}", window.title)
+                window.title.clone()
             } else {
-                format!("Janela — {} · {}", window.title, window.app)
+                format!("{} · {}", window.title, window.app)
             };
 
             Some((
                 format!("window:{}", window.id.0),
                 PreviewSource::Screen(CaptureTarget::Window(window.id)),
-                format!("{label} · {}×{}", window.width, window.height),
+                label,
             ))
         }
         2 => {
@@ -5357,20 +5322,22 @@ fn preview_source(
             Some((
                 format!("camera:{}", camera.name),
                 PreviewSource::Camera(camera.clone()),
-                format!("Câmera — {} · {}", camera.name, camera.details()),
+                format!("Câmera · {}", camera.name),
             ))
         }
         _ => {
-            let display = displays.get(ui.get_selected_monitor().max(0) as usize)?;
-            let mut label = format!("Monitor — {}", display.name);
-            if display.primary {
-                label.push_str(" (principal)");
-            }
+            let idx = ui.get_selected_monitor().max(0) as usize;
+            let display = displays.get(idx)?;
+            let label = if display.primary {
+                format!("Monitor {} (principal)", idx + 1)
+            } else {
+                format!("Monitor {} · {}", idx + 1, display.name)
+            };
 
             Some((
                 format!("display:{}", display.id.0),
                 PreviewSource::Screen(CaptureTarget::Display(display.id)),
-                format!("{label} · {}×{}", display.width, display.height),
+                label,
             ))
         }
     }
@@ -5707,12 +5674,7 @@ fn pick_device(devices: &[AudioDevice], name: Option<&str>) -> i32 {
 fn device_names(devices: &[AudioDevice]) -> ModelRc<slint::SharedString> {
     let names = devices
         .iter()
-        .map(|device| {
-            slint::SharedString::from(format!(
-                "{} · {} Hz · {} ch",
-                device.name, device.sample_rate, device.channels
-            ))
-        })
+        .map(|device| slint::SharedString::from(device.name.clone()))
         .collect::<Vec<_>>();
 
     ModelRc::new(VecModel::from(names))
@@ -5867,8 +5829,8 @@ fn apply_loaded_split_image(
     path: &Path,
     image: StaticImage,
 ) {
-    let name = split_image_display_name(Some(path))
-        .unwrap_or_else(|| path.to_string_lossy().to_string());
+    let name =
+        split_image_display_name(Some(path)).unwrap_or_else(|| path.to_string_lossy().to_string());
     let info = format!(
         "{}×{} · substitui a câmera no modo dividido",
         image.original_width, image.original_height
@@ -5888,11 +5850,7 @@ fn apply_loaded_split_image(
     ui.set_vertical_split_image_preview(preview);
 }
 
-fn load_and_apply_split_image(
-    ui: &AppWindow,
-    slot: &Arc<SplitImageSlot>,
-    path: Option<&Path>,
-) {
+fn load_and_apply_split_image(ui: &AppWindow, slot: &Arc<SplitImageSlot>, path: Option<&Path>) {
     let Some(path) = path.filter(|p| !p.as_os_str().is_empty()) else {
         clear_split_image_ui(ui, slot);
         return;
@@ -6348,14 +6306,9 @@ fn monitor_model(displays: &[DisplayInfo]) -> ModelRc<MonitorItem> {
                 name.push_str(" (principal)");
             }
 
-            let details = match display.refresh_hz {
-                Some(hz) => format!("{}×{} · {hz} Hz", display.width, display.height),
-                None => format!("{}×{}", display.width, display.height),
-            };
-
             MonitorItem {
                 name: name.into(),
-                details: details.into(),
+                details: format!("{}×{}", display.width, display.height).into(),
             }
         })
         .collect::<Vec<_>>();
@@ -6364,14 +6317,14 @@ fn monitor_model(displays: &[DisplayInfo]) -> ModelRc<MonitorItem> {
 }
 
 fn window_details(window: &WindowInfo) -> String {
-    let mut details = format!("{}×{}", window.width, window.height);
+    let mut parts: Vec<&str> = Vec::new();
     if !window.app.is_empty() {
-        details.push_str(&format!(" · {}", window.app));
+        parts.push(window.app.as_str());
     }
     if window.minimized {
-        details.push_str(" · minimizada");
+        parts.push("minimizada");
     }
-    details
+    parts.join(" · ")
 }
 
 fn window_model(windows: &[WindowInfo]) -> ModelRc<MonitorItem> {
@@ -6391,7 +6344,7 @@ fn camera_model(cameras: &[CameraInfo]) -> ModelRc<MonitorItem> {
         .iter()
         .map(|camera| MonitorItem {
             name: camera.name.clone().into(),
-            details: camera.details().into(),
+            details: format!("{}×{}", camera.width, camera.height).into(),
         })
         .collect::<Vec<_>>();
 
@@ -6786,22 +6739,25 @@ mod tests {
             height: 1080,
             minimized: false,
         };
-        assert_eq!(window_details(&active), "1920×1080 · code.exe");
+        assert_eq!(window_details(&active), "code.exe");
 
         let minimized = WindowInfo {
             minimized: true,
             ..active
         };
-        assert_eq!(
-            window_details(&minimized),
-            "1920×1080 · code.exe · minimizada"
-        );
+        assert_eq!(window_details(&minimized), "code.exe · minimizada");
 
         let no_app = WindowInfo {
             app: String::new(),
             ..minimized
         };
-        assert_eq!(window_details(&no_app), "1920×1080 · minimizada");
+        assert_eq!(window_details(&no_app), "minimizada");
+
+        let plain = WindowInfo {
+            minimized: false,
+            ..no_app
+        };
+        assert_eq!(window_details(&plain), "");
     }
 
     #[test]

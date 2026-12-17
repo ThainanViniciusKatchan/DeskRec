@@ -767,13 +767,24 @@ fn vertical_camera_main_tracks_face_in_1080x1920_video() {
     drop(cam_main);
     drop(vsink);
 
-    let summary = handle.finish().expect("pipeline vertical câmera não finalizou");
+    let summary = handle
+        .finish()
+        .expect("pipeline vertical câmera não finalizou");
     assert!(summary.encoder.bytes > 0);
 
     let probe = ffprobe_video(&output);
-    assert!(probe.contains("codec_name=h264"), "codec inválido:\n{probe}");
-    assert!(probe.contains("width=1080"), "largura esperada 1080:\n{probe}");
-    assert!(probe.contains("height=1920"), "altura esperada 1920:\n{probe}");
+    assert!(
+        probe.contains("codec_name=h264"),
+        "codec inválido:\n{probe}"
+    );
+    assert!(
+        probe.contains("width=1080"),
+        "largura esperada 1080:\n{probe}"
+    );
+    assert!(
+        probe.contains("height=1920"),
+        "altura esperada 1920:\n{probe}"
+    );
 
     let duration = ffprobe_duration(&output);
     assert!(
@@ -887,9 +898,18 @@ fn vertical_split_with_static_image_produces_valid_1080x1920_video() {
     assert!(summary.encoder.bytes > 0);
 
     let probe = ffprobe_video(&output);
-    assert!(probe.contains("codec_name=h264"), "codec inválido:\n{probe}");
-    assert!(probe.contains("width=1080"), "largura esperada 1080:\n{probe}");
-    assert!(probe.contains("height=1920"), "altura esperada 1920:\n{probe}");
+    assert!(
+        probe.contains("codec_name=h264"),
+        "codec inválido:\n{probe}"
+    );
+    assert!(
+        probe.contains("width=1080"),
+        "largura esperada 1080:\n{probe}"
+    );
+    assert!(
+        probe.contains("height=1920"),
+        "altura esperada 1920:\n{probe}"
+    );
 
     let duration = ffprobe_duration(&output);
     assert!(

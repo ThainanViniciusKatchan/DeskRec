@@ -379,51 +379,41 @@ impl RecordingLayout {
         self
     }
 
-    /// Resumo curto mostrado na lista de layouts.
+    /// Resumo curto e legível mostrado na lista de layouts.
     pub fn details(&self) -> String {
-        let source = match self.source {
-            CaptureSource::Screen => self
-                .monitor
-                .clone()
-                .map(|name| format!("Tela — {name}"))
-                .unwrap_or_else(|| "Tela toda".to_string()),
+        let mut parts: Vec<String> = Vec::new();
+        parts.push(match self.source {
+            CaptureSource::Screen => "Tela toda".to_string(),
             CaptureSource::Window => self
                 .window
-                .clone()
-                .map(|title| format!("Janela — {title}"))
+                .as_deref()
+                .filter(|title| !title.trim().is_empty())
+                .map(|title| format!("Janela · {title}"))
                 .unwrap_or_else(|| "Janela".to_string()),
-            CaptureSource::Camera => self
-                .camera
-                .clone()
-                .map(|name| format!("Câmera — {name}"))
-                .unwrap_or_else(|| "Câmera".to_string()),
-        };
-
-        let mut details = format!(
-            "{source} · {} fps · {} · {}",
-            self.fps,
-            self.container.label(),
-            self.codec.label()
-        );
+            CaptureSource::Camera => "Câmera".to_string(),
+        });
 
         if self.overlay.enabled && self.source != CaptureSource::Camera {
-            details.push_str(" · câmera sobreposta");
+            parts.push("Câmera".to_string());
         }
 
         if self.background_removal.enabled
             && (self.source == CaptureSource::Camera || self.overlay.enabled)
         {
-            details.push_str(match self.background_removal.mode {
-                BackgroundRemovalMode::Remove => " · sem fundo",
-                BackgroundRemovalMode::Blur => " · fundo desfocado",
+            parts.push(match self.background_removal.mode {
+                BackgroundRemovalMode::Remove => "Sem fundo".to_string(),
+                BackgroundRemovalMode::Blur => "Fundo desfocado".to_string(),
             });
         }
 
-        if self.audio_source.is_enabled() {
-            details.push_str(&format!(" · audio: {}", self.audio_source.label()));
+        match self.audio_source {
+            AudioSource::Off => {}
+            AudioSource::Microphone => parts.push("Microfone".to_string()),
+            AudioSource::System => parts.push("Som do PC".to_string()),
+            AudioSource::Both => parts.push("Mic + PC".to_string()),
         }
 
-        details
+        parts.join(" · ")
     }
 }
 
@@ -938,5 +928,38 @@ mod tests {
         assert_eq!(clamped_low.split_camera_percent, 25);
         assert!(!clamped_low.is_split());
         assert!(!clamped_low.uses_split_image());
+    }
+
+    #[test]
+    fn layout_details_uses_human_readable_summary() {
+        let screen_only = RecordingLayout::default();
+        assert_eq!(screen_only.details(), "Tela toda");
+
+        let full = RecordingLayout {
+            source: CaptureSource::Screen,
+            overlay: CameraOverlay {
+                enabled: true,
+                ..CameraOverlay::default()
+            },
+            background_removal: BackgroundRemoval {
+                enabled: true,
+                mode: BackgroundRemovalMode::Blur,
+                ..BackgroundRemoval::default()
+            },
+            audio_source: AudioSource::Both,
+            ..RecordingLayout::default()
+        };
+        assert_eq!(
+            full.details(),
+            "Tela toda · Câmera · Fundo desfocado · Mic + PC"
+        );
+
+        let window = RecordingLayout {
+            source: CaptureSource::Window,
+            window: Some("Apresentação".to_string()),
+            audio_source: AudioSource::Microphone,
+            ..RecordingLayout::default()
+        };
+        assert_eq!(window.details(), "Janela · Apresentação · Microfone");
     }
 }

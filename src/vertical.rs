@@ -78,7 +78,10 @@ impl StaticImage {
             .with_context(|| format!("não foi possível abrir {}", path.display()))?
             .with_guessed_format()
             .with_context(|| {
-                format!("não foi possível identificar o formato de {}", path.display())
+                format!(
+                    "não foi possível identificar o formato de {}",
+                    path.display()
+                )
             })?;
         let mut decoder = reader
             .into_decoder()
@@ -376,8 +379,7 @@ impl FollowCamera {
         settings: &VerticalSettings,
         dt_secs: f32,
     ) -> CropRectF {
-        let (crop_w, crop_h) =
-            crop_dimensions(src_w, src_h, dst_w, dst_h, settings.zoom_percent);
+        let (crop_w, crop_h) = crop_dimensions(src_w, src_h, dst_w, dst_h, settings.zoom_percent);
         if crop_w <= 0.0 || crop_h <= 0.0 {
             return CropRectF {
                 x: 0.0,
@@ -1058,8 +1060,7 @@ impl VerticalSink {
             vertical.pip_style,
             VerticalPipStyle::SplitScreenTop | VerticalPipStyle::SplitCameraTop
         );
-        let use_split_image =
-            is_split_style && vertical.split_source == VerticalSplitSource::Image;
+        let use_split_image = is_split_style && vertical.split_source == VerticalSplitSource::Image;
         let (image_gen, split_image) = if use_split_image {
             self.split_image_slot.snapshot()
         } else {
@@ -1155,7 +1156,8 @@ impl VerticalSink {
                         && cam.width > 0
                         && cam.height > 0
                     {
-                        let cam_crop = center_cover_crop(cam.width, cam.height, self.out_w, panel_h);
+                        let cam_crop =
+                            center_cover_crop(cam.width, cam.height, self.out_w, panel_h);
                         crop_scale_bilinear_bgra_with_scratch(
                             cam.width,
                             cam.height,
@@ -1221,11 +1223,7 @@ impl VerticalSink {
                 if !use_split_image
                     && let Some(cam) = camera_frame.as_ref()
                     && let Some(rect) = OverlayRect::calculate(
-                        self.out_w,
-                        self.out_h,
-                        cam.width,
-                        cam.height,
-                        &overlay,
+                        self.out_w, self.out_h, cam.width, cam.height, &overlay,
                     )
                 {
                     let radius = corner_radius(
@@ -1235,13 +1233,7 @@ impl VerticalSink {
                         overlay.roundness_percent,
                     );
                     blit_bgra_rounded(
-                        cam.width,
-                        cam.height,
-                        &cam.data,
-                        self.out_w,
-                        self.out_h,
-                        &mut out,
-                        rect,
+                        cam.width, cam.height, &cam.data, self.out_w, self.out_h, &mut out, rect,
                         radius,
                     );
                 }
@@ -1478,8 +1470,24 @@ mod tests {
         // 30 fps por 0.5s (15 passos de 1/30s) vs 60 fps por 0.5s (30 passos de 1/60s).
         let mut cam_30 = FollowCamera::new();
         let mut cam_60 = FollowCamera::new();
-        let _ = cam_30.step_with_dt(1920, 1080, 1080, 1920, Some((0.1, 0.2)), &settings, 1.0 / 30.0);
-        let _ = cam_60.step_with_dt(1920, 1080, 1080, 1920, Some((0.1, 0.2)), &settings, 1.0 / 60.0);
+        let _ = cam_30.step_with_dt(
+            1920,
+            1080,
+            1080,
+            1920,
+            Some((0.1, 0.2)),
+            &settings,
+            1.0 / 30.0,
+        );
+        let _ = cam_60.step_with_dt(
+            1920,
+            1080,
+            1080,
+            1920,
+            Some((0.1, 0.2)),
+            &settings,
+            1.0 / 60.0,
+        );
 
         let mut last_30 = CropRectF {
             x: 0.0,
@@ -1559,7 +1567,11 @@ mod tests {
             &mut dst,
         );
         for px in dst.as_chunks::<4>().0 {
-            assert_eq!(px, &[0, 0, 255, 255], "recorte da metade direita deve ser vermelho");
+            assert_eq!(
+                px,
+                &[0, 0, 255, 255],
+                "recorte da metade direita deve ser vermelho"
+            );
         }
     }
 
@@ -1796,10 +1808,8 @@ mod tests {
 
     #[test]
     fn static_image_loads_png_with_alpha_and_rejects_missing_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "deskrec-split-image-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("deskrec-split-image-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let png_path = dir.join("sample.png");
 
@@ -1898,9 +1908,21 @@ mod tests {
             let top = (20 * 90 + 45) * 4;
             let bot_center = (140 * 90 + 45) * 4;
             let bot_edge = (140 * 90 + 2) * 4;
-            assert_eq!(&f.data[top..top + 4], &[255, 0, 0, 255], "topo deve ser a tela azul");
-            assert_eq!(&f.data[bot_center..bot_center + 4], &[255, 0, 255, 255], "centro inferior deve ser a imagem");
-            assert_eq!(&f.data[bot_edge..bot_edge + 4], &[255, 0, 255, 255], "Cover deve preencher até as bordas");
+            assert_eq!(
+                &f.data[top..top + 4],
+                &[255, 0, 0, 255],
+                "topo deve ser a tela azul"
+            );
+            assert_eq!(
+                &f.data[bot_center..bot_center + 4],
+                &[255, 0, 255, 255],
+                "centro inferior deve ser a imagem"
+            );
+            assert_eq!(
+                &f.data[bot_edge..bot_edge + 4],
+                &[255, 0, 255, 255],
+                "Cover deve preencher até as bordas"
+            );
         }
 
         // 2. Ajuste Contain: imagem vertical centralizada com faixas escuras nas laterais.
@@ -1911,8 +1933,16 @@ mod tests {
             let f = &frames[1];
             let bot_center = (140 * 90 + 45) * 4;
             let bot_edge = (140 * 90 + 2) * 4;
-            assert_eq!(&f.data[bot_center..bot_center + 4], &[255, 0, 255, 255], "centro inferior deve mostrar a imagem");
-            assert_eq!(&f.data[bot_edge..bot_edge + 4], &EMPTY_BG_BGRA, "Contain deve preservar bordas escuras nas laterais");
+            assert_eq!(
+                &f.data[bot_center..bot_center + 4],
+                &[255, 0, 255, 255],
+                "centro inferior deve mostrar a imagem"
+            );
+            assert_eq!(
+                &f.data[bot_edge..bot_edge + 4],
+                &EMPTY_BG_BGRA,
+                "Contain deve preservar bordas escuras nas laterais"
+            );
         }
 
         // 3. SplitCameraTop (Imagem em cima) com overlay.enabled = true: imagem substitui câmera verde.
@@ -1928,8 +1958,16 @@ mod tests {
             let f = &frames[2];
             let top = (15 * 90 + 45) * 4;
             let bottom = (140 * 90 + 45) * 4;
-            assert_eq!(&f.data[top..top + 4], &[255, 0, 255, 255], "topo deve ser a imagem, não a câmera");
-            assert_eq!(&f.data[bottom..bottom + 4], &[255, 0, 0, 255], "parte inferior deve ser a tela");
+            assert_eq!(
+                &f.data[top..top + 4],
+                &[255, 0, 255, 255],
+                "topo deve ser a imagem, não a câmera"
+            );
+            assert_eq!(
+                &f.data[bottom..bottom + 4],
+                &[255, 0, 0, 255],
+                "parte inferior deve ser a tela"
+            );
         }
 
         // 4. Sem imagem carregada + split_source = Image + overlay.enabled = true:
@@ -1941,8 +1979,16 @@ mod tests {
             let f = &frames[3];
             let top_right = (5 * 90 + 85) * 4;
             let bottom = (140 * 90 + 45) * 4;
-            assert_eq!(&f.data[top_right..top_right + 4], &[255, 0, 0, 255], "câmera PiP não deve vazar sem imagem");
-            assert_eq!(&f.data[bottom..bottom + 4], &[255, 0, 0, 255], "sem imagem deve usar 100% da tela");
+            assert_eq!(
+                &f.data[top_right..top_right + 4],
+                &[255, 0, 0, 255],
+                "câmera PiP não deve vazar sem imagem"
+            );
+            assert_eq!(
+                &f.data[bottom..bottom + 4],
+                &[255, 0, 0, 255],
+                "sem imagem deve usar 100% da tela"
+            );
         }
 
         // 5. Voltando para split_source = Camera: câmera verde aparece novamente no topo.
@@ -1952,7 +1998,11 @@ mod tests {
             let frames = collector.frames.lock().expect("frames");
             let f = &frames[4];
             let top = (15 * 90 + 45) * 4;
-            assert_eq!(&f.data[top..top + 4], &[0, 255, 0, 255], "ao voltar para Câmera, a webcam deve reaparecer");
+            assert_eq!(
+                &f.data[top..top + 4],
+                &[0, 255, 0, 255],
+                "ao voltar para Câmera, a webcam deve reaparecer"
+            );
         }
     }
 }
