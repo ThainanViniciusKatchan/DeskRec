@@ -17,8 +17,12 @@ use deskrec::encoder::{Container, PixelFormat, VideoCodec};
 use deskrec::face_tracker::FaceTrackSource;
 use deskrec::overlay::{CameraSlot, CameraTap};
 use deskrec::pipeline::{Frame, RecordingConfig, RecordingHandle, start};
-use deskrec::settings::{CameraOverlay, VerticalPipStyle, VerticalSettings};
-use deskrec::vertical::{CursorLocator, VERTICAL_HEIGHT, VERTICAL_WIDTH, VerticalSink};
+use deskrec::settings::{
+    CameraOverlay, VerticalPipStyle, VerticalSettings, VerticalSplitImageFit, VerticalSplitSource,
+};
+use deskrec::vertical::{
+    CursorLocator, SplitImageSlot, StaticImage, VERTICAL_HEIGHT, VERTICAL_WIDTH, VerticalSink,
+};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 240;
@@ -600,6 +604,7 @@ fn vertical_sink_produces_valid_1080x1920_video() {
         zoom_percent: 120,
         pip_style: VerticalPipStyle::Floating,
         split_camera_percent: 35,
+        ..VerticalSettings::default()
     }));
     let cursor = Arc::new(MockCursor(Mutex::new(Some((0.1, 0.5)))));
 
@@ -763,6 +768,122 @@ fn vertical_camera_main_tracks_face_in_1080x1920_video() {
     drop(vsink);
 
     let summary = handle.finish().expect("pipeline vertical câmera não finalizou");
+    assert!(summary.encoder.bytes > 0);
+
+    let probe = ffprobe_video(&output);
+    assert!(probe.contains("codec_name=h264"), "codec inválido:\n{probe}");
+    assert!(probe.contains("width=1080"), "largura esperada 1080:\n{probe}");
+    assert!(probe.contains("height=1920"), "altura esperada 1920:\n{probe}");
+
+    let duration = ffprobe_duration(&output);
+    assert!(
+        (0.7..=1.8).contains(&duration),
+        "duração inesperada: {duration:.2}s"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn vertical_split_with_static_image_produces_valid_1080x1920_video() {
+    if !tools_present() {
+        return;
+    }
+
+    let dir = temp_dir("vertical-split-image");
+    std::fs::create_dir_all(&dir).unwrap();
+    let output = dir.join("vertical-image.mp4");
+    let img_path = dir.join("banner.png");
+
+    // Cria uma imagem PNG real (320×180) com faixa transparente para validar
+    // decodificação, alfa e composição no modo vertical dividido sem webcam.
+    let mut png = image::RgbaImage::from_fn(320, 180, |x, y| {
+        if y < 30 {
+            image::Rgba([255, 255, 255, 0])
+        } else {
+            image::Rgba([(x * 255 / 320) as u8, 90, 210, 255])
+        }
+    });
+    png.put_pixel(160, 90, image::Rgba([240, 200, 40, 255]));
+    png.save(&img_path).expect("salvar PNG de teste");
+
+    let static_image = Arc::new(StaticImage::load(&img_path).expect("carregar PNG de teste"));
+    let split_slot = SplitImageSlot::with_image(Some(static_image));
+
+    let mut config = RecordingConfig::new(
+        &output,
+        VERTICAL_WIDTH,
+        VERTICAL_HEIGHT,
+        FPS,
+        PixelFormat::Bgra8,
+    );
+    config.codec = VideoCodec::H264;
+    config.container = Container::Mp4;
+    config.drop_frames = false;
+
+    let handle = start(config).expect("pipeline vertical com imagem não iniciou");
+
+    let camera_slot = CameraSlot::new();
+    let overlay_cfg = Arc::new(RwLock::new(CameraOverlay {
+        enabled: false,
+        ..CameraOverlay::default()
+    }));
+    let vertical_cfg = Arc::new(RwLock::new(VerticalSettings {
+        enabled: true,
+        smoothness: 60,
+        deadzone_percent: 15,
+        zoom_percent: 110,
+        pip_style: VerticalPipStyle::SplitScreenTop,
+        split_camera_percent: 35,
+        split_source: VerticalSplitSource::Image,
+        split_image: Some(img_path.clone()),
+        split_image_fit: VerticalSplitImageFit::Cover,
+    }));
+    let cursor = Arc::new(MockCursor(Mutex::new(Some((0.2, 0.5)))));
+
+    let vsink = VerticalSink::with_split_image(
+        Some(Box::new(handle.sink())),
+        VERTICAL_WIDTH,
+        VERTICAL_HEIGHT,
+        camera_slot,
+        split_slot,
+        overlay_cfg,
+        vertical_cfg.clone(),
+        cursor.clone(),
+    );
+    let screen = vsink.screen_handle();
+
+    let src_w = 640u32;
+    let src_h = 360u32;
+    let total = FPS;
+    let begin = Instant::now();
+
+    for i in 0..total {
+        let t = i as f32 / (total - 1).max(1) as f32;
+        *cursor.0.lock().expect("cursor") = Some((0.2 + 0.6 * t, 0.5));
+        if i == total / 2 {
+            let mut cfg = vertical_cfg.write().unwrap();
+            cfg.pip_style = VerticalPipStyle::SplitCameraTop;
+            cfg.split_image_fit = VerticalSplitImageFit::Contain;
+        }
+        wait_until(begin, i);
+
+        let mut data = screen.acquire();
+        data.resize(Frame::frame_bytes(src_w, src_h), 0);
+        for (idx, px) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = (idx % src_w as usize) as u32;
+            let y = (idx / src_w as usize) as u32;
+            *px = [(x * 255 / src_w) as u8, 140, (y * 255 / src_h) as u8, 255];
+        }
+        assert!(screen.push(Frame::new(src_w, src_h, Duration::ZERO, data)));
+    }
+
+    drop(screen);
+    drop(vsink);
+
+    let summary = handle
+        .finish()
+        .expect("pipeline vertical com imagem não finalizou");
     assert!(summary.encoder.bytes > 0);
 
     let probe = ffprobe_video(&output);

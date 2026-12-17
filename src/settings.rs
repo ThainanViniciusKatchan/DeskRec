@@ -175,10 +175,32 @@ pub enum VerticalPipStyle {
     /// Câmera flutuante no canto escolhido no layout, sobre o quadro 9:16.
     #[default]
     Floating,
-    /// Tela na parte superior e câmera na parte inferior (split-screen).
+    /// Tela na parte superior e painel secundário (câmera ou imagem) embaixo.
     SplitScreenTop,
-    /// Câmera na parte superior e tela na parte inferior (split-screen).
+    /// Painel secundário (câmera ou imagem) em cima e tela na parte inferior.
     SplitCameraTop,
+}
+
+/// Conteúdo exibido no painel secundário do modo vertical dividido.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerticalSplitSource {
+    /// Exibe a câmera sobreposta (PiP) do layout.
+    #[default]
+    Camera,
+    /// Exibe uma imagem estática escolhida pelo usuário no lugar da câmera.
+    Image,
+}
+
+/// Enquadramento da imagem estática no painel do modo vertical dividido.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerticalSplitImageFit {
+    /// Preenche toda a área sem bordas, recortando excessos (como a câmera).
+    #[default]
+    Cover,
+    /// Exibe a imagem inteira centralizada sem cortes.
+    Contain,
 }
 
 /// Preferências globais do modo de gravação vertical (9:16 — Reels/TikTok/Shorts).
@@ -193,10 +215,17 @@ pub struct VerticalSettings {
     pub deadzone_percent: u32,
     /// Zoom de aproximação em porcentagem (`100` = 1,0× até `250` = 2,5×).
     pub zoom_percent: u32,
-    /// Como a câmera sobreposta (PiP) é composta quando o modo vertical está ativo.
+    /// Como o modo vertical compõe o quadro (PiP flutuante ou tela dividida).
     pub pip_style: VerticalPipStyle,
-    /// Altura reservada para a câmera no modo dividido, em porcentagem (`25..=65`).
+    /// Altura reservada para o painel secundário (câmera ou imagem) no modo
+    /// dividido, em porcentagem (`25..=65`).
     pub split_camera_percent: u32,
+    /// O que aparece no painel secundário no modo dividido (`camera` ou `image`).
+    pub split_source: VerticalSplitSource,
+    /// Caminho da imagem estática exibida quando `split_source == Image`.
+    pub split_image: Option<PathBuf>,
+    /// Enquadramento da imagem estática no modo dividido (`cover` ou `contain`).
+    pub split_image_fit: VerticalSplitImageFit,
 }
 
 fn default_vertical_smoothness() -> u32 {
@@ -224,17 +253,38 @@ impl Default for VerticalSettings {
             zoom_percent: default_vertical_zoom(),
             pip_style: VerticalPipStyle::default(),
             split_camera_percent: default_vertical_split_camera(),
+            split_source: VerticalSplitSource::default(),
+            split_image: None,
+            split_image_fit: VerticalSplitImageFit::default(),
         }
     }
 }
 
 impl VerticalSettings {
+    /// `true` quando o modo vertical está ativo com tela dividida.
+    pub fn is_split(&self) -> bool {
+        self.enabled
+            && matches!(
+                self.pip_style,
+                VerticalPipStyle::SplitScreenTop | VerticalPipStyle::SplitCameraTop
+            )
+    }
+
+    /// `true` quando o modo vertical dividido está configurado para exibir uma
+    /// imagem estática no lugar da câmera sobreposta.
+    pub fn uses_split_image(&self) -> bool {
+        self.is_split() && self.split_source == VerticalSplitSource::Image
+    }
+
     /// Limita suavidade, zona morta, zoom e proporção dividida ao que a UI oferece.
     pub fn sanitized(mut self) -> Self {
         self.smoothness = self.smoothness.min(100);
         self.deadzone_percent = self.deadzone_percent.min(50);
         self.zoom_percent = self.zoom_percent.clamp(100, 250);
         self.split_camera_percent = self.split_camera_percent.clamp(25, 65);
+        self.split_image = self
+            .split_image
+            .filter(|path| path.to_str().is_none_or(|s| !s.trim().is_empty()));
         self
     }
 }
@@ -656,6 +706,9 @@ mod tests {
                 zoom_percent: 145,
                 pip_style: VerticalPipStyle::SplitScreenTop,
                 split_camera_percent: 40,
+                split_source: VerticalSplitSource::Image,
+                split_image: Some(PathBuf::from(r"D:\imagens\banner.png")),
+                split_image_fit: VerticalSplitImageFit::Contain,
             },
             ..AppSettings::default()
         };
@@ -853,6 +906,9 @@ mod tests {
             zoom_percent: 999,
             pip_style: VerticalPipStyle::SplitCameraTop,
             split_camera_percent: 95,
+            split_source: VerticalSplitSource::Image,
+            split_image: Some(PathBuf::from("   ")),
+            split_image_fit: VerticalSplitImageFit::Contain,
         }
         .sanitized();
 
@@ -862,6 +918,14 @@ mod tests {
         assert_eq!(clamped_high.zoom_percent, 250);
         assert_eq!(clamped_high.pip_style, VerticalPipStyle::SplitCameraTop);
         assert_eq!(clamped_high.split_camera_percent, 65);
+        assert_eq!(clamped_high.split_source, VerticalSplitSource::Image);
+        assert_eq!(
+            clamped_high.split_image, None,
+            "caminho vazio/só espaços deve ser descartado"
+        );
+        assert_eq!(clamped_high.split_image_fit, VerticalSplitImageFit::Contain);
+        assert!(clamped_high.is_split());
+        assert!(clamped_high.uses_split_image());
 
         let clamped_low = VerticalSettings {
             zoom_percent: 10,
@@ -872,5 +936,7 @@ mod tests {
 
         assert_eq!(clamped_low.zoom_percent, 100);
         assert_eq!(clamped_low.split_camera_percent, 25);
+        assert!(!clamped_low.is_split());
+        assert!(!clamped_low.uses_split_image());
     }
 }

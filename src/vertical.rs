@@ -8,23 +8,204 @@
 //! dividido (tela em cima / câmera embaixo ou vice-versa), além de adaptar a
 //! câmera principal com recorte central (`cover`) sem distorcer a imagem.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use image::ImageDecoder;
 
 use crate::capture::{CaptureTarget, Frame, FrameSink, TargetCursorTracker};
 use crate::face_tracker::{AsyncFaceTracker, FaceTrackSource};
 use crate::overlay::{CameraSlot, OverlayRect, blit_bgra_rounded, corner_radius};
-use crate::settings::{CameraOverlay, VerticalPipStyle, VerticalSettings};
+use crate::settings::{
+    CameraOverlay, VerticalPipStyle, VerticalSettings, VerticalSplitImageFit, VerticalSplitSource,
+};
 
 /// Largura padrão de saída do vídeo vertical (Full HD 9:16).
 pub const VERTICAL_WIDTH: u32 = 1080;
 /// Altura padrão de saída do vídeo vertical (Full HD 9:16).
 pub const VERTICAL_HEIGHT: u32 = 1920;
 
+/// Dimensão máxima (largura ou altura) mantida ao decodificar uma imagem
+/// estática para o modo vertical dividido (evita alocar centenas de MB em
+/// imagens gigantes mantendo nitidez total para a saída 1080×1920).
+const MAX_SPLIT_IMAGE_DIM: u32 = 2160;
+
 /// Fundo escuro usado para regiões sem câmera ou pixels transparentes (BGRA).
 const EMPTY_BG_BGRA: [u8; 4] = [22, 18, 18, 255];
-/// Cor da linha divisória sutil entre tela e câmera no modo dividido (BGRA).
+/// Cor da linha divisória sutil entre tela e painel secundário no modo dividido (BGRA).
 const SPLIT_DIVIDER_BGRA: [u8; 4] = [44, 38, 38, 255];
+
+/// Imagem estática decodificada em BGRA8 pronta para composição no modo vertical.
+#[derive(Debug, Clone)]
+pub struct StaticImage {
+    /// Dimensões originais do arquivo antes de eventual limite de resolução.
+    pub original_width: u32,
+    pub original_height: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Pixels BGRA8 (`width * height * 4` bytes).
+    pub data: Vec<u8>,
+}
+
+impl StaticImage {
+    /// Cria uma imagem estática diretamente a partir de pixels BGRA8.
+    pub fn from_bgra(width: u32, height: u32, data: Vec<u8>) -> Result<Self> {
+        if width == 0 || height == 0 {
+            bail!("imagem com dimensões inválidas ({width}×{height})");
+        }
+        let expected = Frame::frame_bytes(width, height);
+        if data.len() != expected {
+            bail!(
+                "tamanho de buffer incompatível: esperado {expected} bytes, recebido {}",
+                data.len()
+            );
+        }
+        Ok(Self {
+            original_width: width,
+            original_height: height,
+            width,
+            height,
+            data,
+        })
+    }
+
+    /// Decodifica uma imagem do disco (PNG, JPG, WebP, BMP ou GIF) para BGRA8,
+    /// respeitando orientação EXIF e limitando o maior lado a `2160 px`.
+    pub fn load(path: &Path) -> Result<Self> {
+        let reader = image::ImageReader::open(path)
+            .with_context(|| format!("não foi possível abrir {}", path.display()))?
+            .with_guessed_format()
+            .with_context(|| {
+                format!("não foi possível identificar o formato de {}", path.display())
+            })?;
+        let mut decoder = reader
+            .into_decoder()
+            .with_context(|| format!("formato de imagem não suportado: {}", path.display()))?;
+        let orientation = decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut img = image::DynamicImage::from_decoder(decoder)
+            .with_context(|| format!("falha ao decodificar {}", path.display()))?;
+        img.apply_orientation(orientation);
+
+        let original_width = img.width();
+        let original_height = img.height();
+        if original_width == 0 || original_height == 0 {
+            bail!("imagem vazia: {}", path.display());
+        }
+
+        if original_width > MAX_SPLIT_IMAGE_DIM || original_height > MAX_SPLIT_IMAGE_DIM {
+            img = img.resize(
+                MAX_SPLIT_IMAGE_DIM,
+                MAX_SPLIT_IMAGE_DIM,
+                image::imageops::FilterType::Triangle,
+            );
+        }
+
+        let rgba = img.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        let mut data = rgba.into_raw();
+        for px in data.as_chunks_mut::<4>().0 {
+            px.swap(0, 2); // RGBA -> BGRA
+        }
+
+        Ok(Self {
+            original_width,
+            original_height,
+            width,
+            height,
+            data,
+        })
+    }
+
+    /// Gera uma miniatura RGBA8 (mantendo a proporção) para exibição na UI.
+    pub fn to_rgba_thumbnail(&self, max_w: u32, max_h: u32) -> (u32, u32, Vec<u8>) {
+        if self.width == 0 || self.height == 0 || max_w == 0 || max_h == 0 {
+            return (0, 0, Vec::new());
+        }
+        let scale = (max_w as f32 / self.width as f32)
+            .min(max_h as f32 / self.height as f32)
+            .min(1.0);
+        let thumb_w = ((self.width as f32 * scale).round() as u32).clamp(1, max_w);
+        let thumb_h = ((self.height as f32 * scale).round() as u32).clamp(1, max_h);
+        let mut out = vec![0u8; Frame::frame_bytes(thumb_w, thumb_h)];
+        let mut scratch = Vec::new();
+        crop_scale_bilinear_bgra_rect(
+            self.width,
+            self.height,
+            &self.data,
+            CropRectF {
+                x: 0.0,
+                y: 0.0,
+                width: self.width as f32,
+                height: self.height as f32,
+            },
+            thumb_w,
+            thumb_h,
+            0,
+            0,
+            thumb_w,
+            thumb_h,
+            &mut out,
+            Some(EMPTY_BG_BGRA),
+            &mut scratch,
+        );
+        for px in out.as_chunks_mut::<4>().0 {
+            px.swap(0, 2); // BGRA -> RGBA
+        }
+        (thumb_w, thumb_h, out)
+    }
+}
+
+/// Slot compartilhado da imagem estática usada no modo vertical dividido.
+#[derive(Default)]
+pub struct SplitImageSlot {
+    inner: RwLock<(u64, Option<Arc<StaticImage>>)>,
+}
+
+impl SplitImageSlot {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn with_image(image: Option<Arc<StaticImage>>) -> Arc<Self> {
+        let generation = u64::from(image.is_some());
+        Arc::new(Self {
+            inner: RwLock::new((generation, image)),
+        })
+    }
+
+    pub fn set(&self, image: Option<Arc<StaticImage>>) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.0 = guard.0.wrapping_add(1);
+            guard.1 = image;
+        }
+    }
+
+    pub fn snapshot(&self) -> (u64, Option<Arc<StaticImage>>) {
+        self.inner
+            .read()
+            .map(|guard| (guard.0, guard.1.clone()))
+            .unwrap_or((0, None))
+    }
+
+    pub fn image(&self) -> Option<Arc<StaticImage>> {
+        self.snapshot().1
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.inner.read().map(|guard| guard.0).unwrap_or(0)
+    }
+
+    pub fn has_image(&self) -> bool {
+        self.inner
+            .read()
+            .map(|guard| guard.1.is_some())
+            .unwrap_or(false)
+    }
+}
 
 /// Provedor da posição normalizada do cursor dentro da fonte capturada.
 ///
@@ -309,20 +490,24 @@ struct BilinearXEntry {
 }
 
 /// Recorta `crop` de `src` (`src_w × src_h`, BGRA) e escala com interpolação
-/// bilinear sub-pixel (ponto fixo SWAR) para a faixa `dst_y_offset..dst_y_offset+dst_region_h`
-/// do buffer `dst` (`dst_w × dst_total_h`, BGRA).
+/// bilinear sub-pixel (ponto fixo SWAR) para o sub-retângulo
+/// `(dst_x_offset, dst_y_offset, dst_region_w, dst_region_h)` do buffer `dst`
+/// (`dst_w × dst_total_h`, BGRA).
 ///
 /// Quando `alpha_bg` é `Some(bg)`, pixels semitransparentes (ex.: webcam com
-/// remoção de fundo) são compostos sobre `bg`, gerando saída sempre opaca.
+/// remoção de fundo ou imagem PNG com transparência) são compostos sobre `bg`,
+/// gerando saída sempre opaca.
 #[allow(clippy::too_many_arguments)]
-fn crop_scale_bilinear_bgra_with_scratch(
+fn crop_scale_bilinear_bgra_rect(
     src_w: u32,
     src_h: u32,
     src: &[u8],
     crop: CropRectF,
     dst_w: u32,
     dst_total_h: u32,
+    dst_x_offset: u32,
     dst_y_offset: u32,
+    dst_region_w: u32,
     dst_region_h: u32,
     dst: &mut [u8],
     alpha_bg: Option<[u8; 4]>,
@@ -331,9 +516,11 @@ fn crop_scale_bilinear_bgra_with_scratch(
     if src_w == 0
         || src_h == 0
         || dst_w == 0
+        || dst_region_w == 0
         || dst_region_h == 0
         || crop.width <= 0.0
         || crop.height <= 0.0
+        || dst_x_offset.saturating_add(dst_region_w) > dst_w
         || dst_y_offset.saturating_add(dst_region_h) > dst_total_h
     {
         return;
@@ -347,12 +534,12 @@ fn crop_scale_bilinear_bgra_with_scratch(
 
     let max_x = (src_w - 1) as f32;
     let max_y = (src_h - 1) as f32;
-    let scale_x = crop.width / dst_w as f32;
+    let scale_x = crop.width / dst_region_w as f32;
     let scale_y = crop.height / dst_region_h as f32;
 
     x_table.clear();
-    x_table.reserve(dst_w as usize);
-    for dx in 0..dst_w as usize {
+    x_table.reserve(dst_region_w as usize);
+    for dx in 0..dst_region_w as usize {
         let fx = (crop.x + (dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_x);
         let sx0 = fx.floor() as usize;
         let sx1 = (sx0 + 1).min(src_w as usize - 1);
@@ -363,6 +550,9 @@ fn crop_scale_bilinear_bgra_with_scratch(
             wx: wx.min(256),
         });
     }
+
+    let row_x_byte_start = dst_x_offset as usize * 4;
+    let row_x_byte_end = row_x_byte_start + dst_region_w as usize * 4;
 
     for dy in 0..dst_region_h as usize {
         let fy = (crop.y + (dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_y);
@@ -377,7 +567,7 @@ fn crop_scale_bilinear_bgra_with_scratch(
         let (px1, _) = row1.as_chunks::<4>();
 
         let dst_row_start = (dst_y_offset as usize + dy) * dst_stride;
-        let dst_row = &mut dst[dst_row_start..dst_row_start + dst_stride];
+        let dst_row = &mut dst[dst_row_start + row_x_byte_start..dst_row_start + row_x_byte_end];
         let (out_px, _) = dst_row.as_chunks_mut::<4>();
 
         if let Some(bg) = alpha_bg {
@@ -442,6 +632,38 @@ fn crop_scale_bilinear_bgra_with_scratch(
     }
 }
 
+/// Versão para faixa horizontal completa (`0..dst_w`, `dst_y_offset..dst_y_offset+dst_region_h`).
+#[allow(clippy::too_many_arguments)]
+fn crop_scale_bilinear_bgra_with_scratch(
+    src_w: u32,
+    src_h: u32,
+    src: &[u8],
+    crop: CropRectF,
+    dst_w: u32,
+    dst_total_h: u32,
+    dst_y_offset: u32,
+    dst_region_h: u32,
+    dst: &mut [u8],
+    alpha_bg: Option<[u8; 4]>,
+    x_table: &mut Vec<BilinearXEntry>,
+) {
+    crop_scale_bilinear_bgra_rect(
+        src_w,
+        src_h,
+        src,
+        crop,
+        dst_w,
+        dst_total_h,
+        0,
+        dst_y_offset,
+        dst_w,
+        dst_region_h,
+        dst,
+        alpha_bg,
+        x_table,
+    );
+}
+
 /// Versão pública conveniente para recorte e escala bilinear de um quadro BGRA.
 #[allow(clippy::too_many_arguments)]
 pub fn crop_scale_bilinear_bgra(
@@ -481,6 +703,77 @@ pub fn center_cover_crop(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Crop
     }
 }
 
+/// Calcula o retângulo centralizado `(x, y, w, h)` dentro de `dst_w × dst_h`
+/// que exibe toda a imagem `src_w × src_h` sem distorcer nem cortar (`contain`).
+pub fn contain_fit_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (u32, u32, u32, u32) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return (0, 0, 0, 0);
+    }
+    let scale = (dst_w as f32 / src_w as f32).min(dst_h as f32 / src_h as f32);
+    let fit_w = ((src_w as f32 * scale).round() as u32).clamp(1, dst_w);
+    let fit_h = ((src_h as f32 * scale).round() as u32).clamp(1, dst_h);
+    let fit_x = (dst_w - fit_w) / 2;
+    let fit_y = (dst_h - fit_h) / 2;
+    (fit_x, fit_y, fit_w, fit_h)
+}
+
+fn render_split_image_band(
+    image: &StaticImage,
+    band_w: u32,
+    band_h: u32,
+    fit: VerticalSplitImageFit,
+    dst: &mut Vec<u8>,
+    x_table: &mut Vec<BilinearXEntry>,
+) {
+    let bytes = Frame::frame_bytes(band_w, band_h);
+    dst.resize(bytes, 0);
+    match fit {
+        VerticalSplitImageFit::Cover => {
+            let crop = center_cover_crop(image.width, image.height, band_w, band_h);
+            crop_scale_bilinear_bgra_rect(
+                image.width,
+                image.height,
+                &image.data,
+                crop,
+                band_w,
+                band_h,
+                0,
+                0,
+                band_w,
+                band_h,
+                dst,
+                Some(EMPTY_BG_BGRA),
+                x_table,
+            );
+        }
+        VerticalSplitImageFit::Contain => {
+            fill_band_bgra(band_w, band_h, 0, band_h, dst, EMPTY_BG_BGRA);
+            let (fx, fy, fw, fh) = contain_fit_rect(image.width, image.height, band_w, band_h);
+            let full_crop = CropRectF {
+                x: 0.0,
+                y: 0.0,
+                width: image.width as f32,
+                height: image.height as f32,
+            };
+            crop_scale_bilinear_bgra_rect(
+                image.width,
+                image.height,
+                &image.data,
+                full_crop,
+                band_w,
+                band_h,
+                fx,
+                fy,
+                fw,
+                fh,
+                dst,
+                Some(EMPTY_BG_BGRA),
+                x_table,
+            );
+        }
+    }
+}
+
 /// Preenche uma faixa horizontal `dst_y_offset..dst_y_offset+dst_region_h` com
 /// uma cor sólida BGRA.
 fn fill_band_bgra(
@@ -504,10 +797,20 @@ fn fill_band_bgra(
     pixels.fill(color);
 }
 
+struct CachedSplitBand {
+    generation: u64,
+    width: u32,
+    height: u32,
+    fit: VerticalSplitImageFit,
+    data: Vec<u8>,
+}
+
 struct VerticalState {
     screen_camera: FollowCamera,
     face_camera: FollowCamera,
     x_table: Vec<BilinearXEntry>,
+    /// Cache da faixa da imagem estática pré-escalada para o modo dividido.
+    cached_split_band: Option<CachedSplitBand>,
     /// Buffers de origem reciclados (ex.: 1920×1080 da tela ou 1280×720 da webcam).
     source_pool: Vec<Vec<u8>>,
     /// Buffers de destino reciclados quando `inner` é `None`.
@@ -518,7 +821,8 @@ struct VerticalState {
 ///
 /// Entrega dois handles:
 /// - [`Self::screen_handle`]: recorta a tela/janela seguindo o cursor e compõe
-///   a câmera sobreposta (PiP flutuante ou modo dividido).
+///   a câmera sobreposta (PiP flutuante ou modo dividido) ou a imagem estática
+///   no modo dividido.
 /// - [`Self::camera_main_handle`]: acompanha o rosto da pessoa na câmera
 ///   principal no modo vertical (com fallback central quando não há rosto).
 pub struct VerticalSink {
@@ -526,6 +830,7 @@ pub struct VerticalSink {
     out_w: u32,
     out_h: u32,
     camera_slot: Arc<CameraSlot>,
+    split_image_slot: Arc<SplitImageSlot>,
     overlay_config: Arc<RwLock<CameraOverlay>>,
     vertical_config: Arc<RwLock<VerticalSettings>>,
     cursor: Arc<dyn CursorLocator>,
@@ -563,11 +868,36 @@ impl VerticalSink {
         vertical_config: Arc<RwLock<VerticalSettings>>,
         cursor: Arc<dyn CursorLocator>,
     ) -> Arc<Self> {
-        Self::with_dimensions_and_face_tracker(
+        Self::with_split_image(
             inner,
             out_w,
             out_h,
             camera_slot,
+            SplitImageSlot::new(),
+            overlay_config,
+            vertical_config,
+            cursor,
+        )
+    }
+
+    /// Cria um sink com dimensões customizadas e slot compartilhado de imagem dividida.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_split_image(
+        inner: Option<Box<dyn FrameSink>>,
+        out_w: u32,
+        out_h: u32,
+        camera_slot: Arc<CameraSlot>,
+        split_image_slot: Arc<SplitImageSlot>,
+        overlay_config: Arc<RwLock<CameraOverlay>>,
+        vertical_config: Arc<RwLock<VerticalSettings>>,
+        cursor: Arc<dyn CursorLocator>,
+    ) -> Arc<Self> {
+        Self::with_all(
+            inner,
+            out_w,
+            out_h,
+            camera_slot,
+            split_image_slot,
             overlay_config,
             vertical_config,
             cursor,
@@ -587,11 +917,37 @@ impl VerticalSink {
         cursor: Arc<dyn CursorLocator>,
         face_tracker: Arc<dyn FaceTrackSource>,
     ) -> Arc<Self> {
+        Self::with_all(
+            inner,
+            out_w,
+            out_h,
+            camera_slot,
+            SplitImageSlot::new(),
+            overlay_config,
+            vertical_config,
+            cursor,
+            face_tracker,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_all(
+        inner: Option<Box<dyn FrameSink>>,
+        out_w: u32,
+        out_h: u32,
+        camera_slot: Arc<CameraSlot>,
+        split_image_slot: Arc<SplitImageSlot>,
+        overlay_config: Arc<RwLock<CameraOverlay>>,
+        vertical_config: Arc<RwLock<VerticalSettings>>,
+        cursor: Arc<dyn CursorLocator>,
+        face_tracker: Arc<dyn FaceTrackSource>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner,
             out_w,
             out_h,
             camera_slot,
+            split_image_slot,
             overlay_config,
             vertical_config,
             cursor,
@@ -600,10 +956,21 @@ impl VerticalSink {
                 screen_camera: FollowCamera::new(),
                 face_camera: FollowCamera::new_centered(),
                 x_table: Vec::with_capacity(out_w as usize),
+                cached_split_band: None,
                 source_pool: Vec::new(),
                 output_pool: Vec::new(),
             }),
         })
+    }
+
+    /// Atualiza a imagem estática usada no modo vertical dividido.
+    pub fn set_split_image(&self, image: Option<Arc<StaticImage>>) {
+        self.split_image_slot.set(image);
+    }
+
+    /// Acesso ao slot compartilhado da imagem estática do modo dividido.
+    pub fn split_image_slot(&self) -> Arc<SplitImageSlot> {
+        self.split_image_slot.clone()
     }
 
     /// Handle para fontes de tela ou janela (segue o cursor + compõe PiP/split).
@@ -686,7 +1053,24 @@ impl VerticalSink {
             .read()
             .map(|cfg| cfg.clone())
             .unwrap_or_default();
-        let camera_frame = if overlay.enabled {
+
+        let is_split_style = matches!(
+            vertical.pip_style,
+            VerticalPipStyle::SplitScreenTop | VerticalPipStyle::SplitCameraTop
+        );
+        let use_split_image =
+            is_split_style && vertical.split_source == VerticalSplitSource::Image;
+        let (image_gen, split_image) = if use_split_image {
+            self.split_image_slot.snapshot()
+        } else {
+            (0, None)
+        };
+        let split_mode = if use_split_image {
+            split_image.is_some()
+        } else {
+            is_split_style && overlay.enabled
+        };
+        let camera_frame = if !use_split_image && overlay.enabled {
             self.camera_slot.latest()
         } else {
             None
@@ -696,19 +1080,13 @@ impl VerticalSink {
         let mut out = self.acquire_output();
         out.resize(out_bytes, 0);
 
-        let split_mode = overlay.enabled
-            && matches!(
-                vertical.pip_style,
-                VerticalPipStyle::SplitScreenTop | VerticalPipStyle::SplitCameraTop
-            );
-
         if let Ok(mut state) = self.state.lock() {
             let state = &mut *state;
             if split_mode {
-                let (screen_h, cam_h) = split_heights(self.out_h, vertical.split_camera_percent);
-                let (screen_y, cam_y, divider_y) = match vertical.pip_style {
+                let (screen_h, panel_h) = split_heights(self.out_h, vertical.split_camera_percent);
+                let (screen_y, panel_y, divider_y) = match vertical.pip_style {
                     VerticalPipStyle::SplitScreenTop => (0, screen_h, screen_h),
-                    VerticalPipStyle::SplitCameraTop => (cam_h, 0, cam_h),
+                    VerticalPipStyle::SplitCameraTop => (panel_h, 0, panel_h),
                     VerticalPipStyle::Floating => unreachable!(),
                 };
 
@@ -734,36 +1112,76 @@ impl VerticalSink {
                     &mut state.x_table,
                 );
 
-                if let Some(cam) = camera_frame.as_ref()
-                    && cam.width > 0
-                    && cam.height > 0
-                {
-                    let cam_crop = center_cover_crop(cam.width, cam.height, self.out_w, cam_h);
-                    crop_scale_bilinear_bgra_with_scratch(
-                        cam.width,
-                        cam.height,
-                        &cam.data,
-                        cam_crop,
-                        self.out_w,
-                        self.out_h,
-                        cam_y,
-                        cam_h,
-                        &mut out,
-                        Some(EMPTY_BG_BGRA),
-                        &mut state.x_table,
-                    );
+                if use_split_image && let Some(img) = split_image.as_ref() {
+                    let cache_hit = state.cached_split_band.as_ref().is_some_and(|cached| {
+                        cached.generation == image_gen
+                            && cached.width == self.out_w
+                            && cached.height == panel_h
+                            && cached.fit == vertical.split_image_fit
+                    });
+                    if !cache_hit {
+                        let mut data = state
+                            .cached_split_band
+                            .take()
+                            .map(|cached| cached.data)
+                            .unwrap_or_default();
+                        render_split_image_band(
+                            img,
+                            self.out_w,
+                            panel_h,
+                            vertical.split_image_fit,
+                            &mut data,
+                            &mut state.x_table,
+                        );
+                        state.cached_split_band = Some(CachedSplitBand {
+                            generation: image_gen,
+                            width: self.out_w,
+                            height: panel_h,
+                            fit: vertical.split_image_fit,
+                            data,
+                        });
+                    }
+                    if let Some(cached) = state.cached_split_band.as_ref() {
+                        let dst_stride = self.out_w as usize * 4;
+                        let start = panel_y as usize * dst_stride;
+                        let end = start + cached.data.len();
+                        if end <= out.len() {
+                            out[start..end].copy_from_slice(&cached.data);
+                        }
+                    }
                 } else {
-                    fill_band_bgra(
-                        self.out_w,
-                        self.out_h,
-                        cam_y,
-                        cam_h,
-                        &mut out,
-                        EMPTY_BG_BGRA,
-                    );
+                    state.cached_split_band = None;
+                    if let Some(cam) = camera_frame.as_ref()
+                        && cam.width > 0
+                        && cam.height > 0
+                    {
+                        let cam_crop = center_cover_crop(cam.width, cam.height, self.out_w, panel_h);
+                        crop_scale_bilinear_bgra_with_scratch(
+                            cam.width,
+                            cam.height,
+                            &cam.data,
+                            cam_crop,
+                            self.out_w,
+                            self.out_h,
+                            panel_y,
+                            panel_h,
+                            &mut out,
+                            Some(EMPTY_BG_BGRA),
+                            &mut state.x_table,
+                        );
+                    } else {
+                        fill_band_bgra(
+                            self.out_w,
+                            self.out_h,
+                            panel_y,
+                            panel_h,
+                            &mut out,
+                            EMPTY_BG_BGRA,
+                        );
+                    }
                 }
 
-                // Linha divisória sutil de 2px na junção entre a tela e a câmera.
+                // Linha divisória sutil de 2px na junção entre a tela e o painel secundário.
                 if divider_y > 0 && divider_y < self.out_h {
                     let start_y = divider_y.saturating_sub(1);
                     let div_h = 2.min(self.out_h - start_y);
@@ -777,6 +1195,7 @@ impl VerticalSink {
                     );
                 }
             } else {
+                state.cached_split_band = None;
                 let screen_crop = state.screen_camera.step(
                     frame.width,
                     frame.height,
@@ -799,7 +1218,8 @@ impl VerticalSink {
                     &mut state.x_table,
                 );
 
-                if let Some(cam) = camera_frame.as_ref()
+                if !use_split_image
+                    && let Some(cam) = camera_frame.as_ref()
                     && let Some(rect) = OverlayRect::calculate(
                         self.out_w,
                         self.out_h,
@@ -1169,6 +1589,7 @@ mod tests {
             zoom_percent: 100,
             pip_style: VerticalPipStyle::Floating,
             split_camera_percent: 35,
+            ..VerticalSettings::default()
         }));
         let cursor = FixedCursor::new(Some((0.0, 0.5)));
         let face = FixedFaceTracker::new(None);
@@ -1360,6 +1781,178 @@ mod tests {
             let frames = collector.frames.lock().expect("frames");
             let center = (80 * 90 + 45) * 4;
             assert_eq!(&frames[2].data[center..center + 4], &[0, 0, 255, 255]);
+        }
+    }
+
+    #[test]
+    fn contain_fit_rect_preserves_aspect_and_centers() {
+        // Imagem 20×40 (vertical) dentro de faixa 90×56 -> escala pela altura (56 -> largura 28).
+        assert_eq!(contain_fit_rect(20, 40, 90, 56), (31, 0, 28, 56));
+        // Imagem 160×40 (bem larga) dentro de 90×56 -> escala pela largura (90 -> altura 23).
+        assert_eq!(contain_fit_rect(160, 40, 90, 56), (0, 16, 90, 23));
+        // Dimensão zero retorna vazio sem pânico.
+        assert_eq!(contain_fit_rect(0, 40, 90, 56), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn static_image_loads_png_with_alpha_and_rejects_missing_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "deskrec-split-image-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png_path = dir.join("sample.png");
+
+        // 4×2 PNG: pixel (0,0) vermelho opaco RGBA(255,0,0,255), pixel (3,1) transparente RGBA(0,255,0,0).
+        let mut rgba = image::RgbaImage::from_pixel(4, 2, image::Rgba([10, 20, 30, 255]));
+        rgba.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        rgba.put_pixel(3, 1, image::Rgba([0, 255, 0, 0]));
+        rgba.save(&png_path).expect("salvar PNG de teste");
+
+        let loaded = StaticImage::load(&png_path).expect("carregar PNG");
+        assert_eq!((loaded.original_width, loaded.original_height), (4, 2));
+        assert_eq!((loaded.width, loaded.height), (4, 2));
+        // BGRA de vermelho RGBA(255,0,0,255) -> [0, 0, 255, 255].
+        assert_eq!(&loaded.data[0..4], &[0, 0, 255, 255]);
+        // Pixel (3,1) mantém alfa 0.
+        let last = (4 + 3) * 4;
+        assert_eq!(loaded.data[last + 3], 0);
+
+        let (tw, th, thumb) = loaded.to_rgba_thumbnail(2, 2);
+        assert_eq!((tw, th), (2, 1));
+        assert_eq!(thumb.len(), 2 * 4);
+
+        let missing = StaticImage::load(&dir.join("nao-existe.png"));
+        assert!(missing.is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn vertical_sink_split_with_static_image_replaces_camera_and_supports_cover_and_contain() {
+        let collector = Arc::new(Collector::default());
+        let camera_slot = CameraSlot::new();
+        let cam_tap = CameraTap::new(camera_slot.clone());
+        // Câmera verde (BGRA 0,255,0,255).
+        let mut cam_buf = vec![0u8; 16 * 9 * 4];
+        for px in cam_buf.as_chunks_mut::<4>().0 {
+            *px = [0, 255, 0, 255];
+        }
+        cam_tap.push(Frame::new(16, 9, Duration::ZERO, cam_buf));
+
+        // Imagem estática vertical 20×40 totalmente magenta (BGRA 255,0,255,255).
+        let mut img_buf = vec![0u8; 20 * 40 * 4];
+        for px in img_buf.as_chunks_mut::<4>().0 {
+            *px = [255, 0, 255, 255];
+        }
+        let static_img = Arc::new(StaticImage::from_bgra(20, 40, img_buf).unwrap());
+        let split_slot = SplitImageSlot::with_image(Some(static_img));
+
+        // Layout SEM câmera sobreposta (`overlay.enabled = false`).
+        let overlay_cfg = Arc::new(RwLock::new(CameraOverlay {
+            enabled: false,
+            size_percent: 30,
+            corner: CameraCorner::TopRight,
+            margin_percent: 0,
+            ..CameraOverlay::default()
+        }));
+        let vertical_cfg = Arc::new(RwLock::new(VerticalSettings {
+            enabled: true,
+            smoothness: 0,
+            deadzone_percent: 0,
+            zoom_percent: 100,
+            pip_style: VerticalPipStyle::SplitScreenTop,
+            split_camera_percent: 35,
+            split_source: VerticalSplitSource::Image,
+            split_image: None,
+            split_image_fit: VerticalSplitImageFit::Cover,
+        }));
+        let cursor = FixedCursor::new(Some((0.5, 0.5)));
+
+        let sink = VerticalSink::with_split_image(
+            Some(Box::new(collector.clone())),
+            90,
+            160,
+            camera_slot,
+            split_slot.clone(),
+            overlay_cfg.clone(),
+            vertical_cfg.clone(),
+            cursor,
+        );
+        let screen = sink.screen_handle();
+
+        // Tela azul sólida (BGRA 255,0,0,255).
+        let make_screen = || {
+            let mut data = vec![0u8; 160 * 90 * 4];
+            for px in data.as_chunks_mut::<4>().0 {
+                *px = [255, 0, 0, 255];
+            }
+            Frame::new(160, 90, Duration::ZERO, data)
+        };
+
+        // 1. SplitScreenTop + Imagem (Cover) mesmo sem câmera sobreposta no layout.
+        assert!(screen.push(make_screen()));
+        {
+            let frames = collector.frames.lock().expect("frames");
+            let f = &frames[0];
+            let top = (20 * 90 + 45) * 4;
+            let bot_center = (140 * 90 + 45) * 4;
+            let bot_edge = (140 * 90 + 2) * 4;
+            assert_eq!(&f.data[top..top + 4], &[255, 0, 0, 255], "topo deve ser a tela azul");
+            assert_eq!(&f.data[bot_center..bot_center + 4], &[255, 0, 255, 255], "centro inferior deve ser a imagem");
+            assert_eq!(&f.data[bot_edge..bot_edge + 4], &[255, 0, 255, 255], "Cover deve preencher até as bordas");
+        }
+
+        // 2. Ajuste Contain: imagem vertical centralizada com faixas escuras nas laterais.
+        vertical_cfg.write().unwrap().split_image_fit = VerticalSplitImageFit::Contain;
+        assert!(screen.push(make_screen()));
+        {
+            let frames = collector.frames.lock().expect("frames");
+            let f = &frames[1];
+            let bot_center = (140 * 90 + 45) * 4;
+            let bot_edge = (140 * 90 + 2) * 4;
+            assert_eq!(&f.data[bot_center..bot_center + 4], &[255, 0, 255, 255], "centro inferior deve mostrar a imagem");
+            assert_eq!(&f.data[bot_edge..bot_edge + 4], &EMPTY_BG_BGRA, "Contain deve preservar bordas escuras nas laterais");
+        }
+
+        // 3. SplitCameraTop (Imagem em cima) com overlay.enabled = true: imagem substitui câmera verde.
+        overlay_cfg.write().unwrap().enabled = true;
+        {
+            let mut v = vertical_cfg.write().unwrap();
+            v.pip_style = VerticalPipStyle::SplitCameraTop;
+            v.split_image_fit = VerticalSplitImageFit::Cover;
+        }
+        assert!(screen.push(make_screen()));
+        {
+            let frames = collector.frames.lock().expect("frames");
+            let f = &frames[2];
+            let top = (15 * 90 + 45) * 4;
+            let bottom = (140 * 90 + 45) * 4;
+            assert_eq!(&f.data[top..top + 4], &[255, 0, 255, 255], "topo deve ser a imagem, não a câmera");
+            assert_eq!(&f.data[bottom..bottom + 4], &[255, 0, 0, 255], "parte inferior deve ser a tela");
+        }
+
+        // 4. Sem imagem carregada + split_source = Image + overlay.enabled = true:
+        // recua para 100% tela sem vazar a câmera PiP verde.
+        split_slot.set(None);
+        assert!(screen.push(make_screen()));
+        {
+            let frames = collector.frames.lock().expect("frames");
+            let f = &frames[3];
+            let top_right = (5 * 90 + 85) * 4;
+            let bottom = (140 * 90 + 45) * 4;
+            assert_eq!(&f.data[top_right..top_right + 4], &[255, 0, 0, 255], "câmera PiP não deve vazar sem imagem");
+            assert_eq!(&f.data[bottom..bottom + 4], &[255, 0, 0, 255], "sem imagem deve usar 100% da tela");
+        }
+
+        // 5. Voltando para split_source = Camera: câmera verde aparece novamente no topo.
+        vertical_cfg.write().unwrap().split_source = VerticalSplitSource::Camera;
+        assert!(screen.push(make_screen()));
+        {
+            let frames = collector.frames.lock().expect("frames");
+            let f = &frames[4];
+            let top = (15 * 90 + 45) * 4;
+            assert_eq!(&f.data[top..top + 4], &[0, 255, 0, 255], "ao voltar para Câmera, a webcam deve reaparecer");
         }
     }
 }

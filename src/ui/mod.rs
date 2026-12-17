@@ -19,7 +19,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -44,10 +44,10 @@ use deskrec::segmentation::{self, MatteSink, MatteStats, SegmentationConfig};
 use deskrec::settings::{
     AppSettings, BackgroundRemoval, BackgroundRemovalMode, CameraCorner, CameraOverlay,
     CaptureSource, DesktopIconViewMode, RecordingLayout, SegmentationQuality, VerticalPipStyle,
-    VerticalSettings,
+    VerticalSettings, VerticalSplitImageFit, VerticalSplitSource,
 };
 use deskrec::shell::{self, DesktopIcons};
-use deskrec::vertical::{self, SystemCursorLocator, VerticalSink};
+use deskrec::vertical::{self, SplitImageSlot, StaticImage, SystemCursorLocator, VerticalSink};
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, PhysicalPosition, RenderingState,
     Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel, WindowPosition,
@@ -261,7 +261,13 @@ pub fn run() -> Result<()> {
     ui.set_floating_widget_on_record(settings.floating_widget_on_record);
     ui.set_block_notifications_on_record(settings.block_notifications_on_record);
     ui.set_desktop_icons_view_mode(desktop_icons_view_index(settings.desktop_icons_view));
+    let split_image_slot = SplitImageSlot::new();
     apply_vertical_settings(&ui, &settings.vertical);
+    load_and_apply_split_image(
+        &ui,
+        &split_image_slot,
+        settings.vertical.split_image.as_deref(),
+    );
     refresh_desktop_icons(
         &ui,
         &desktop_icon_entries,
@@ -314,6 +320,7 @@ pub fn run() -> Result<()> {
         bg_preview_buffer.clone(),
         bg_preview_enabled.clone(),
         bg_matte_stats.clone(),
+        split_image_slot.clone(),
     )
     .context("falha ao iniciar thread de pré-visualização")?;
     let preview_client = preview_worker.client();
@@ -398,6 +405,7 @@ pub fn run() -> Result<()> {
         let last_bg_stats_text = last_bg_stats_text.clone();
         let last_bg_stats_at = last_bg_stats_at.clone();
         let last_bg_preview_meta = last_bg_preview_meta.clone();
+        let split_image_slot = split_image_slot.clone();
         let stopping = stopping.clone();
 
         move || {
@@ -470,7 +478,7 @@ pub fn run() -> Result<()> {
                 && !camera_scan.is_running()
             {
                 preview_dirty.store(false, Ordering::Relaxed);
-                let req = preview_request(&ui, &displays, &windows, &cameras);
+                let req = preview_request(&ui, &displays, &windows, &cameras, &split_image_slot);
                 preview_client.update(req);
             }
 
@@ -584,6 +592,7 @@ pub fn run() -> Result<()> {
         let stopping = stopping.clone();
         let camera_scan = camera_scan.clone();
         let hotkeys = hotkeys.clone();
+        let split_image_slot = split_image_slot.clone();
 
         move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -702,9 +711,17 @@ pub fn run() -> Result<()> {
                 };
                 let tracked_target = Arc::new(RwLock::new(initial_target));
                 let locator = SystemCursorLocator::new(tracked_target.clone());
-                let vsink = VerticalSink::new(
+                let recording_split_slot = if vertical_cfg.uses_split_image() {
+                    SplitImageSlot::with_image(split_image_slot.image())
+                } else {
+                    SplitImageSlot::new()
+                };
+                let vsink = VerticalSink::with_split_image(
                     Some(preview_tap),
+                    vertical::VERTICAL_WIDTH,
+                    vertical::VERTICAL_HEIGHT,
                     slot.clone(),
+                    recording_split_slot,
                     shared_overlay.clone(),
                     Arc::new(RwLock::new(vertical_cfg.clone())),
                     locator,
@@ -726,17 +743,23 @@ pub fn run() -> Result<()> {
                 ))
             };
 
-            let initial_overlay_cam =
-                if matches!(target, RecordingTarget::Screen { .. }) && initial_overlay_cfg.enabled {
-                    overlay_camera(&ui, &cameras)
-                } else {
-                    None
-                };
+            let initial_overlay_cam = if matches!(target, RecordingTarget::Screen { .. })
+                && initial_overlay_cfg.enabled
+                && !vertical_cfg.uses_split_image()
+            {
+                overlay_camera(&ui, &cameras)
+            } else {
+                None
+            };
             let warm_camera = match &target {
                 RecordingTarget::Camera { camera, .. } => Some(camera.clone()),
-                RecordingTarget::Screen { .. } => initial_overlay_cam
-                    .clone()
-                    .or_else(|| find_any_layout_camera(&layouts.borrow(), &cameras.borrow())),
+                RecordingTarget::Screen { .. } => initial_overlay_cam.clone().or_else(|| {
+                    find_any_layout_camera(
+                        &layouts.borrow(),
+                        &cameras.borrow(),
+                        vertical_cfg.uses_split_image(),
+                    )
+                }),
             };
             let wanted_handover = warm_camera
                 .as_ref()
@@ -761,6 +784,17 @@ pub fn run() -> Result<()> {
             };
 
             let overlay_note = match (&target, &initial_overlay_cam) {
+                (RecordingTarget::Screen { .. }, _) if vertical_cfg.uses_split_image() => {
+                    if split_image_slot.has_image() {
+                        split_image_display_name(vertical_cfg.split_image.as_deref())
+                            .map(|name| format!(" · imagem dividida: {name}"))
+                            .unwrap_or_else(|| " · imagem dividida".to_string())
+                    } else if vertical_cfg.split_image.is_some() {
+                        " · imagem dividida indisponível (usando tela cheia)".to_string()
+                    } else {
+                        String::new()
+                    }
+                }
                 (RecordingTarget::Screen { .. }, Some(cam)) => {
                     format!(" · câmera sobreposta: {}", cam.name)
                 }
@@ -2281,6 +2315,79 @@ pub fn run() -> Result<()> {
                     }
                 }
             });
+        }
+    });
+
+    ui.on_vertical_split_image_browse_clicked({
+        let weak = ui.as_weak();
+        let layouts = layouts.clone();
+        let active = active.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
+        let preview_dirty = preview_dirty.clone();
+        let split_image_slot = split_image_slot.clone();
+
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_recording() {
+                return;
+            }
+
+            let current = PathBuf::from(ui.get_vertical_split_image_path().to_string());
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Escolha a imagem para o modo vertical dividido")
+                .add_filter("Imagens", &["png", "jpg", "jpeg", "webp", "bmp", "gif"]);
+            if let Some(parent) = current.parent()
+                && parent.is_dir()
+            {
+                dialog = dialog.set_directory(parent);
+            }
+
+            match dialog.pick_file() {
+                Some(path) => match StaticImage::load(&path) {
+                    Ok(img) => {
+                        let name = split_image_display_name(Some(&path))
+                            .unwrap_or_else(|| path.to_string_lossy().to_string());
+                        let dims = format!("{}×{}", img.original_width, img.original_height);
+                        apply_loaded_split_image(&ui, &split_image_slot, &path, img);
+                        persist(&ui, &layouts, active.get(), &desktop_icon_entries);
+                        preview_dirty.store(true, Ordering::Relaxed);
+                        ui.set_status_text(
+                            format!("Imagem do modo dividido carregada: {name} ({dims}).").into(),
+                        );
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "falha ao carregar imagem selecionada ({}): {err:#}",
+                            path.display()
+                        );
+                        ui.set_status_text(
+                            format!("Não foi possível abrir a imagem: {err}").into(),
+                        );
+                    }
+                },
+                None => ui.set_status_text("Seleção de imagem cancelada.".into()),
+            }
+        }
+    });
+
+    ui.on_vertical_split_image_clear_clicked({
+        let weak = ui.as_weak();
+        let layouts = layouts.clone();
+        let active = active.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
+        let preview_dirty = preview_dirty.clone();
+        let split_image_slot = split_image_slot.clone();
+
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_recording() {
+                return;
+            }
+
+            clear_split_image_ui(&ui, &split_image_slot);
+            persist(&ui, &layouts, active.get(), &desktop_icon_entries);
+            preview_dirty.store(true, Ordering::Relaxed);
+            ui.set_status_text("Imagem do modo dividido removida.".into());
         }
     });
 
@@ -4252,7 +4359,7 @@ fn switch_capture(
         return notes.join("");
     }
 
-    if overlay_config.enabled {
+    if overlay_config.enabled && !recording.camera.vertical_config.uses_split_image() {
         if let Some(camera) = overlay_camera.as_ref() {
             match recording.camera.ensure_open(camera, recording.fps) {
                 Ok(()) => {
@@ -4311,6 +4418,7 @@ fn switch_capture(
 fn find_any_layout_camera(
     layouts: &[RecordingLayout],
     cameras: &[CameraInfo],
+    ignore_overlay_cameras: bool,
 ) -> Option<CameraInfo> {
     if cameras.is_empty() {
         return None;
@@ -4325,7 +4433,7 @@ fn find_any_layout_camera(
             }
             return cameras.first().cloned();
         }
-        if layout.overlay.enabled {
+        if !ignore_overlay_cameras && layout.overlay.enabled {
             if let Some(name) = layout.overlay.camera.as_deref()
                 && let Some(found) = cameras.iter().find(|c| c.name == name)
             {
@@ -4433,6 +4541,7 @@ struct PreviewRequest {
     overlay: Option<(CameraInfo, CameraOverlay)>,
     bg_removal: BackgroundRemoval,
     vertical: VerticalSettings,
+    split_image_gen: u64,
 }
 
 /// Roteia frames do preview entre o caminho horizontal e o vertical sem
@@ -4537,6 +4646,7 @@ impl PreviewWorker {
         bg_preview_buffer: Arc<PreviewBuffer>,
         bg_preview_enabled: Arc<AtomicBool>,
         bg_matte_stats: Arc<Mutex<MatteStats>>,
+        split_image_slot: Arc<SplitImageSlot>,
     ) -> Result<(Self, Receiver<PreviewEvent>)> {
         let buffer = PreviewBuffer::new();
         let (commands_tx, commands_rx) = mpsc::channel();
@@ -4551,6 +4661,7 @@ impl PreviewWorker {
                     bg_preview_buffer,
                     bg_preview_enabled,
                     bg_matte_stats,
+                    split_image_slot,
                     commands_rx,
                     events_tx,
                 );
@@ -4611,6 +4722,7 @@ impl PreviewRunner {
         bg_preview_buffer: Arc<PreviewBuffer>,
         bg_preview_enabled: Arc<AtomicBool>,
         bg_matte_stats: Arc<Mutex<MatteStats>>,
+        split_image_slot: Arc<SplitImageSlot>,
     ) -> Self {
         let camera_slot = CameraSlot::new();
         let overlay_config = Arc::new(RwLock::new(CameraOverlay::default()));
@@ -4619,11 +4731,12 @@ impl PreviewRunner {
         let locator = SystemCursorLocator::new(vertical_target.clone());
         // No preview renderizamos direto na resolução máxima exibida (270×480),
         // mantendo 1:1 de nitidez com 16× menos CPU do que escalar 1080×1920 à toa.
-        let vertical_sink = VerticalSink::with_dimensions(
+        let vertical_sink = VerticalSink::with_split_image(
             Some(Box::new(PreviewTap::new(None, buffer.clone()))),
             deskrec::preview::MAX_HEIGHT,
             deskrec::preview::MAX_WIDTH,
             camera_slot.clone(),
+            split_image_slot,
             overlay_config.clone(),
             vertical_config.clone(),
             locator,
@@ -5099,6 +5212,7 @@ fn preview_loop(
     bg_preview_buffer: Arc<PreviewBuffer>,
     bg_preview_enabled: Arc<AtomicBool>,
     bg_matte_stats: Arc<Mutex<MatteStats>>,
+    split_image_slot: Arc<SplitImageSlot>,
     commands: Receiver<PreviewCommand>,
     events: Sender<PreviewEvent>,
 ) {
@@ -5107,6 +5221,7 @@ fn preview_loop(
         bg_preview_buffer,
         bg_preview_enabled,
         bg_matte_stats,
+        split_image_slot,
     );
     let mut pending: Option<PreviewCommand> = None;
 
@@ -5170,6 +5285,7 @@ fn preview_request(
     displays: &Rc<RefCell<Vec<DisplayInfo>>>,
     windows: &Rc<RefCell<Vec<WindowInfo>>>,
     cameras: &Rc<RefCell<Vec<CameraInfo>>>,
+    split_image_slot: &Arc<SplitImageSlot>,
 ) -> Option<PreviewRequest> {
     let source = {
         let displays = displays.borrow();
@@ -5179,12 +5295,14 @@ fn preview_request(
     };
 
     let (_, source, mut label) = source?;
+    let vertical = vertical_settings_from_ui(ui);
     let overlay = match source {
-        PreviewSource::Screen(_) => overlay_for_recording(ui, cameras),
-        PreviewSource::Camera(_) => None,
+        PreviewSource::Screen(_) if !vertical.uses_split_image() => {
+            overlay_for_recording(ui, cameras)
+        }
+        _ => None,
     };
 
-    let vertical = vertical_settings_from_ui(ui);
     if vertical.enabled {
         label.push_str(&format!(
             " · 9:16 ({}×{})",
@@ -5193,7 +5311,13 @@ fn preview_request(
         ));
     }
 
-    if let Some((camera, _)) = &overlay {
+    if vertical.uses_split_image() && matches!(source, PreviewSource::Screen(_)) {
+        if split_image_slot.has_image()
+            && let Some(name) = split_image_display_name(vertical.split_image.as_deref())
+        {
+            label.push_str(&format!(" · imagem: {name}"));
+        }
+    } else if let Some((camera, _)) = &overlay {
         label.push_str(&format!(" · câmera: {}", camera.name));
     }
 
@@ -5203,6 +5327,7 @@ fn preview_request(
         overlay,
         bg_removal: background_removal_config(ui),
         vertical,
+        split_image_gen: split_image_slot.generation(),
     })
 }
 
@@ -5299,8 +5424,13 @@ fn switch_layout_live(
         .context("a thread de captura já foi encerrada")?;
 
     let target = recording_target(ui, displays, windows, cameras, worker.fps)?;
-    // A sobreposição nunca aparece sobre a própria câmera.
-    let camera = if layout.overlay.enabled && !matches!(target, RecordingTarget::Camera { .. }) {
+    // A sobreposição nunca aparece sobre a própria câmera nem quando o modo
+    // vertical dividido substitui a câmera por uma imagem estática.
+    let suppress_overlay_cam = vertical_settings_from_ui(ui).uses_split_image();
+    let camera = if layout.overlay.enabled
+        && !suppress_overlay_cam
+        && !matches!(target, RecordingTarget::Camera { .. })
+    {
         layout
             .overlay
             .camera
@@ -5683,6 +5813,113 @@ fn vertical_pip_style_from_index(index: i32) -> VerticalPipStyle {
     }
 }
 
+fn vertical_split_source_index(source: VerticalSplitSource) -> i32 {
+    match source {
+        VerticalSplitSource::Camera => 0,
+        VerticalSplitSource::Image => 1,
+    }
+}
+
+fn vertical_split_source_from_index(index: i32) -> VerticalSplitSource {
+    match index {
+        1 => VerticalSplitSource::Image,
+        _ => VerticalSplitSource::Camera,
+    }
+}
+
+fn vertical_split_image_fit_index(fit: VerticalSplitImageFit) -> i32 {
+    match fit {
+        VerticalSplitImageFit::Cover => 0,
+        VerticalSplitImageFit::Contain => 1,
+    }
+}
+
+fn vertical_split_image_fit_from_index(index: i32) -> VerticalSplitImageFit {
+    match index {
+        1 => VerticalSplitImageFit::Contain,
+        _ => VerticalSplitImageFit::Cover,
+    }
+}
+
+fn split_image_display_name(path: Option<&Path>) -> Option<String> {
+    let path = path?;
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .or_else(|| Some(path.to_string_lossy().to_string()))
+}
+
+fn clear_split_image_ui(ui: &AppWindow, slot: &Arc<SplitImageSlot>) {
+    slot.set(None);
+    ui.set_vertical_split_image_path("".into());
+    ui.set_vertical_split_image_name("".into());
+    ui.set_vertical_split_image_info("".into());
+    ui.set_vertical_split_image_error("".into());
+    ui.set_vertical_split_image_loaded(false);
+    ui.set_vertical_split_image_preview(Image::default());
+}
+
+fn apply_loaded_split_image(
+    ui: &AppWindow,
+    slot: &Arc<SplitImageSlot>,
+    path: &Path,
+    image: StaticImage,
+) {
+    let name = split_image_display_name(Some(path))
+        .unwrap_or_else(|| path.to_string_lossy().to_string());
+    let info = format!(
+        "{}×{} · substitui a câmera no modo dividido",
+        image.original_width, image.original_height
+    );
+    let (tw, th, rgba) = image.to_rgba_thumbnail(144, 96);
+    let preview = if tw > 0 && th > 0 {
+        to_slint_image(tw, th, &rgba)
+    } else {
+        Image::default()
+    };
+    slot.set(Some(Arc::new(image)));
+    ui.set_vertical_split_image_path(path.to_string_lossy().to_string().into());
+    ui.set_vertical_split_image_name(name.into());
+    ui.set_vertical_split_image_info(info.into());
+    ui.set_vertical_split_image_error("".into());
+    ui.set_vertical_split_image_loaded(true);
+    ui.set_vertical_split_image_preview(preview);
+}
+
+fn load_and_apply_split_image(
+    ui: &AppWindow,
+    slot: &Arc<SplitImageSlot>,
+    path: Option<&Path>,
+) {
+    let Some(path) = path.filter(|p| !p.as_os_str().is_empty()) else {
+        clear_split_image_ui(ui, slot);
+        return;
+    };
+
+    match StaticImage::load(path) {
+        Ok(image) => apply_loaded_split_image(ui, slot, path, image),
+        Err(err) => {
+            log::warn!(
+                "falha ao carregar imagem salva do modo vertical ({}): {err:#}",
+                path.display()
+            );
+            slot.set(None);
+            let name = split_image_display_name(Some(path))
+                .unwrap_or_else(|| path.to_string_lossy().to_string());
+            ui.set_vertical_split_image_path(path.to_string_lossy().to_string().into());
+            ui.set_vertical_split_image_name(name.into());
+            ui.set_vertical_split_image_info("".into());
+            ui.set_vertical_split_image_error(
+                "Arquivo não encontrado ou inválido. Escolha outra imagem.".into(),
+            );
+            ui.set_vertical_split_image_loaded(false);
+            ui.set_vertical_split_image_preview(Image::default());
+        }
+    }
+}
+
 fn apply_vertical_settings(ui: &AppWindow, vertical: &VerticalSettings) {
     ui.set_vertical_enabled(vertical.enabled);
     ui.set_vertical_smoothness(vertical.smoothness as f32);
@@ -5690,9 +5927,28 @@ fn apply_vertical_settings(ui: &AppWindow, vertical: &VerticalSettings) {
     ui.set_vertical_zoom(vertical.zoom_percent as f32);
     ui.set_vertical_pip_style(vertical_pip_style_index(vertical.pip_style));
     ui.set_vertical_split_camera_percent(vertical.split_camera_percent as f32);
+    ui.set_vertical_split_source(vertical_split_source_index(vertical.split_source));
+    ui.set_vertical_split_image_fit(vertical_split_image_fit_index(vertical.split_image_fit));
+    let path_str = vertical
+        .split_image
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    ui.set_vertical_split_image_path(path_str.into());
+    ui.set_vertical_split_image_name(
+        split_image_display_name(vertical.split_image.as_deref())
+            .unwrap_or_default()
+            .into(),
+    );
 }
 
 fn vertical_settings_from_ui(ui: &AppWindow) -> VerticalSettings {
+    let raw_image = ui.get_vertical_split_image_path().to_string();
+    let split_image = if raw_image.trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(raw_image))
+    };
     VerticalSettings {
         enabled: ui.get_vertical_enabled(),
         smoothness: ui.get_vertical_smoothness().round().clamp(0.0, 100.0) as u32,
@@ -5703,6 +5959,9 @@ fn vertical_settings_from_ui(ui: &AppWindow) -> VerticalSettings {
             .get_vertical_split_camera_percent()
             .round()
             .clamp(25.0, 65.0) as u32,
+        split_source: vertical_split_source_from_index(ui.get_vertical_split_source()),
+        split_image,
+        split_image_fit: vertical_split_image_fit_from_index(ui.get_vertical_split_image_fit()),
     }
     .sanitized()
 }
@@ -6596,5 +6855,84 @@ mod tests {
             ..VerticalSettings::default()
         };
         assert_eq!(pip_max_size_for_overlay(&overlay, &vertical_split), None);
+    }
+
+    #[test]
+    fn vertical_split_source_and_fit_index_roundtrip_and_clamp_unknown() {
+        for source in [VerticalSplitSource::Camera, VerticalSplitSource::Image] {
+            assert_eq!(
+                vertical_split_source_from_index(vertical_split_source_index(source)),
+                source
+            );
+        }
+        assert_eq!(
+            vertical_split_source_from_index(-1),
+            VerticalSplitSource::Camera
+        );
+        assert_eq!(
+            vertical_split_source_from_index(42),
+            VerticalSplitSource::Camera
+        );
+
+        for fit in [VerticalSplitImageFit::Cover, VerticalSplitImageFit::Contain] {
+            assert_eq!(
+                vertical_split_image_fit_from_index(vertical_split_image_fit_index(fit)),
+                fit
+            );
+        }
+        assert_eq!(
+            vertical_split_image_fit_from_index(-1),
+            VerticalSplitImageFit::Cover
+        );
+        assert_eq!(
+            vertical_split_image_fit_from_index(99),
+            VerticalSplitImageFit::Cover
+        );
+
+        assert_eq!(
+            split_image_display_name(Some(Path::new(r"C:\Imagens\banner.png"))).as_deref(),
+            Some("banner.png")
+        );
+        assert_eq!(split_image_display_name(Some(Path::new(""))), None);
+        assert_eq!(split_image_display_name(None), None);
+    }
+
+    #[test]
+    fn find_any_layout_camera_skips_overlay_when_split_image_active() {
+        let cam = CameraInfo {
+            name: "Webcam USB".to_string(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            mode: None,
+            format: None,
+        };
+        let overlay_only = vec![RecordingLayout {
+            source: CaptureSource::Screen,
+            overlay: CameraOverlay {
+                enabled: true,
+                camera: Some("Webcam USB".to_string()),
+                ..CameraOverlay::default()
+            },
+            ..RecordingLayout::default()
+        }];
+        assert!(find_any_layout_camera(&overlay_only, std::slice::from_ref(&cam), false).is_some());
+        assert!(
+            find_any_layout_camera(&overlay_only, std::slice::from_ref(&cam), true).is_none(),
+            "no modo vertical dividido com imagem, câmera usada apenas para PiP não deve ser aberta"
+        );
+
+        let with_main_cam = vec![
+            overlay_only[0].clone(),
+            RecordingLayout {
+                source: CaptureSource::Camera,
+                camera: Some("Webcam USB".to_string()),
+                ..RecordingLayout::default()
+            },
+        ];
+        assert!(
+            find_any_layout_camera(&with_main_cam, std::slice::from_ref(&cam), true).is_some(),
+            "layout somente de câmera ainda deve manter pré-aquecimento para troca ao vivo"
+        );
     }
 }

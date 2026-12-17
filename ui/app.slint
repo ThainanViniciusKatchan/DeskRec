@@ -1136,9 +1136,19 @@ export component AppWindow inherits Window {
     in-out property <float> vertical-smoothness: 65;
     in-out property <float> vertical-deadzone: 20;
     in-out property <float> vertical-zoom: 100;
-    // 0 = Flutuante (PiP), 1 = Dividido (Tela em cima), 2 = Dividido (Câmera em cima)
+    // 0 = Flutuante (PiP), 1 = Dividido (Tela em cima), 2 = Dividido (Câmera/Imagem em cima)
     in-out property <int> vertical-pip-style: 0;
     in-out property <float> vertical-split-camera-percent: 35;
+    // 0 = Câmera do layout, 1 = Imagem estática
+    in-out property <int> vertical-split-source: 0;
+    in-out property <string> vertical-split-image-path: "";
+    in-out property <string> vertical-split-image-name: "";
+    in-out property <string> vertical-split-image-info: "";
+    in-out property <string> vertical-split-image-error: "";
+    in-out property <bool> vertical-split-image-loaded: false;
+    in-out property <image> vertical-split-image-preview;
+    // 0 = Preencher (cortar), 1 = Ajustar inteira
+    in-out property <int> vertical-split-image-fit: 0;
 
     callback start-clicked();
     callback stop-clicked();
@@ -1166,6 +1176,8 @@ export component AppWindow inherits Window {
     callback bg-removal-preview-clicked();
     callback vertical-toggled();
     callback vertical-settings-changed();
+    callback vertical-split-image-browse-clicked();
+    callback vertical-split-image-clear-clicked();
 
     VerticalLayout {
         padding: 18px;
@@ -3153,10 +3165,10 @@ export component AppWindow inherits Window {
                                     padding: 16px;
                                     spacing: 12px;
 
-                                    SectionTitle { text: "Câmera sobreposta no modo vertical"; }
+                                    SectionTitle { text: "Composição no modo vertical (PiP / tela dividida)"; }
 
                                     Text {
-                                        text: "Define como a câmera sobreposta (PiP) do layout é combinada no vídeo vertical. Layouts sem câmera sobreposta usam 100% da tela.";
+                                        text: "Escolha entre câmera flutuante (PiP) ou tela dividida — exibindo a câmera sobreposta do layout ou uma imagem estática.";
                                         color: Tokens.text-muted;
                                         font-size: 11px;
                                         wrap: word-wrap;
@@ -3188,7 +3200,7 @@ export component AppWindow inherits Window {
                                         }
                                         Chip {
                                             horizontal-stretch: 1;
-                                            label: "Câmera em cima";
+                                            label: root.vertical-split-source == 1 ? "Imagem em cima" : "Câmera em cima";
                                             active: root.vertical-pip-style == 2;
                                             interactive: !root.recording;
                                             clicked => {
@@ -3199,61 +3211,225 @@ export component AppWindow inherits Window {
                                     }
 
                                     if root.vertical-pip-style != 0 : VerticalLayout {
-                                        spacing: 6px;
+                                        spacing: 10px;
 
                                         Divider {}
 
                                         HorizontalLayout {
-                                            height: 24px;
+                                            height: 30px;
                                             spacing: 8px;
 
-                                            FieldLabel { text: "Altura câmera"; width: 88px; }
-                                            Slider {
+                                            FieldLabel { text: "Conteúdo"; width: 88px; }
+                                            Chip {
                                                 horizontal-stretch: 1;
-                                                minimum: 25;
-                                                maximum: 65;
-                                                step: 1;
-                                                enabled: !root.recording;
-                                                value <=> root.vertical-split-camera-percent;
-                                                changed(value) => { root.vertical-settings-changed(); }
-                                            }
-
-                                            if Math.round(root.vertical-split-camera-percent) != 35 && !root.recording : ActionButton {
-                                                text: "Padrão";
-                                                variant: 3;
-                                                min-width: 56px;
-                                                height: 22px;
+                                                label: "Câmera do layout";
+                                                active: root.vertical-split-source != 1;
+                                                interactive: !root.recording;
                                                 clicked => {
-                                                    root.vertical-split-camera-percent = 35;
+                                                    root.vertical-split-source = 0;
                                                     root.vertical-settings-changed();
                                                 }
                                             }
-
-                                            Rectangle {
-                                                width: 48px;
-                                                height: 22px;
-                                                border-radius: 5px;
-                                                background: Tokens.bg-elevated;
-
-                                                Text {
-                                                    text: Math.round(root.vertical-split-camera-percent) + "%";
-                                                    color: Tokens.text-secondary;
-                                                    font-size: 11px;
-                                                    font-weight: 600;
-                                                    horizontal-alignment: center;
-                                                    vertical-alignment: center;
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Imagem";
+                                                active: root.vertical-split-source == 1;
+                                                interactive: !root.recording;
+                                                clicked => {
+                                                    root.vertical-split-source = 1;
+                                                    root.vertical-settings-changed();
                                                 }
                                             }
                                         }
 
-                                        Text {
-                                            text: "Divisão atual: "
-                                                + (100 - Math.round(root.vertical-split-camera-percent))
-                                                + "% tela · "
-                                                + Math.round(root.vertical-split-camera-percent)
-                                                + "% câmera.";
+                                        if root.vertical-split-source != 1 : Text {
+                                            text: "Usa a câmera sobreposta (PiP) do layout ativo. Layouts sem câmera sobreposta usam 100% da tela.";
                                             color: Tokens.text-muted;
                                             font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+
+                                        if root.vertical-split-source == 1 : VerticalLayout {
+                                            spacing: 8px;
+
+                                            Rectangle {
+                                                border-radius: 7px;
+                                                background: Tokens.bg-app;
+                                                border-width: 1px;
+                                                border-color: root.vertical-split-image-error != "" ? Tokens.danger : Tokens.border-subtle;
+
+                                                HorizontalLayout {
+                                                    padding: 10px;
+                                                    spacing: 10px;
+
+                                                    Rectangle {
+                                                        width: 72px;
+                                                        height: 48px;
+                                                        border-radius: 5px;
+                                                        background: Tokens.bg-preview;
+                                                        border-width: 1px;
+                                                        border-color: Tokens.border-subtle;
+                                                        clip: true;
+
+                                                        if root.vertical-split-image-loaded : Image {
+                                                            width: 100%;
+                                                            height: 100%;
+                                                            source: root.vertical-split-image-preview;
+                                                            image-fit: contain;
+                                                        }
+
+                                                        if !root.vertical-split-image-loaded : Text {
+                                                            text: "Sem\nimagem";
+                                                            color: Tokens.text-faint;
+                                                            font-size: 10px;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        alignment: center;
+                                                        spacing: 2px;
+
+                                                        Text {
+                                                            text: root.vertical-split-image-name != ""
+                                                                ? root.vertical-split-image-name
+                                                                : "Nenhuma imagem selecionada";
+                                                            color: Tokens.text-primary;
+                                                            font-size: 12px;
+                                                            font-weight: 600;
+                                                            overflow: elide;
+                                                        }
+
+                                                        Text {
+                                                            text: root.vertical-split-image-error != ""
+                                                                ? root.vertical-split-image-error
+                                                                : (root.vertical-split-image-info != ""
+                                                                    ? root.vertical-split-image-info
+                                                                    : "PNG, JPG, WebP, BMP ou GIF. Sem imagem, usa 100% da tela.");
+                                                            color: root.vertical-split-image-error != ""
+                                                                ? Tokens.danger-text
+                                                                : Tokens.text-muted;
+                                                            font-size: 11px;
+                                                            wrap: word-wrap;
+                                                        }
+                                                    }
+
+                                                    VerticalLayout {
+                                                        alignment: center;
+
+                                                        HorizontalLayout {
+                                                            spacing: 6px;
+
+                                                            ActionButton {
+                                                                text: root.vertical-split-image-name != "" ? "Trocar…" : "Escolher…";
+                                                                variant: 1;
+                                                                height: 28px;
+                                                                enabled: !root.recording;
+                                                                clicked => { root.vertical-split-image-browse-clicked(); }
+                                                            }
+
+                                                            if root.vertical-split-image-name != "" : ActionButton {
+                                                                text: "Remover";
+                                                                variant: 3;
+                                                                height: 28px;
+                                                                enabled: !root.recording;
+                                                                clicked => { root.vertical-split-image-clear-clicked(); }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                height: 30px;
+                                                spacing: 8px;
+
+                                                FieldLabel { text: "Ajuste"; width: 88px; }
+                                                Chip {
+                                                    horizontal-stretch: 1;
+                                                    label: "Preencher (cortar)";
+                                                    active: root.vertical-split-image-fit != 1;
+                                                    interactive: !root.recording;
+                                                    clicked => {
+                                                        root.vertical-split-image-fit = 0;
+                                                        root.vertical-settings-changed();
+                                                    }
+                                                }
+                                                Chip {
+                                                    horizontal-stretch: 1;
+                                                    label: "Ajustar inteira";
+                                                    active: root.vertical-split-image-fit == 1;
+                                                    interactive: !root.recording;
+                                                    clicked => {
+                                                        root.vertical-split-image-fit = 1;
+                                                        root.vertical-settings-changed();
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Divider {}
+
+                                        VerticalLayout {
+                                            spacing: 6px;
+
+                                            HorizontalLayout {
+                                                height: 24px;
+                                                spacing: 8px;
+
+                                                FieldLabel {
+                                                    text: root.vertical-split-source == 1 ? "Altura imagem" : "Altura câmera";
+                                                    width: 88px;
+                                                }
+                                                Slider {
+                                                    horizontal-stretch: 1;
+                                                    minimum: 25;
+                                                    maximum: 65;
+                                                    step: 1;
+                                                    enabled: !root.recording;
+                                                    value <=> root.vertical-split-camera-percent;
+                                                    changed(value) => { root.vertical-settings-changed(); }
+                                                }
+
+                                                if Math.round(root.vertical-split-camera-percent) != 35 && !root.recording : ActionButton {
+                                                    text: "Padrão";
+                                                    variant: 3;
+                                                    min-width: 56px;
+                                                    height: 22px;
+                                                    clicked => {
+                                                        root.vertical-split-camera-percent = 35;
+                                                        root.vertical-settings-changed();
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    width: 48px;
+                                                    height: 22px;
+                                                    border-radius: 5px;
+                                                    background: Tokens.bg-elevated;
+
+                                                    Text {
+                                                        text: Math.round(root.vertical-split-camera-percent) + "%";
+                                                        color: Tokens.text-secondary;
+                                                        font-size: 11px;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                text: "Divisão atual: "
+                                                    + (100 - Math.round(root.vertical-split-camera-percent))
+                                                    + "% tela · "
+                                                    + Math.round(root.vertical-split-camera-percent)
+                                                    + (root.vertical-split-source == 1 ? "% imagem." : "% câmera.");
+                                                color: Tokens.text-muted;
+                                                font-size: 11px;
+                                            }
                                         }
                                     }
                                 }
