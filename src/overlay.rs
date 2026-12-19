@@ -10,17 +10,19 @@
 //! câmera ──▶ CameraTap (último frame)
 //! ```
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 
-use crate::capture::{Frame, FrameSink};
+use crate::capture::{Frame, FrameSink, SharedFrame};
 use crate::settings::CameraOverlay;
 
 /// Frame da câmera pronto para composição (clonagem barata via `Arc`).
 pub struct CameraFrame {
     pub width: u32,
     pub height: u32,
+    /// Identificador monotônico do quadro da webcam (`>= 1`).
+    pub generation: u64,
     /// BGRA empacotado (`stride == width * 4`).
     pub data: Vec<u8>,
 }
@@ -28,12 +30,14 @@ pub struct CameraFrame {
 /// Último frame da câmera de sobreposição, compartilhado entre as threads.
 pub struct CameraSlot {
     inner: Mutex<Option<Arc<CameraFrame>>>,
+    next_generation: AtomicU64,
 }
 
 impl CameraSlot {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(None),
+            next_generation: AtomicU64::new(1),
         })
     }
 
@@ -54,10 +58,12 @@ impl CameraSlot {
         let Ok(mut slot) = self.inner.lock() else {
             return None;
         };
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed).max(1);
 
         Some(slot.replace(Arc::new(CameraFrame {
             width,
             height,
+            generation,
             data,
         })))
     }
@@ -399,6 +405,69 @@ pub fn blit_bgra_rounded(
     rect: OverlayRect,
     corner_radius: f32,
 ) {
+    let mut x_map = Vec::new();
+    blit_bgra_rounded_cached(
+        cam_w,
+        cam_h,
+        camera,
+        out_w,
+        out_h,
+        out,
+        rect,
+        corner_radius,
+        &mut x_map,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn blit_bgra_rounded_with_x_map(
+    cam_w: u32,
+    cam_h: u32,
+    camera: &[u8],
+    out_w: u32,
+    out_h: u32,
+    out: &mut [u8],
+    rect: OverlayRect,
+    corner_radius: f32,
+    x_map_key: &mut (u32, u32, u32),
+    x_map: &mut Vec<usize>,
+) {
+    if cam_w == 0 || rect.width == 0 || rect.x >= out_w {
+        return;
+    }
+    let draw_w = rect.width.min(out_w - rect.x);
+    let key = (cam_w, rect.width, draw_w);
+    if *x_map_key != key || x_map.len() != draw_w as usize {
+        x_map.clear();
+        x_map.reserve(draw_w as usize);
+        x_map.extend((0..draw_w as usize).map(|col| col * cam_w as usize / rect.width as usize));
+        *x_map_key = key;
+    }
+    blit_bgra_rounded_cached(
+        cam_w,
+        cam_h,
+        camera,
+        out_w,
+        out_h,
+        out,
+        rect,
+        corner_radius,
+        x_map,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_bgra_rounded_cached(
+    cam_w: u32,
+    cam_h: u32,
+    camera: &[u8],
+    out_w: u32,
+    out_h: u32,
+    out: &mut [u8],
+    rect: OverlayRect,
+    corner_radius: f32,
+    x_map: &mut Vec<usize>,
+) {
     if cam_w == 0
         || cam_h == 0
         || rect.width == 0
@@ -417,9 +486,12 @@ pub fn blit_bgra_rounded(
 
     let height = rect.height.min(out_h - rect.y);
     let width = rect.width.min(out_w - rect.x);
-    let x_map: Vec<usize> = (0..width as usize)
-        .map(|col| col * cam_w as usize / rect.width as usize)
-        .collect();
+    if x_map.len() != width as usize {
+        x_map.clear();
+        x_map.reserve(width as usize);
+        x_map.extend((0..width as usize).map(|col| col * cam_w as usize / rect.width as usize));
+    }
+    let x_map = &x_map[..width as usize];
     let row_bytes = width as usize * 4;
     let rect_w = rect.width as f32;
     let rect_h = rect.height as f32;
@@ -459,7 +531,7 @@ pub fn blit_bgra_rounded(
 
         if dy == 0.0 {
             let mut row_fully_opaque = true;
-            for (dst_px, &sx) in out_px.iter_mut().zip(&x_map) {
+            for (dst_px, &sx) in out_px.iter_mut().zip(x_map) {
                 let src = cam_px[sx];
                 match src[3] {
                     255 => *dst_px = src,
@@ -502,6 +574,38 @@ pub fn blit_bgra_rounded(
     }
 }
 
+struct CachedOverlayFrame {
+    frame_gen: u64,
+    cam_gen: u64,
+    out_w: u32,
+    out_h: u32,
+    rect: OverlayRect,
+    radius_bits: u32,
+    out_gen: u64,
+    data: Arc<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct OverlayCache {
+    x_map_key: (u32, u32, u32),
+    x_map: Vec<usize>,
+    last_composited: Option<CachedOverlayFrame>,
+}
+
+impl OverlayCache {
+    fn prepare_x_map(&mut self, cam_w: u32, rect_w: u32, draw_w: u32) -> &mut Vec<usize> {
+        let key = (cam_w, rect_w, draw_w);
+        if self.x_map_key != key || self.x_map.len() != draw_w as usize {
+            self.x_map.clear();
+            self.x_map.reserve(draw_w as usize);
+            self.x_map
+                .extend((0..draw_w as usize).map(|col| col * cam_w as usize / rect_w as usize));
+            self.x_map_key = key;
+        }
+        &mut self.x_map
+    }
+}
+
 /// Sink que desenha a câmera sobre cada frame antes de entregar adiante.
 ///
 /// A configuração fica atrás de um `RwLock` compartilhado para que trocar de
@@ -511,7 +615,9 @@ pub struct OverlaySink {
     inner: Option<Box<dyn FrameSink>>,
     slot: Arc<CameraSlot>,
     config: Arc<RwLock<CameraOverlay>>,
-    /// Buffers reaproveitados quando não há destino por trás.
+    cache: Mutex<OverlayCache>,
+    /// Buffers reaproveitados quando não há destino por trás ou para copiar um
+    /// `SharedFrame` ainda retido por outro consumidor (ex.: gravação dupla).
     pool: Mutex<Vec<Vec<u8>>>,
 }
 
@@ -534,7 +640,45 @@ impl OverlaySink {
             inner,
             slot,
             config,
+            cache: Mutex::new(OverlayCache::default()),
             pool: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn blit_with_cache(
+        &self,
+        camera: &CameraFrame,
+        out_w: u32,
+        out_h: u32,
+        out: &mut [u8],
+        rect: OverlayRect,
+        radius: f32,
+    ) {
+        let draw_w = rect.width.min(out_w.saturating_sub(rect.x));
+        if let Ok(mut cache) = self.cache.lock() {
+            let x_map = cache.prepare_x_map(camera.width, rect.width, draw_w);
+            blit_bgra_rounded_cached(
+                camera.width,
+                camera.height,
+                &camera.data,
+                out_w,
+                out_h,
+                out,
+                rect,
+                radius,
+                x_map,
+            );
+        } else {
+            blit_bgra_rounded(
+                camera.width,
+                camera.height,
+                &camera.data,
+                out_w,
+                out_h,
+                out,
+                rect,
+                radius,
+            );
         }
     }
 }
@@ -576,10 +720,8 @@ impl FrameSink for OverlaySink {
                 config.rounded_corners,
                 config.roundness_percent,
             );
-            blit_bgra_rounded(
-                camera.width,
-                camera.height,
-                &camera.data,
+            self.blit_with_cache(
+                &camera,
                 frame.width,
                 frame.height,
                 &mut frame.data,
@@ -598,6 +740,130 @@ impl FrameSink for OverlaySink {
             pool.push(frame.data);
         }
 
+        true
+    }
+
+    fn push_shared(&self, frame: SharedFrame) -> bool {
+        let config = self
+            .config
+            .read()
+            .ok()
+            .filter(|config| config.enabled)
+            .map(|config| config.clone());
+
+        let (Some(config), Some(camera)) = (config, self.slot.latest()) else {
+            // Sem PiP ativo: encaminha o `Arc` sem nenhuma cópia.
+            if let Some(sink) = &self.inner {
+                return sink.push_shared(frame);
+            }
+            return true;
+        };
+
+        let Some(rect) = OverlayRect::calculate(
+            frame.width,
+            frame.height,
+            camera.width,
+            camera.height,
+            &config,
+        ) else {
+            if let Some(sink) = &self.inner {
+                return sink.push_shared(frame);
+            }
+            return true;
+        };
+
+        let radius = corner_radius(
+            rect.width,
+            rect.height,
+            config.rounded_corners,
+            config.roundness_percent,
+        );
+        let radius_bits = radius.to_bits();
+
+        if frame.generation != 0
+            && camera.generation != 0
+            && let Ok(cache) = self.cache.lock()
+            && let Some(cached) = cache.last_composited.as_ref()
+            && cached.frame_gen == frame.generation
+            && cached.cam_gen == camera.generation
+            && cached.out_w == frame.width
+            && cached.out_h == frame.height
+            && cached.rect == rect
+            && cached.radius_bits == radius_bits
+        {
+            let reused =
+                SharedFrame::new(frame.width, frame.height, frame.pts, cached.data.clone())
+                    .with_latency(frame.latency)
+                    .with_generation(cached.out_gen);
+            drop(cache);
+            if let Some(sink) = &self.inner {
+                return sink.push_shared(reused);
+            }
+            return true;
+        }
+
+        let needed = Frame::frame_bytes(frame.width, frame.height);
+        if frame.data.len() < needed {
+            return false;
+        }
+
+        let mut buf = match Arc::try_unwrap(frame.data) {
+            Ok(owned) => owned,
+            Err(shared) => {
+                // Prioriza `self.acquire()` (pool reciclado do `PipelineSink`)
+                // antes de alocar um buffer novo de ~8 MiB.
+                let mut dst = self.acquire();
+                dst.resize(needed, 0);
+                dst[..needed].copy_from_slice(&shared[..needed]);
+                dst
+            }
+        };
+        self.blit_with_cache(&camera, frame.width, frame.height, &mut buf, rect, radius);
+
+        if frame.generation != 0 && camera.generation != 0 {
+            let out_gen = Frame::next_generation();
+            let composited = Arc::new(buf);
+            let old = self.cache.lock().ok().and_then(|mut cache| {
+                cache
+                    .last_composited
+                    .replace(CachedOverlayFrame {
+                        frame_gen: frame.generation,
+                        cam_gen: camera.generation,
+                        out_w: frame.width,
+                        out_h: frame.height,
+                        rect,
+                        radius_bits,
+                        out_gen,
+                        data: composited.clone(),
+                    })
+                    .map(|prev| prev.data)
+            });
+            if let Some(old) = old
+                && let Ok(raw) = Arc::try_unwrap(old)
+                && let Ok(mut pool) = self.pool.lock()
+                && pool.len() < 2
+            {
+                pool.push(raw);
+            }
+            let out_frame = SharedFrame::new(frame.width, frame.height, frame.pts, composited)
+                .with_latency(frame.latency)
+                .with_generation(out_gen);
+            if let Some(sink) = &self.inner {
+                return sink.push_shared(out_frame);
+            }
+            return true;
+        }
+
+        let out_frame =
+            Frame::new(frame.width, frame.height, frame.pts, buf).with_latency(frame.latency);
+        if let Some(sink) = &self.inner {
+            return sink.push(out_frame);
+        }
+        if let Ok(mut pool) = self.pool.lock()
+            && pool.len() < 2
+        {
+            pool.push(out_frame.data);
+        }
         true
     }
 }
@@ -1049,5 +1315,69 @@ mod tests {
         assert_eq!(pixel(4, 10), &[10, 10, 10, 10]);
         // Canto superior direito fora do raio arredondado -> fundo preservado.
         assert_eq!(pixel(19, 0), &[10, 10, 10, 10]);
+    }
+
+    #[derive(Default)]
+    struct SharedPtrCollector(Mutex<Vec<(usize, u64)>>);
+
+    impl FrameSink for Arc<SharedPtrCollector> {
+        fn acquire(&self) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn push(&self, frame: Frame) -> bool {
+            if let Ok(mut ptrs) = self.0.lock() {
+                ptrs.push((frame.data.as_ptr() as usize, frame.generation));
+            }
+            true
+        }
+
+        fn push_shared(&self, frame: SharedFrame) -> bool {
+            if let Ok(mut ptrs) = self.0.lock() {
+                ptrs.push((frame.data.as_ptr() as usize, frame.generation));
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn overlay_sink_push_shared_zero_copy_when_disabled_and_cached_when_static() {
+        let collected = Arc::new(SharedPtrCollector::default());
+        let slot = CameraSlot::new();
+        let cfg = Arc::new(RwLock::new(CameraOverlay {
+            enabled: false,
+            size_percent: 25,
+            ..CameraOverlay::default()
+        }));
+        let sink =
+            OverlaySink::shared(Some(Box::new(collected.clone())), slot.clone(), cfg.clone());
+
+        let buf = Arc::new(vec![42u8; 8 * 8 * 4]);
+        let expected_ptr = buf.as_ptr() as usize;
+        let sf = SharedFrame::new(8, 8, Default::default(), buf.clone()).with_generation(1);
+        assert!(sink.push_shared(sf));
+        assert_eq!(collected.0.lock().expect("ptrs")[0].0, expected_ptr);
+
+        // Ativa PiP e envia duas vezes a mesma geração: 2ª reutiliza o mesmo Arc composto.
+        let cam_tap = CameraTap::new(slot);
+        cam_tap.push(Frame::new(4, 4, Default::default(), vec![200u8; 4 * 4 * 4]));
+        cfg.write().expect("cfg").enabled = true;
+
+        let sf1 = SharedFrame::new(8, 8, Default::default(), buf.clone()).with_generation(5);
+        let sf2 = SharedFrame::new(8, 8, Default::default(), buf).with_generation(5);
+        assert!(sink.push_shared(sf1));
+        assert!(sink.push_shared(sf2));
+
+        let ptrs = collected.0.lock().expect("ptrs");
+        assert_eq!(ptrs.len(), 3);
+        assert_eq!(
+            ptrs[1].0, ptrs[2].0,
+            "mesma geração de tela e câmera deve reutilizar o Arc composto em cache"
+        );
+        assert_ne!(ptrs[1].1, 0, "geração composta nunca deve ser 0");
+        assert_eq!(
+            ptrs[1].1, ptrs[2].1,
+            "cache hit deve preservar a mesma geração global composta"
+        );
     }
 }

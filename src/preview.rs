@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::capture::{Frame, FrameSink};
+use crate::capture::{Frame, FrameSink, SharedFrame};
 
 /// Tamanho máximo da imagem de preview na janela principal.
 pub const MAX_WIDTH: u32 = 480;
@@ -23,12 +23,11 @@ pub const MAX_HEIGHT: u32 = 270;
 pub const MATTE_MAX_WIDTH: u32 = 640;
 pub const MATTE_MAX_HEIGHT: u32 = 360;
 
-/// No máximo ~30 atualizações por segundo no buffer (a captura roda mais rápido).
-///
-/// A pré-visualização é o que o usuário vê enquanto grava: abaixo disso uma tela
-/// parada continua parecendo normal, mas a câmera (movimento) fica visivelmente
-/// travada, então o limite acompanha a cadência de uma webcam.
-const MIN_INTERVAL: Duration = Duration::from_millis(25);
+/// Alinhado com `PREVIEW_TICK` da UI (33 ms ≈ 30 fps) para não converter
+/// quadros que nunca serão exibidos.
+const MIN_INTERVAL: Duration = Duration::from_millis(33);
+/// Cadência recomendada para o preview durante gravação simultânea (~20 fps).
+pub const DUAL_MIN_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Cópia pronta para a UI: pixels RGBA empacotados.
 #[derive(Debug, Clone, Default)]
@@ -46,6 +45,7 @@ struct Slot {
     x_map_src_w: u32,
     x_map: Vec<usize>,
     sequence: u64,
+    last_read_sequence: u64,
 }
 
 fn ensure_x_map(slot: &mut Slot, src_w: u32, dst_w: u32) {
@@ -83,12 +83,20 @@ impl PreviewBuffer {
         self.inner.lock().map(|slot| slot.sequence).unwrap_or(0)
     }
 
+    /// Indica se há um quadro publicado que a UI ainda não consumiu.
+    pub fn has_unread(&self) -> bool {
+        self.inner
+            .lock()
+            .is_ok_and(|slot| slot.sequence > slot.last_read_sequence)
+    }
+
     /// Cópia do último frame (ou `None` se nada foi capturado ainda).
     pub fn snapshot(&self) -> Option<PreviewImage> {
-        let slot = self.inner.lock().ok()?;
+        let mut slot = self.inner.lock().ok()?;
         if slot.sequence == 0 || slot.width == 0 || slot.height == 0 {
             return None;
         }
+        slot.last_read_sequence = slot.sequence;
 
         Some(PreviewImage {
             width: slot.width,
@@ -99,11 +107,29 @@ impl PreviewBuffer {
 
     /// Lê o último frame diretamente sob o lock para evitar clonar o `Vec`.
     pub fn with_latest<R>(&self, f: impl FnOnce(u64, u32, u32, &[u8]) -> R) -> Option<R> {
-        let slot = self.inner.lock().ok()?;
+        let mut slot = self.inner.lock().ok()?;
         if slot.sequence == 0 || slot.width == 0 || slot.height == 0 {
             return None;
         }
+        slot.last_read_sequence = slot.sequence;
         Some(f(slot.sequence, slot.width, slot.height, &slot.rgba))
+    }
+
+    /// Publica diretamente pixels RGBA já redimensionados (ex.: shader GPU
+    /// da Onda 3), sem downscale nem swizzle na CPU.
+    pub fn update_rgba_direct(&self, dst_w: u32, dst_h: u32, src_rgba: &[u8]) {
+        let needed = dst_w as usize * dst_h as usize * 4;
+        if dst_w == 0 || dst_h == 0 || src_rgba.len() < needed {
+            return;
+        }
+        let Ok(mut slot) = self.inner.lock() else {
+            return;
+        };
+        slot.width = dst_w;
+        slot.height = dst_h;
+        slot.rgba.resize(needed, 0);
+        slot.rgba[..needed].copy_from_slice(&src_rgba[..needed]);
+        slot.sequence += 1;
     }
 
     fn update(&self, src_w: u32, src_h: u32, src_bgra: &[u8]) {
@@ -176,6 +202,7 @@ pub struct PreviewTap {
     inner: Option<Box<dyn FrameSink>>,
     buffer: Arc<PreviewBuffer>,
     last_update: Mutex<Option<Instant>>,
+    min_interval: Duration,
     /// Quando `false`, pula a conversão/cópia do preview (janela oculta ou minimizada).
     enabled: Arc<AtomicBool>,
     /// Buffers reaproveitados quando não há sink de gravação por trás.
@@ -184,7 +211,12 @@ pub struct PreviewTap {
 
 impl PreviewTap {
     pub fn new(inner: Option<Box<dyn FrameSink>>, buffer: Arc<PreviewBuffer>) -> Self {
-        Self::with_enabled(inner, buffer, Arc::new(AtomicBool::new(true)))
+        Self::with_enabled_and_interval(
+            inner,
+            buffer,
+            Arc::new(AtomicBool::new(true)),
+            MIN_INTERVAL,
+        )
     }
 
     pub fn with_enabled(
@@ -192,17 +224,27 @@ impl PreviewTap {
         buffer: Arc<PreviewBuffer>,
         enabled: Arc<AtomicBool>,
     ) -> Self {
+        Self::with_enabled_and_interval(inner, buffer, enabled, MIN_INTERVAL)
+    }
+
+    pub fn with_enabled_and_interval(
+        inner: Option<Box<dyn FrameSink>>,
+        buffer: Arc<PreviewBuffer>,
+        enabled: Arc<AtomicBool>,
+        min_interval: Duration,
+    ) -> Self {
         Self {
             inner,
             buffer,
             last_update: Mutex::new(None),
+            min_interval,
             enabled,
             pool: Mutex::new(Vec::new()),
         }
     }
 
-    fn tap(&self, frame: &Frame) {
-        if !self.enabled.load(Ordering::Relaxed) {
+    fn tap_slice(&self, width: u32, height: u32, data: &[u8]) {
+        if !self.enabled.load(Ordering::Relaxed) || self.buffer.has_unread() {
             return;
         }
         let now = Instant::now();
@@ -213,7 +255,7 @@ impl PreviewTap {
             };
 
             match *last {
-                Some(previous) if now.duration_since(previous) < MIN_INTERVAL => false,
+                Some(previous) if now.duration_since(previous) < self.min_interval => false,
                 _ => {
                     *last = Some(now);
                     true
@@ -222,7 +264,7 @@ impl PreviewTap {
         };
 
         if due {
-            self.buffer.update(frame.width, frame.height, &frame.data);
+            self.buffer.update(width, height, data);
         }
     }
 }
@@ -241,7 +283,7 @@ impl FrameSink for PreviewTap {
     }
 
     fn push(&self, frame: Frame) -> bool {
-        self.tap(&frame);
+        self.tap_slice(frame.width, frame.height, &frame.data);
 
         if let Some(sink) = &self.inner {
             return sink.push(frame);
@@ -255,6 +297,15 @@ impl FrameSink for PreviewTap {
             pool.push(frame.data);
         }
 
+        true
+    }
+
+    fn push_shared(&self, frame: SharedFrame) -> bool {
+        self.tap_slice(frame.width, frame.height, &frame.data);
+
+        if let Some(sink) = &self.inner {
+            return sink.push_shared(frame);
+        }
         true
     }
 }

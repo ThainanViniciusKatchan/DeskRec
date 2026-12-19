@@ -25,7 +25,7 @@ use super::{Container, EncoderSummary, FrameView, VideoCodec, VideoSpec};
 /// o arquivo no final: este prazo só cobre o flush dos últimos pacotes e o
 /// fechamento do contêiner, inclusive em gravações de vários GB.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
-const STDIN_BUFFER: usize = 1 << 20; // 1 MiB
+const STDIN_BUFFER: usize = 8 << 20; // 8 MiB (comporta 1 frame 1080p BGRA ou ~2,7 NV12)
 /// Dimensões mínimas aceitas de forma confiável por encoders de hardware.
 const MIN_HW_WIDTH: u32 = 640;
 const MIN_HW_HEIGHT: u32 = 360;
@@ -56,7 +56,12 @@ fn encoder_name(codec: VideoCodec, backend: HardwareEncoder) -> &'static str {
     }
 }
 
-fn encoder_args(codec: VideoCodec, backend: HardwareEncoder, fast_preset: bool) -> Vec<String> {
+fn encoder_args(
+    codec: VideoCodec,
+    backend: HardwareEncoder,
+    fast_preset: bool,
+    max_threads: Option<u32>,
+) -> Vec<String> {
     let name = encoder_name(codec, backend).to_string();
     match backend {
         HardwareEncoder::Nvenc => {
@@ -75,7 +80,7 @@ fn encoder_args(codec: VideoCodec, backend: HardwareEncoder, fast_preset: bool) 
                 "-cq".into(),
                 cq.into(),
                 "-pix_fmt".into(),
-                "yuv420p".into(),
+                "nv12".into(),
             ]
         }
         HardwareEncoder::Qsv => {
@@ -104,6 +109,8 @@ fn encoder_args(codec: VideoCodec, backend: HardwareEncoder, fast_preset: bool) 
             vec![
                 "-c:v".into(),
                 name,
+                "-usage".into(),
+                "lowlatency_high_quality".into(),
                 "-quality".into(),
                 "speed".into(),
                 "-rc".into(),
@@ -112,20 +119,29 @@ fn encoder_args(codec: VideoCodec, backend: HardwareEncoder, fast_preset: bool) 
                 qp.into(),
                 "-qp_p".into(),
                 qp.into(),
+                "-async_depth".into(),
+                "4".into(),
                 "-pix_fmt".into(),
-                "yuv420p".into(),
+                "nv12".into(),
             ]
         }
-        HardwareEncoder::Software => vec![
-            "-c:v".into(),
-            name,
-            "-preset".into(),
-            codec.preset_for(fast_preset).into(),
-            "-crf".into(),
-            codec.crf().to_string(),
-            "-pix_fmt".into(),
-            "yuv420p".into(),
-        ],
+        HardwareEncoder::Software => {
+            let mut args = vec![
+                "-c:v".into(),
+                name,
+                "-preset".into(),
+                codec.preset_for(fast_preset).into(),
+                "-crf".into(),
+                codec.crf().to_string(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+            ];
+            if let Some(threads) = max_threads.filter(|&n| n > 0) {
+                args.push("-threads".into());
+                args.push(threads.to_string());
+            }
+            args
+        }
     }
 }
 
@@ -143,7 +159,7 @@ fn probe_backend(codec: VideoCodec, backend: HardwareEncoder) -> Option<Duration
         "-frames:v",
         "1",
     ])
-    .args(encoder_args(codec, backend, false))
+    .args(encoder_args(codec, backend, false, None))
     .args(["-f", "null", "-"])
     .stdin(Stdio::null())
     .stdout(Stdio::null())
@@ -261,13 +277,15 @@ impl FfmpegWriter {
         }
 
         let backend = resolve_encoder(spec);
-        let enc_args = encoder_args(spec.codec, backend, spec.fast_preset);
+        let enc_args = encoder_args(spec.codec, backend, spec.fast_preset, spec.max_threads);
         log::info!(
-            "encoder selecionado: {} ({}x{} @ {} fps)",
+            "encoder selecionado: {} ({}x{} @ {} fps, pipe={}, threads={:?})",
             encoder_name(spec.codec, backend),
             spec.width,
             spec.height,
-            spec.fps
+            spec.fps,
+            spec.format.ffmpeg_name(),
+            spec.max_threads
         );
 
         // Keyframe a cada 2 s garante limpeza do GOP e gravação rápida em MP4
@@ -364,10 +382,15 @@ impl FfmpegWriter {
 
         let row_bytes = frame.row_bytes();
         anyhow::ensure!(frame.stride >= row_bytes, "stride menor que a linha");
-        let needed = frame
-            .stride
-            .checked_mul(frame.height as usize)
-            .context("geometria absurda (overflow de stride)")?;
+        let needed = if frame.format == super::PixelFormat::Nv12 {
+            anyhow::ensure!(frame.stride == row_bytes, "NV12 requer buffer empacotado");
+            frame.frame_bytes()
+        } else {
+            frame
+                .stride
+                .checked_mul(frame.height as usize)
+                .context("geometria absurda (overflow de stride)")?
+        };
         anyhow::ensure!(
             frame.data.len() >= needed,
             "buffer curto: {} bytes para {} esperados",
@@ -377,8 +400,8 @@ impl FfmpegWriter {
 
         let stdin = self.stdin.as_mut().context("encoder já finalizado")?;
 
-        if frame.stride == row_bytes {
-            // Caminho rápido: frame empacotado, uma única escrita.
+        if frame.format == super::PixelFormat::Nv12 || frame.stride == row_bytes {
+            // Caminho rápido: frame empacotado (BGRA/RGBA ou NV12), uma única escrita.
             stdin
                 .write_all(&frame.data[..needed])
                 .context("falha ao escrever frame no ffmpeg")?;
@@ -485,7 +508,7 @@ mod tests {
     #[test]
     fn encoder_args_match_each_backend_and_preset() {
         assert_eq!(
-            encoder_args(VideoCodec::H264, HardwareEncoder::Nvenc, false),
+            encoder_args(VideoCodec::H264, HardwareEncoder::Nvenc, false, None),
             [
                 "-c:v",
                 "h264_nvenc",
@@ -496,11 +519,11 @@ mod tests {
                 "-cq",
                 "20",
                 "-pix_fmt",
-                "yuv420p"
+                "nv12"
             ]
         );
         assert_eq!(
-            encoder_args(VideoCodec::H265, HardwareEncoder::Qsv, false),
+            encoder_args(VideoCodec::H265, HardwareEncoder::Qsv, false, None),
             [
                 "-c:v",
                 "hevc_qsv",
@@ -513,14 +536,28 @@ mod tests {
             ]
         );
         assert_eq!(
-            encoder_args(VideoCodec::H264, HardwareEncoder::Amf, false),
+            encoder_args(VideoCodec::H264, HardwareEncoder::Amf, false, None),
             [
-                "-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "20", "-qp_p",
-                "20", "-pix_fmt", "yuv420p"
+                "-c:v",
+                "h264_amf",
+                "-usage",
+                "lowlatency_high_quality",
+                "-quality",
+                "speed",
+                "-rc",
+                "cqp",
+                "-qp_i",
+                "20",
+                "-qp_p",
+                "20",
+                "-async_depth",
+                "4",
+                "-pix_fmt",
+                "nv12"
             ]
         );
         assert_eq!(
-            encoder_args(VideoCodec::H264, HardwareEncoder::Software, false),
+            encoder_args(VideoCodec::H264, HardwareEncoder::Software, false, None),
             [
                 "-c:v",
                 "libx264",
@@ -533,7 +570,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            encoder_args(VideoCodec::H265, HardwareEncoder::Software, true),
+            encoder_args(VideoCodec::H265, HardwareEncoder::Software, true, Some(6)),
             [
                 "-c:v",
                 "libx265",
@@ -542,7 +579,9 @@ mod tests {
                 "-crf",
                 "24",
                 "-pix_fmt",
-                "yuv420p"
+                "yuv420p",
+                "-threads",
+                "6"
             ]
         );
     }
@@ -557,6 +596,7 @@ mod tests {
             codec: VideoCodec::H264,
             container: Container::Mkv,
             fast_preset: false,
+            max_threads: None,
         };
         assert_eq!(resolve_encoder(small), HardwareEncoder::Software);
         assert!(!is_eligible_for_hardware(small));

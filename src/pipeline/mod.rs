@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -23,10 +23,129 @@ use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 
 pub use crate::capture::Frame;
-use crate::capture::FrameSink;
+use crate::capture::{FrameSink, SharedFrame};
 use crate::encoder::{
     Container, EncoderSummary, FfmpegWriter, FrameView, PixelFormat, VideoCodec, VideoSpec,
+    bgra_to_nv12, nv12_frame_bytes,
 };
+
+enum PipelineItem {
+    Owned(Frame),
+    Shared(SharedFrame),
+}
+
+impl PipelineItem {
+    fn pts(&self) -> Duration {
+        match self {
+            Self::Owned(f) => f.pts,
+            Self::Shared(f) => f.pts,
+        }
+    }
+
+    fn set_pts(&mut self, pts: Duration) {
+        match self {
+            Self::Owned(f) => f.pts = pts,
+            Self::Shared(f) => f.pts = pts,
+        }
+    }
+
+    fn latency(&self) -> Duration {
+        match self {
+            Self::Owned(f) => f.latency,
+            Self::Shared(f) => f.latency,
+        }
+    }
+
+    fn width(&self) -> u32 {
+        match self {
+            Self::Owned(f) => f.width,
+            Self::Shared(f) => f.width,
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            Self::Owned(f) => f.height,
+            Self::Shared(f) => f.height,
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Owned(f) => f.generation,
+            Self::Shared(f) => f.generation,
+        }
+    }
+
+    fn data(&self) -> &[u8] {
+        match self {
+            Self::Owned(f) => &f.data,
+            Self::Shared(f) => &f.data,
+        }
+    }
+
+    fn format(&self) -> PixelFormat {
+        match self {
+            Self::Owned(_) => PixelFormat::Bgra8,
+            Self::Shared(f) => f.format,
+        }
+    }
+
+    fn shared_weak(&self) -> Option<Weak<Vec<u8>>> {
+        match self {
+            Self::Owned(_) => None,
+            Self::Shared(f) => Some(Arc::downgrade(&f.data)),
+        }
+    }
+
+    fn recycle_into(self, recycle_tx: &Sender<Vec<u8>>, min_len: usize) {
+        let buf = match self {
+            Self::Owned(f) => Some(f.data),
+            Self::Shared(f) => {
+                if f.format != PixelFormat::Bgra8 {
+                    None
+                } else {
+                    Arc::try_unwrap(f.data).ok()
+                }
+            }
+        };
+        if let Some(buf) = buf
+            && buf.len() >= min_len
+        {
+            let _ = recycle_tx.try_send(buf);
+        }
+    }
+}
+
+enum LastSource {
+    Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+}
+
+impl LastSource {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared(a) => a,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.bytes().len()
+    }
+
+    fn recycle(self, recycle_tx: &Sender<Vec<u8>>, min_len: usize) {
+        let buf = match self {
+            Self::Owned(v) => Some(v),
+            Self::Shared(a) => Arc::try_unwrap(a).ok(),
+        };
+        if let Some(buf) = buf
+            && buf.len() >= min_len
+        {
+            let _ = recycle_tx.try_send(buf);
+        }
+    }
+}
 
 struct ClockState {
     started: Instant,
@@ -144,6 +263,11 @@ pub struct RecordingConfig {
     pub drop_frames: bool,
     /// Usa preset mais rápido no encoder de software (ex.: câmera).
     pub fast_preset: bool,
+    /// Limite opcional de threads do encoder em software.
+    pub max_threads: Option<u32>,
+    /// Quando `true` e a entrada for `Bgra8` com dimensões pares, converte para
+    /// `NV12` antes do pipe do FFmpeg (−62,5% de banda e −100% de `swscale`).
+    pub encode_nv12: bool,
     /// Tamanho da fila captura → encoder. Padrão: dimensionado pela memória
     /// (~128 MiB), entre 3 e 12 frames, para absorver o jitter do encoder.
     pub queue_capacity: usize,
@@ -167,6 +291,11 @@ impl RecordingConfig {
 
         let frame_bytes = Frame::frame_bytes(width, height).max(1);
         let queue_capacity = (128 * 1024 * 1024 / frame_bytes).clamp(3, 12);
+        let encode_nv12 = format == PixelFormat::Bgra8
+            && width >= 2
+            && height >= 2
+            && width.is_multiple_of(2)
+            && height.is_multiple_of(2);
 
         Self {
             output,
@@ -178,6 +307,8 @@ impl RecordingConfig {
             container,
             drop_frames: true,
             fast_preset: false,
+            max_threads: None,
+            encode_nv12,
             queue_capacity,
         }
     }
@@ -203,7 +334,7 @@ impl PipelineStats {
 /// Lado de envio do pipeline, entregue ao backend de captura.
 #[derive(Clone)]
 pub struct PipelineSink {
-    frames: Option<Sender<Frame>>,
+    frames: Option<Sender<PipelineItem>>,
     recycled: Receiver<Vec<u8>>,
     /// Devolve ao encoder os buffers de frames que não entraram na fila.
     recycle_tx: Sender<Vec<u8>>,
@@ -225,7 +356,7 @@ impl PipelineSink {
         self.stats.clone()
     }
 
-    pub fn push_frame(&self, mut frame: Frame) -> bool {
+    fn enqueue(&self, mut item: PipelineItem) -> bool {
         let Some(tx) = self.frames.as_ref() else {
             return false;
         };
@@ -234,28 +365,37 @@ impl PipelineSink {
         // fonte pode ser trocada no meio da gravação e cada captura reinicia o
         // próprio `pts` em zero. Fontes com pipeline próprio (ex.: webcam via
         // DirectShow) informam `frame.latency` para alinhamento com o áudio.
-        frame.pts = self.clock.elapsed().saturating_sub(frame.latency);
+        let pts = self.clock.elapsed().saturating_sub(item.latency());
+        item.set_pts(pts);
 
         if !self.drop_when_full {
             // Sem descarte: a captura para até o encoder abrir espaço. Se o
             // encoder morreu o canal devolve o frame e a captura apenas segue.
-            return match tx.send(frame) {
+            return match tx.send(item) {
                 Ok(()) => true,
                 Err(err) => {
-                    let _ = self.recycle_tx.try_send(err.0.data);
+                    err.0.recycle_into(&self.recycle_tx, 0);
                     false
                 }
             };
         }
 
-        match tx.try_send(frame) {
+        match tx.try_send(item) {
             Ok(()) => true,
-            Err(TrySendError::Full(frame)) | Err(TrySendError::Disconnected(frame)) => {
-                let _ = self.recycle_tx.try_send(frame.data);
+            Err(TrySendError::Full(item)) | Err(TrySendError::Disconnected(item)) => {
+                item.recycle_into(&self.recycle_tx, 0);
                 self.stats.dropped.fetch_add(1, Ordering::Relaxed);
                 false
             }
         }
+    }
+
+    pub fn push_frame(&self, frame: Frame) -> bool {
+        self.enqueue(PipelineItem::Owned(frame))
+    }
+
+    pub fn push_shared_frame(&self, frame: SharedFrame) -> bool {
+        self.enqueue(PipelineItem::Shared(frame))
     }
 }
 
@@ -272,6 +412,10 @@ impl FrameSink for PipelineSink {
 
     fn push(&self, frame: Frame) -> bool {
         self.push_frame(frame)
+    }
+
+    fn push_shared(&self, frame: SharedFrame) -> bool {
+        self.push_shared_frame(frame)
     }
 }
 
@@ -408,14 +552,27 @@ pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Resul
         );
     }
 
+    let use_nv12 = config.encode_nv12
+        && config.format == PixelFormat::Bgra8
+        && config.width >= 2
+        && config.height >= 2
+        && config.width.is_multiple_of(2)
+        && config.height.is_multiple_of(2);
+    let pipe_format = if use_nv12 {
+        PixelFormat::Nv12
+    } else {
+        config.format
+    };
+
     let spec = VideoSpec {
         width: config.width,
         height: config.height,
         fps: config.fps,
-        format: config.format,
+        format: pipe_format,
         codec: config.codec,
         container: config.container,
         fast_preset: config.fast_preset,
+        max_threads: config.max_threads,
     };
 
     let output = config.output.clone();
@@ -423,7 +580,7 @@ pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Resul
     let mut writer = FfmpegWriter::spawn(spec, &output)?;
 
     let capacity = config.queue_capacity.max(1);
-    let (frame_tx, frame_rx) = bounded::<Frame>(capacity);
+    let (frame_tx, frame_rx) = bounded::<PipelineItem>(capacity);
     let (recycle_tx, recycle_rx) = bounded::<Vec<u8>>(capacity);
     let thread_recycle_tx = recycle_tx.clone();
 
@@ -433,25 +590,43 @@ pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Resul
     let thread_stats = stats.clone();
     let thread_clock = clock.clone();
     let buffer_len = Frame::frame_bytes(config.width, config.height);
+    let nv12_len = nv12_frame_bytes(config.width, config.height);
     let fps = config.fps;
 
     let handle = thread::Builder::new()
         .name("deskrec-encoder".into())
         .spawn(move || -> Result<EncoderSummary> {
             let mut written: u64 = 0;
-            // Teto por iteração (2 s de frames): um salto grande de `pts` vira
-            // preenchimento aos poucos, não uma rajada de milhares de cópias.
-            let max_fill = u64::from(fps) * 2;
-            let mut last: Vec<u8> = Vec::new();
+            // Teto por iteração (~250 ms): evita rajadas síncronas gigantes no
+            // pipe após engasgos momentâneos, preservando a linha do tempo.
+            let max_fill = (u64::from(fps) / 4).max(4);
+            let mut last: Option<LastSource> = None;
+            let mut last_gen: u64 = 0;
+            let mut last_source_weak: Option<Weak<Vec<u8>>> = None;
+            let mut last_nv12: Vec<u8> = if use_nv12 {
+                Vec::with_capacity(nv12_len)
+            } else {
+                Vec::new()
+            };
+            let mut cur_nv12: Vec<u8> = if use_nv12 {
+                Vec::with_capacity(nv12_len)
+            } else {
+                Vec::new()
+            };
+            let mut last_nv12_shared: Option<Arc<Vec<u8>>> = None;
+            let mut last_nv12_is_shared = false;
 
-            while let Ok(frame) = frame_rx.recv() {
-                if frame.data.len() < buffer_len {
+            while let Ok(item) = frame_rx.recv() {
+                let item_is_nv12 = use_nv12 && item.format() == PixelFormat::Nv12;
+                let expected_len = if item_is_nv12 { nv12_len } else { buffer_len };
+                if item.data().len() < expected_len {
                     // Frame inválido do backend: contabilizado como descarte.
+                    item.recycle_into(&thread_recycle_tx, buffer_len);
                     thread_stats.dropped.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
 
-                let fill = due_frames(frame.pts, fps)
+                let fill = due_frames(item.pts(), fps)
                     .saturating_sub(written)
                     .min(max_fill);
 
@@ -460,29 +635,58 @@ pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Resul
                     // frame e um tick do Pacer podem cair no mesmo intervalo, e
                     // o encoder pode estar à frente do relógio. Duplicata não
                     // entra no vídeo.
-                    let _ = thread_recycle_tx.try_send(frame.data);
+                    item.recycle_into(&thread_recycle_tx, buffer_len);
                     continue;
                 }
 
-                let view = FrameView {
-                    width: frame.width,
-                    height: frame.height,
-                    stride: frame.width as usize * 4,
-                    format: spec.format,
-                    data: &frame.data,
+                let item_gen = item.generation();
+                let same_as_last = (item_gen != 0 && item_gen == last_gen)
+                    || matches!(
+                        (&last_source_weak, &item),
+                        (Some(prev_weak), PipelineItem::Shared(curr))
+                            if prev_weak
+                                .upgrade()
+                                .is_some_and(|prev| Arc::ptr_eq(&prev, &curr.data))
+                    );
+
+                let has_last = if use_nv12 {
+                    if last_nv12_is_shared {
+                        last_nv12_shared
+                            .as_ref()
+                            .is_some_and(|arc| arc.len() >= nv12_len)
+                    } else {
+                        last_nv12.len() >= nv12_len
+                    }
+                } else {
+                    last.as_ref().is_some_and(|src| src.len() >= buffer_len)
                 };
 
                 // O intervalo sem frames novos (tela parada, descarte da fila
                 // ou troca de fonte) vira repetição do último frame conhecido;
                 // o frame atual fecha o intervalo. Sem isso o tempo perdido
                 // desaparece do arquivo e o vídeo sai acelerado.
-                if fill > 1 && last.len() >= buffer_len {
+                if fill > 1 && has_last {
+                    let prev_data = if use_nv12 {
+                        if last_nv12_is_shared {
+                            if let Some(arc) = last_nv12_shared.as_ref() {
+                                &arc[..nv12_len]
+                            } else {
+                                &last_nv12[..nv12_len]
+                            }
+                        } else {
+                            &last_nv12[..nv12_len]
+                        }
+                    } else if let Some(prev) = last.as_ref() {
+                        prev.bytes()
+                    } else {
+                        unreachable!()
+                    };
                     let previous = FrameView {
                         width: spec.width,
                         height: spec.height,
                         stride: spec.row_bytes(),
                         format: spec.format,
-                        data: &last,
+                        data: prev_data,
                     };
 
                     write_repeated(
@@ -495,26 +699,131 @@ pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Resul
                     )?;
                 }
 
-                write_repeated(
-                    &mut writer,
-                    &view,
-                    1,
-                    &mut written,
-                    &thread_stats,
-                    &output_for_thread,
-                )?;
+                if use_nv12 {
+                    if item_is_nv12 {
+                        let PipelineItem::Shared(sf) = item else {
+                            unreachable!("NV12 entra exclusivamente como SharedFrame");
+                        };
+                        let view = FrameView {
+                            width: spec.width,
+                            height: spec.height,
+                            stride: spec.row_bytes(),
+                            format: PixelFormat::Nv12,
+                            data: &sf.data[..nv12_len],
+                        };
+                        write_repeated(
+                            &mut writer,
+                            &view,
+                            1,
+                            &mut written,
+                            &thread_stats,
+                            &output_for_thread,
+                        )?;
+                        last_gen = item_gen;
+                        last_source_weak = Some(Arc::downgrade(&sf.data));
+                        last_nv12_shared = Some(sf.data);
+                        last_nv12_is_shared = true;
+                    } else {
+                        let reuse_nv12 =
+                            same_as_last && !last_nv12_is_shared && last_nv12.len() >= nv12_len;
+                        let frame_nv12 = if reuse_nv12 {
+                            &last_nv12[..nv12_len]
+                        } else {
+                            cur_nv12.resize(nv12_len, 0);
+                            let ok = bgra_to_nv12(
+                                item.width(),
+                                item.height(),
+                                item.data(),
+                                &mut cur_nv12[..nv12_len],
+                            );
+                            if !ok {
+                                item.recycle_into(&thread_recycle_tx, buffer_len);
+                                thread_stats.dropped.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            &cur_nv12[..nv12_len]
+                        };
 
-                // Troca de ponteiro em vez de copiar o frame inteiro para `last`:
-                // devolve o buffer antigo à captura sem alocação extra.
-                let previous = std::mem::replace(&mut last, frame.data);
-                if previous.len() >= buffer_len {
-                    let _ = thread_recycle_tx.try_send(previous);
+                        let view = FrameView {
+                            width: spec.width,
+                            height: spec.height,
+                            stride: spec.row_bytes(),
+                            format: PixelFormat::Nv12,
+                            data: frame_nv12,
+                        };
+                        write_repeated(
+                            &mut writer,
+                            &view,
+                            1,
+                            &mut written,
+                            &thread_stats,
+                            &output_for_thread,
+                        )?;
+
+                        if !reuse_nv12 {
+                            std::mem::swap(&mut last_nv12, &mut cur_nv12);
+                        }
+                        last_nv12_is_shared = false;
+                        last_nv12_shared = None;
+                        last_gen = item_gen;
+                        last_source_weak = item.shared_weak();
+                        // Em `use_nv12` não precisamos reter o buffer BGRA original:
+                        // solta/recicla imediatamente para manter `Arc::strong_count == 1`.
+                        item.recycle_into(&thread_recycle_tx, buffer_len);
+                    }
+                } else {
+                    let view = FrameView {
+                        width: item.width(),
+                        height: item.height(),
+                        stride: item.width() as usize * 4,
+                        format: spec.format,
+                        data: item.data(),
+                    };
+                    write_repeated(
+                        &mut writer,
+                        &view,
+                        1,
+                        &mut written,
+                        &thread_stats,
+                        &output_for_thread,
+                    )?;
+
+                    if same_as_last {
+                        item.recycle_into(&thread_recycle_tx, buffer_len);
+                    } else {
+                        let new_last = match item {
+                            PipelineItem::Owned(f) => LastSource::Owned(f.data),
+                            PipelineItem::Shared(f) => LastSource::Shared(f.data),
+                        };
+                        last_gen = item_gen;
+                        last_source_weak = match &new_last {
+                            LastSource::Owned(_) => None,
+                            LastSource::Shared(a) => Some(Arc::downgrade(a)),
+                        };
+                        if let Some(previous) = last.replace(new_last) {
+                            previous.recycle(&thread_recycle_tx, buffer_len);
+                        }
+                    }
                 }
             }
 
             // Cauda: do último frame até o instante em que a sessão foi
             // encerrada, senão uma tela parada no fim encurta o arquivo.
-            if last.len() >= buffer_len
+            let tail_data = if use_nv12 {
+                if last_nv12_is_shared {
+                    last_nv12_shared
+                        .as_deref()
+                        .filter(|buf| buf.len() >= nv12_len)
+                        .map(|buf| &buf[..nv12_len])
+                } else {
+                    (last_nv12.len() >= nv12_len).then_some(&last_nv12[..nv12_len])
+                }
+            } else {
+                last.as_ref()
+                    .filter(|src| src.len() >= buffer_len)
+                    .map(LastSource::bytes)
+            };
+            if let Some(data) = tail_data
                 && let Some(session) = thread_clock.end_duration()
             {
                 let tail = due_frames(session, fps).saturating_sub(written);
@@ -525,7 +834,7 @@ pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Resul
                         height: spec.height,
                         stride: spec.row_bytes(),
                         format: spec.format,
-                        data: &last,
+                        data,
                     };
 
                     write_repeated(
@@ -663,8 +972,8 @@ mod tests {
             vec![2u8; 4]
         );
         assert_eq!(
-            frames_rx.try_recv().expect("frame na fila").data,
-            vec![1u8; 4]
+            frames_rx.try_recv().expect("frame na fila").data(),
+            &[1u8; 4]
         );
     }
 
@@ -688,9 +997,10 @@ mod tests {
 
         let pushed = frames_rx.try_recv().expect("frame na fila");
         assert!(
-            pushed.pts >= Duration::from_millis(350) && pushed.pts <= Duration::from_millis(450),
+            pushed.pts() >= Duration::from_millis(350)
+                && pushed.pts() <= Duration::from_millis(450),
             "pts esperado próximo de 380 ms, obtido {:?}",
-            pushed.pts
+            pushed.pts()
         );
     }
 
@@ -755,9 +1065,9 @@ mod tests {
         assert!(sink.push_frame(Frame::new(1, 1, Duration::ZERO, vec![1u8; 4])));
         let pushed = frames_rx.try_recv().expect("frame na fila");
         assert!(
-            pushed.pts < Duration::from_millis(100),
+            pushed.pts() < Duration::from_millis(100),
             "pts deve começar perto de zero após ancorar, obtido {:?}",
-            pushed.pts
+            pushed.pts()
         );
 
         clock.mark_end_at(anchored_at + Duration::from_millis(350));
@@ -784,5 +1094,52 @@ mod tests {
             vertical.inner.end_duration(),
             Some(Duration::from_millis(420))
         );
+    }
+
+    #[test]
+    fn pipeline_accepts_shared_nv12_and_releases_bgra_arc_in_nv12_mode() {
+        let dir =
+            std::env::temp_dir().join(format!("deskrec-nv12-pipeline-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out_path = dir.join("gpu_nv12.mkv");
+        let mut cfg = super::RecordingConfig::new(&out_path, 16, 16, 30, PixelFormat::Bgra8);
+        cfg.drop_frames = false;
+        let handle = super::start(cfg).expect("pipeline nv12");
+
+        // Envia BGRA compartilhado e confirma que o encoder não mantém strong ref após processar.
+        let bgra = std::sync::Arc::new(vec![120u8; 16 * 16 * 4]);
+        let bgra_weak = std::sync::Arc::downgrade(&bgra);
+        let bgra_sf = crate::capture::SharedFrame::new(16, 16, Duration::ZERO, bgra)
+            .with_generation(Frame::next_generation());
+        assert!(handle.sink().push_shared_frame(bgra_sf));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while bgra_weak.strong_count() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            bgra_weak.strong_count(),
+            0,
+            "encoder em modo NV12 deve soltar o Arc BGRA imediatamente após converter"
+        );
+
+        // Envia NV12 direto (caminho GPU Onda 3).
+        let nv12_len = crate::encoder::nv12_frame_bytes(16, 16);
+        let mut nv12 = vec![128u8; nv12_len];
+        nv12[..16 * 16].fill(16);
+        let nv12_sf = crate::capture::SharedFrame::new(
+            16,
+            16,
+            Duration::from_millis(33),
+            std::sync::Arc::new(nv12),
+        )
+        .with_format(PixelFormat::Nv12)
+        .with_generation(Frame::next_generation());
+        assert!(handle.sink().push_shared_frame(nv12_sf));
+
+        let summary = handle.finish().expect("finish");
+        assert!(summary.encoder.frames_written >= 2);
+        assert!(summary.encoder.bytes > 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

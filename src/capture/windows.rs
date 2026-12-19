@@ -34,10 +34,21 @@ use windows_capture::settings::{
 };
 use windows_capture::window::Window;
 
-use super::{
-    CaptureTarget, DisplayId, DisplayInfo, Frame, FrameSink, ScreenCapturer, WindowCaptureStatus,
-    WindowId, WindowInfo, normalize_point_in_rect, resample_bgra,
+use super::d3d11_gpu::{
+    D3D11GpuCompositor, GpuVerticalSpec, PreviewBranch, make_black_nv12, probe_hardware_support,
+    shaders_available,
 };
+use super::{
+    CaptureTarget, DisplayId, DisplayInfo, Frame, FrameSink, GpuRecordingPlan, PixelFormat,
+    ScreenCapturer, SharedFrame, WindowCaptureStatus, WindowId, WindowInfo,
+    normalize_point_in_rect, resample_bgra,
+};
+use crate::overlay::CameraFrame;
+use crate::settings::{CameraOverlay, VerticalPipStyle, VerticalSettings, VerticalSplitSource};
+use crate::vertical::{FollowCamera, StaticImage, split_heights};
+
+/// Intervalo de cache do retângulo visível de janelas no `WindowsCursorTracker`.
+const WINDOW_RECT_CACHE_TTL: Duration = Duration::from_millis(33);
 
 /// Número máximo de últimos quadros de janela mantidos em memória (LRU).
 const MAX_CACHED_WINDOWS: usize = 4;
@@ -123,16 +134,91 @@ fn status_from_u8(value: u8) -> WindowCaptureStatus {
 mod win32 {
     use std::ffi::c_void;
 
-    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, GetCurrentProcessId, INFINITE, SetWaitableTimer,
+        TIMER_ALL_ACCESS, WaitForSingleObject,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetCursorPos, GetWindowLongW, GetWindowPlacement, GetWindowRect,
         GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, WINDOWPLACEMENT,
         WPF_RESTORETOMAXIMIZED, WS_EX_TOOLWINDOW,
     };
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateWaitableTimerExW(
+            timer_attributes: *const c_void,
+            timer_name: *const u16,
+            flags: u32,
+            desired_access: u32,
+        ) -> HANDLE;
+    }
+
+    /// Timer de alta resolução do Windows (`~1 ms`) com fallback seguro para
+    /// `std::thread::sleep` quando o sistema não suporta a flag.
+    pub struct HighResTimer {
+        handle: HANDLE,
+    }
+
+    // SAFETY: `HANDLE` de waitable timer é opaco do kernel e só é usado por
+    // uma única thread pacer por sessão, sendo fechado no `Drop`.
+    unsafe impl Send for HighResTimer {}
+
+    impl HighResTimer {
+        pub fn new() -> Self {
+            // SAFETY: parâmetros nulos/constantes válidos; em falha retorna null.
+            let handle = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            Self { handle }
+        }
+
+        pub fn sleep(&self, duration: std::time::Duration) {
+            if duration.is_zero() {
+                return;
+            }
+            if self.handle.is_null() {
+                std::thread::sleep(duration);
+                return;
+            }
+            // Intervalo relativo em unidades negativas de 100 ns.
+            let ticks_100ns = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+            let due_time = -ticks_100ns;
+            // SAFETY: `self.handle` é válido e `&due_time` vive durante a chamada.
+            let ok = unsafe {
+                SetWaitableTimer(self.handle, &due_time, 0, None, std::ptr::null(), 0) != 0
+            };
+            if ok {
+                // SAFETY: aguarda exclusivamente o timer desta thread.
+                unsafe {
+                    WaitForSingleObject(self.handle, INFINITE);
+                }
+            } else {
+                std::thread::sleep(duration);
+            }
+        }
+    }
+
+    impl Drop for HighResTimer {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: fecha exatamente uma vez o handle criado por `new()`.
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
 
     use super::{WindowState, classify_window_state};
 
@@ -485,19 +571,20 @@ struct HandlerFlags {
     width: u32,
     height: u32,
     fps: u32,
-    sink: Box<dyn FrameSink>,
+    sink: Arc<dyn FrameSink>,
 }
 
 struct WindowsHandler {
-    sink: Box<dyn FrameSink>,
+    sink: Arc<dyn FrameSink>,
     width: u32,
     height: u32,
     interval: Duration,
     emitted: u64,
+    generation: u64,
     /// Buffer reaproveitado para remover o padding das linhas.
     scratch: Vec<u8>,
-    /// Último frame na geometria da sessão, base das duplicações.
-    last: Vec<u8>,
+    /// Último frame compartilhado na geometria da sessão (`Arc` evita cópia no pacer).
+    last: Arc<Vec<u8>>,
 }
 
 impl GraphicsCaptureApiHandler for WindowsHandler {
@@ -513,8 +600,9 @@ impl GraphicsCaptureApiHandler for WindowsHandler {
             height: flags.height,
             interval: Duration::from_secs_f64(1.0 / flags.fps as f64),
             emitted: 0,
+            generation: 0,
             scratch: Vec::new(),
-            last: Vec::new(),
+            last: Arc::new(Vec::new()),
         })
     }
 
@@ -553,8 +641,10 @@ impl GraphicsCaptureApiHandler for WindowsHandler {
 
                 // O primeiro frame sai imediatamente; os próximos são emitidos
                 // pelo `Pacer`, que mantém a cadência mesmo com a fonte parada.
-                if self.emitted == 0 {
-                    self.emit_last();
+                if self.emitted == 0
+                    && let Some(shared) = self.next_shared_frame()
+                {
+                    self.sink.push_shared(shared);
                 }
                 Ok(())
             }
@@ -567,15 +657,20 @@ impl GraphicsCaptureApiHandler for WindowsHandler {
 
 impl WindowsHandler {
     /// Guarda o frame na geometria fixa da sessão (reamostrando se a fonte
-    /// mudou de tamanho).
+    /// mudou de tamanho), reutilizando o buffer próprio ou o pool do pipeline.
     fn store(&mut self, data: &[u8], src_w: u32, src_h: u32) {
         let dst_bytes = Frame::frame_bytes(self.width, self.height);
-        if self.last.len() < dst_bytes {
-            self.last.resize(dst_bytes, 0);
-        }
+        let mut buf = if Arc::strong_count(&self.last) == 1 {
+            let previous = std::mem::replace(&mut self.last, Arc::new(Vec::new()));
+            Arc::try_unwrap(previous).unwrap_or_default()
+        } else {
+            // Reaproveita buffers reciclados do `PipelineSink` em vez de alocar 8 MiB/frame.
+            self.sink.acquire()
+        };
+        buf.resize(dst_bytes, 0);
 
         if src_w == self.width && src_h == self.height {
-            self.last[..dst_bytes].copy_from_slice(&data[..dst_bytes]);
+            buf[..dst_bytes].copy_from_slice(&data[..dst_bytes]);
         } else {
             resample_bgra(
                 src_w,
@@ -583,46 +678,48 @@ impl WindowsHandler {
                 data,
                 self.width,
                 self.height,
-                &mut self.last[..dst_bytes],
+                &mut buf[..dst_bytes],
             );
         }
+
+        self.last = Arc::new(buf);
+        self.generation = Frame::next_generation();
     }
 
-    /// Envia o último frame guardado, avançando a linha do tempo.
-    fn emit_last(&mut self) {
+    /// Prepara o próximo `SharedFrame` avançando `emitted` sem copiar pixels.
+    fn next_shared_frame(&mut self) -> Option<SharedFrame> {
         let bytes = Frame::frame_bytes(self.width, self.height);
         if self.last.len() < bytes {
-            return;
+            return None;
         }
-
-        let mut buf = self.sink.acquire();
-        buf.resize(bytes, 0);
-        buf.copy_from_slice(&self.last[..bytes]);
-
         let pts = self.interval.mul_f64(self.emitted as f64);
         self.emitted += 1;
-        self.sink
-            .push(Frame::new(self.width, self.height, pts, buf));
-    }
-
-    /// Chamado pelo `Pacer`: repete o último frame para o vídeo continuar em
-    /// tempo real mesmo quando a fonte não entregou nada no intervalo.
-    fn tick(&mut self) {
-        if self.last.len() < Frame::frame_bytes(self.width, self.height) {
-            return;
-        }
-
-        self.emit_last();
+        Some(
+            SharedFrame::new(self.width, self.height, pts, self.last.clone())
+                .with_generation(self.generation),
+        )
     }
 }
 
 /// Cria o `Pacer` ligado ao handler da sessão de monitor.
-fn spawn_pacer(control: &CaptureControl<WindowsHandler, WindowsCaptureError>, fps: u32) -> Pacer {
+///
+/// O lock do callback é mantido apenas para clonar o `Arc<Vec<u8>>` e calcular
+/// o `pts`; `sink.push_shared` roda sempre fora do lock para não travar o WGC.
+fn spawn_pacer(
+    control: &CaptureControl<WindowsHandler, WindowsCaptureError>,
+    sink: Arc<dyn FrameSink>,
+    fps: u32,
+) -> Pacer {
     let callback = control.callback();
     Pacer::spawn(
         move || {
-            let mut handler = callback.lock();
-            handler.tick();
+            let pending = {
+                let mut handler = callback.lock();
+                handler.next_shared_frame()
+            };
+            if let Some(frame) = pending {
+                sink.push_shared(frame);
+            }
         },
         fps,
     )
@@ -635,7 +732,7 @@ struct Pacer {
 }
 
 impl Pacer {
-    /// `tick` roda a cada intervalo enquanto a sessão estiver ativa.
+    /// `tick` roda em deadline cumulativo com timer de alta resolução (~1 ms).
     fn spawn(mut tick: impl FnMut() + Send + 'static, fps: u32) -> Self {
         let halt = Arc::new(AtomicBool::new(false));
         let flag = halt.clone();
@@ -644,13 +741,23 @@ impl Pacer {
         let thread = std::thread::Builder::new()
             .name("deskrec-pacer".into())
             .spawn(move || {
+                let timer = win32::HighResTimer::new();
+                let mut next_tick = Instant::now() + interval;
                 while !flag.load(Ordering::Relaxed) {
-                    std::thread::sleep(interval);
+                    let now = Instant::now();
+                    if next_tick > now {
+                        timer.sleep(next_tick - now);
+                    }
                     if flag.load(Ordering::Relaxed) {
                         break;
                     }
 
                     tick();
+                    next_tick += interval;
+                    let after = Instant::now();
+                    if next_tick + interval < after {
+                        next_tick = after + interval;
+                    }
                 }
             })
             .ok();
@@ -668,12 +775,13 @@ impl Pacer {
 
 /// Estado compartilhado entre o handler WGC da janela e o pacer da sessão.
 struct WindowShared {
-    sink: Box<dyn FrameSink>,
+    sink: Arc<dyn FrameSink>,
     width: u32,
     height: u32,
     interval: Duration,
     emitted: u64,
-    last: Vec<u8>,
+    generation: u64,
+    last: Arc<Vec<u8>>,
     has_captured_frame: bool,
     suppress_frames: bool,
     active_generation: u64,
@@ -682,12 +790,16 @@ struct WindowShared {
 impl WindowShared {
     fn store(&mut self, data: &[u8], src_w: u32, src_h: u32) {
         let dst_bytes = Frame::frame_bytes(self.width, self.height);
-        if self.last.len() < dst_bytes {
-            self.last.resize(dst_bytes, 0);
-        }
+        let mut buf = if Arc::strong_count(&self.last) == 1 {
+            let previous = std::mem::replace(&mut self.last, Arc::new(Vec::new()));
+            Arc::try_unwrap(previous).unwrap_or_default()
+        } else {
+            self.sink.acquire()
+        };
+        buf.resize(dst_bytes, 0);
 
         if src_w == self.width && src_h == self.height {
-            self.last[..dst_bytes].copy_from_slice(&data[..dst_bytes]);
+            buf[..dst_bytes].copy_from_slice(&data[..dst_bytes]);
         } else {
             resample_bgra(
                 src_w,
@@ -695,49 +807,40 @@ impl WindowShared {
                 data,
                 self.width,
                 self.height,
-                &mut self.last[..dst_bytes],
+                &mut buf[..dst_bytes],
             );
         }
+
+        self.last = Arc::new(buf);
+        self.generation = Frame::next_generation();
         self.has_captured_frame = true;
     }
 
-    fn emit_last(&mut self) {
+    fn next_shared_frame(&mut self) -> Option<SharedFrame> {
         let bytes = Frame::frame_bytes(self.width, self.height);
         if !self.has_captured_frame || self.last.len() < bytes {
-            return;
+            return None;
         }
-
-        let mut buf = self.sink.acquire();
-        buf.resize(bytes, 0);
-        buf.copy_from_slice(&self.last[..bytes]);
-
         let pts = self.interval.mul_f64(self.emitted as f64);
         self.emitted += 1;
-        self.sink
-            .push(Frame::new(self.width, self.height, pts, buf));
+        Some(
+            SharedFrame::new(self.width, self.height, pts, self.last.clone())
+                .with_generation(self.generation),
+        )
     }
 
-    /// Emite um quadro preto opaco (BGRA `[0, 0, 0, 255]`) para ocultar a
-    /// janela na gravação quando ela fecha ou vai para a bandeja do sistema.
-    fn emit_blank(&mut self) {
-        let bytes = Frame::frame_bytes(self.width, self.height);
-        let mut buf = self.sink.acquire();
-        buf.resize(bytes, 0);
-        buf.fill(0);
-        let (pixels, _) = buf.as_chunks_mut::<4>();
-        for px in pixels {
-            px[3] = 255;
-        }
-
+    /// Reserva o próximo timestamp para quadro preto sem alocar nem preencher
+    /// pixels sob o lock de `WindowShared`.
+    fn reserve_blank_pts(&mut self) -> (u32, u32, Duration) {
         let pts = self.interval.mul_f64(self.emitted as f64);
         self.emitted += 1;
-        self.sink
-            .push(Frame::new(self.width, self.height, pts, buf));
+        (self.width, self.height, pts)
     }
 
     fn clear_last(&mut self) {
         self.has_captured_frame = false;
-        self.last.clear();
+        self.last = Arc::new(Vec::new());
+        self.generation = 0;
     }
 
     fn snapshot_last(&self) -> Option<(u32, u32, Vec<u8>)> {
@@ -747,6 +850,18 @@ impl WindowShared {
         }
         Some((self.width, self.height, self.last[..bytes].to_vec()))
     }
+}
+
+fn make_blank_frame(sink: &dyn FrameSink, width: u32, height: u32, pts: Duration) -> Frame {
+    let bytes = Frame::frame_bytes(width, height);
+    let mut buf = sink.acquire();
+    buf.resize(bytes, 0);
+    buf.fill(0);
+    let (pixels, _) = buf.as_chunks_mut::<4>();
+    for px in pixels {
+        px[3] = 255;
+    }
+    Frame::new(width, height, pts, buf)
 }
 
 struct WindowHandlerFlags {
@@ -803,7 +918,7 @@ impl GraphicsCaptureApiHandler for WindowWgcHandler {
                 let slice = &data[..src_bytes];
                 // Superfície D3D11 recém-criada vazia (`[0,0,0,0]`) em transições
                 // de retorno do systray ou restauração não deve substituir o frame.
-                if !is_all_zero_bgra(slice)
+                let pending_emit = if !is_all_zero_bgra(slice)
                     && let Ok(mut shared) = self.shared.lock()
                     && shared.active_generation == self.generation
                     && !shared.suppress_frames
@@ -811,8 +926,15 @@ impl GraphicsCaptureApiHandler for WindowWgcHandler {
                     let needs_immediate_emit = !shared.has_captured_frame || shared.emitted == 0;
                     shared.store(slice, src_w, src_h);
                     if needs_immediate_emit {
-                        shared.emit_last();
+                        shared.next_shared_frame().map(|f| (shared.sink.clone(), f))
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some((sink, shared_frame)) = pending_emit {
+                    sink.push_shared(shared_frame);
                 }
             }
         }
@@ -881,13 +1003,15 @@ impl WindowSession {
             .ok_or_else(|| anyhow!("a janela selecionada não possui área válida"))?;
 
         let interval = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
+        let shared_sink: Arc<dyn FrameSink> = Arc::from(sink);
         let shared = Arc::new(Mutex::new(WindowShared {
-            sink,
+            sink: shared_sink.clone(),
             width,
             height,
             interval,
             emitted: 0,
-            last: Vec::new(),
+            generation: 0,
+            last: Arc::new(Vec::new()),
             has_captured_frame: false,
             suppress_frames: initial_state != WindowState::Visible,
             active_generation: 1,
@@ -902,14 +1026,21 @@ impl WindowSession {
             WindowState::Minimized => {
                 let cached = cache_get(target, pid);
                 let mut status = WindowCaptureStatus::MinimizedWaiting;
+                let mut initial_shared = None;
+                let mut initial_blank = None;
                 if let Ok(mut guard) = shared.lock() {
                     if let Some((cw, ch, data)) = cached {
                         guard.store(&data, cw, ch);
-                        guard.emit_last();
+                        initial_shared = guard.next_shared_frame();
                         status = WindowCaptureStatus::MinimizedFrozen;
                     } else if blank_when_hidden {
-                        guard.emit_blank();
+                        initial_blank = Some(guard.reserve_blank_pts());
                     }
+                }
+                if let Some(frame) = initial_shared {
+                    shared_sink.push_shared(frame);
+                } else if let Some((bw, bh, pts)) = initial_blank {
+                    shared_sink.push(make_blank_frame(shared_sink.as_ref(), bw, bh, pts));
                 }
                 (None, status)
             }
@@ -991,14 +1122,27 @@ fn run_window_pacer(
     let hwnd = hwnd_raw as *mut c_void;
     let mut generation: u64 = 1;
     let mut last_wgc_retry: Option<Instant> = None;
+    let timer = win32::HighResTimer::new();
+    let mut next_tick = Instant::now() + interval;
+    let sink = shared.lock().ok().map(|g| g.sink.clone());
 
     while !halt.load(Ordering::Acquire) {
-        std::thread::sleep(interval);
+        let now = Instant::now();
+        if next_tick > now {
+            timer.sleep(next_tick - now);
+        }
         if halt.load(Ordering::Acquire) {
             break;
         }
+        next_tick += interval;
+        let after_wake = Instant::now();
+        if next_tick + interval < after_wake {
+            next_tick = after_wake + interval;
+        }
 
         let current_state = win32::window_state(hwnd);
+        let mut out_shared: Option<SharedFrame> = None;
+        let mut out_blank: Option<(u32, u32, Duration)> = None;
 
         match current_state {
             WindowState::Visible => {
@@ -1044,9 +1188,9 @@ fn run_window_pacer(
                 status.store(status_to_u8(WindowCaptureStatus::Live), Ordering::Release);
                 if let Ok(mut guard) = shared.lock() {
                     if guard.has_captured_frame {
-                        guard.emit_last();
+                        out_shared = guard.next_shared_frame();
                     } else if blank_when_hidden {
-                        guard.emit_blank();
+                        out_blank = Some(guard.reserve_blank_pts());
                     }
                 }
             }
@@ -1072,14 +1216,14 @@ fn run_window_pacer(
                             status_to_u8(WindowCaptureStatus::MinimizedFrozen),
                             Ordering::Release,
                         );
-                        guard.emit_last();
+                        out_shared = guard.next_shared_frame();
                     } else {
                         status.store(
                             status_to_u8(WindowCaptureStatus::MinimizedWaiting),
                             Ordering::Release,
                         );
                         if blank_when_hidden {
-                            guard.emit_blank();
+                            out_blank = Some(guard.reserve_blank_pts());
                         }
                     }
                 }
@@ -1103,7 +1247,7 @@ fn run_window_pacer(
                     Ordering::Release,
                 );
                 if blank_when_hidden && let Ok(mut guard) = shared.lock() {
-                    guard.emit_blank();
+                    out_blank = Some(guard.reserve_blank_pts());
                 }
             }
 
@@ -1123,11 +1267,19 @@ fn run_window_pacer(
                 status.store(status_to_u8(WindowCaptureStatus::Closed), Ordering::Release);
                 if blank_when_hidden {
                     if let Ok(mut guard) = shared.lock() {
-                        guard.emit_blank();
+                        out_blank = Some(guard.reserve_blank_pts());
                     }
                 } else {
                     break;
                 }
+            }
+        }
+
+        if let Some(sink) = &sink {
+            if let Some(frame) = out_shared {
+                sink.push_shared(frame);
+            } else if let Some((bw, bh, pts)) = out_blank {
+                sink.push(make_blank_frame(sink.as_ref(), bw, bh, pts));
             }
         }
 
@@ -1156,19 +1308,870 @@ fn run_window_pacer(
     finished.store(true, Ordering::Release);
 }
 
+struct GpuRuntimeState {
+    compositor: Option<D3D11GpuCompositor>,
+    plan: GpuRecordingPlan,
+    follow_camera: FollowCamera,
+    interval: Duration,
+    emitted: u64,
+    last_preview_at: Option<Instant>,
+    has_source: bool,
+    last_h_nv12: Option<(u64, Arc<Vec<u8>>)>,
+    last_v_nv12: Option<(u64, Arc<Vec<u8>>)>,
+    black_h_nv12: Option<Arc<Vec<u8>>>,
+    black_v_nv12: Option<Arc<Vec<u8>>>,
+    suppress_frames: bool,
+    active_generation: u64,
+    init_failed: bool,
+}
+
+impl GpuRuntimeState {
+    fn new(plan: GpuRecordingPlan, fps: u32) -> Self {
+        let black_h_nv12 = plan
+            .horizontal
+            .as_ref()
+            .map(|h| make_black_nv12(h.width, h.height));
+        let black_v_nv12 = plan
+            .vertical
+            .as_ref()
+            .map(|v| make_black_nv12(v.output.width, v.output.height));
+        Self {
+            compositor: None,
+            plan,
+            follow_camera: FollowCamera::new(),
+            interval: Duration::from_secs_f64(1.0 / fps.max(1) as f64),
+            emitted: 0,
+            last_preview_at: None,
+            has_source: false,
+            last_h_nv12: None,
+            last_v_nv12: None,
+            black_h_nv12,
+            black_v_nv12,
+            suppress_frames: false,
+            active_generation: 1,
+            init_failed: false,
+        }
+    }
+}
+
+struct GpuRenderedTick {
+    pts: Duration,
+    h_frame: Option<(u64, Arc<Vec<u8>>)>,
+    v_frame: Option<(u64, Arc<Vec<u8>>)>,
+    preview: Option<(u32, u32, Vec<u8>)>,
+}
+
+fn gpu_plan_supports_nv12(plan: &GpuRecordingPlan) -> bool {
+    let valid_dim = |w: u32, h: u32| w >= 2 && h >= 2 && w.is_multiple_of(2) && h.is_multiple_of(2);
+    let h_ok = plan
+        .horizontal
+        .as_ref()
+        .is_none_or(|h| valid_dim(h.width, h.height));
+    let v_ok = plan
+        .vertical
+        .as_ref()
+        .is_none_or(|v| valid_dim(v.output.width, v.output.height));
+    (plan.horizontal.is_some() || plan.vertical.is_some()) && h_ok && v_ok
+}
+
+fn render_gpu_tick(shared: &Arc<Mutex<GpuRuntimeState>>) -> Option<GpuRenderedTick> {
+    let (
+        overlay_cfg,
+        vertical_cfg,
+        camera_slot,
+        split_slot,
+        cursor,
+        preview_buf,
+        preview_interval,
+        h_meta,
+        v_meta,
+    ) = {
+        let guard = shared.lock().ok()?;
+        if !guard.has_source || guard.compositor.is_none() {
+            return None;
+        }
+        let h_meta = guard
+            .plan
+            .horizontal
+            .as_ref()
+            .map(|h| (h.width, h.height, h.preview_enabled.clone()));
+        let v_meta = guard.plan.vertical.as_ref().map(|v| {
+            (
+                v.output.width,
+                v.output.height,
+                v.output.preview_enabled.clone(),
+                v.vertical_config.clone(),
+                v.split_image_slot.clone(),
+                v.cursor.clone(),
+            )
+        });
+        (
+            guard.plan.overlay_config.clone(),
+            v_meta.as_ref().map(|v| v.3.clone()),
+            guard.plan.camera_slot.clone(),
+            v_meta.as_ref().map(|v| v.4.clone()),
+            v_meta.as_ref().map(|v| v.5.clone()),
+            guard.plan.preview_buffer.clone(),
+            guard.plan.preview_interval,
+            h_meta,
+            v_meta.map(|v| (v.0, v.1, v.2)),
+        )
+    };
+
+    // Leitura de configurações, câmera, imagem dividida e cursor fora do lock GPU.
+    let overlay: CameraOverlay = overlay_cfg
+        .read()
+        .map(|cfg| cfg.clone())
+        .unwrap_or_default();
+    let vertical: VerticalSettings = vertical_cfg
+        .as_ref()
+        .and_then(|cfg| cfg.read().ok().map(|g| g.clone().sanitized()))
+        .unwrap_or_default();
+    let is_split_style = matches!(
+        vertical.pip_style,
+        VerticalPipStyle::SplitScreenTop | VerticalPipStyle::SplitCameraTop
+    );
+    let use_split_image = is_split_style && vertical.split_source == VerticalSplitSource::Image;
+    let split_image: Option<(u64, Arc<StaticImage>)> =
+        if use_split_image && let Some(slot) = &split_slot {
+            let (ig, img) = slot.snapshot();
+            img.map(|arc| (ig, arc))
+        } else {
+            None
+        };
+    let need_camera = overlay.enabled && (h_meta.is_some() || !use_split_image);
+    let camera: Option<Arc<CameraFrame>> = if need_camera {
+        camera_slot.latest()
+    } else {
+        None
+    };
+    let cursor_pos = cursor.as_ref().and_then(|loc| loc.locate());
+    let has_unread_preview = preview_buf.has_unread();
+
+    let mut guard = shared.lock().ok()?;
+    let pts = guard.interval.mul_f64(guard.emitted as f64);
+    let now = Instant::now();
+    let preview_due = !has_unread_preview
+        && guard
+            .last_preview_at
+            .is_none_or(|prev| now.duration_since(prev) >= preview_interval);
+
+    let (src_w, src_h) = guard.compositor.as_ref()?.source_size()?;
+    let v_crop = v_meta.as_ref().map(|(vw, vh, _)| {
+        let split_mode = if use_split_image {
+            split_image.is_some()
+        } else {
+            is_split_style && overlay.enabled
+        };
+        let screen_h = if split_mode {
+            split_heights(*vh, vertical.split_camera_percent).0
+        } else {
+            *vh
+        };
+        guard
+            .follow_camera
+            .step(src_w, src_h, *vw, screen_h, cursor_pos, &vertical)
+    });
+
+    let mut h_frame = None;
+    let mut v_frame = None;
+    let mut preview = None;
+
+    if let Some(comp) = guard.compositor.as_mut() {
+        if let Some((hw, hh, _)) = &h_meta {
+            match comp.render_horizontal_nv12(*hw, *hh, &overlay, camera.as_deref()) {
+                Ok((gen_id, arc, _)) => h_frame = Some((gen_id, arc)),
+                Err(err) => log::debug!("erro no render GPU horizontal: {err:#}"),
+            }
+        }
+        if let (Some((vw, vh, _)), Some(crop)) = (&v_meta, v_crop) {
+            let split_ref = split_image.as_ref().map(|(ig, arc)| (*ig, arc.as_ref()));
+            match comp.render_vertical_nv12(
+                *vw,
+                *vh,
+                GpuVerticalSpec {
+                    crop,
+                    settings: &vertical,
+                    overlay: &overlay,
+                    camera: camera.as_deref(),
+                    split_image: split_ref,
+                },
+            ) {
+                Ok((gen_id, arc, _)) => v_frame = Some((gen_id, arc)),
+                Err(err) => log::debug!("erro no render GPU vertical: {err:#}"),
+            }
+        }
+        if preview_due {
+            let want_h = h_meta
+                .as_ref()
+                .is_some_and(|(_, _, en)| en.load(Ordering::Relaxed))
+                && h_frame.is_some();
+            let want_v = v_meta
+                .as_ref()
+                .is_some_and(|(_, _, en)| en.load(Ordering::Relaxed))
+                && v_frame.is_some();
+            let branch = if want_v {
+                Some((
+                    PreviewBranch::Vertical,
+                    v_meta.as_ref().map(|v| (v.0, v.1))?,
+                ))
+            } else if want_h {
+                Some((
+                    PreviewBranch::Horizontal,
+                    h_meta.as_ref().map(|h| (h.0, h.1))?,
+                ))
+            } else {
+                None
+            };
+            if let Some((which, (sw, sh))) = branch {
+                let (pw, ph) = crate::preview::fit(sw, sh);
+                if pw > 0 && ph > 0 {
+                    match comp.render_preview_rgba(which, pw, ph) {
+                        Ok(rgba) => preview = Some((pw, ph, rgba.to_vec())),
+                        Err(err) => log::debug!("erro no preview GPU: {err:#}"),
+                    }
+                }
+            }
+        }
+    }
+
+    if preview.is_some() {
+        guard.last_preview_at = Some(now);
+    }
+    if h_frame.is_some() {
+        guard.last_h_nv12 = h_frame.clone();
+    }
+    if v_frame.is_some() {
+        guard.last_v_nv12 = v_frame.clone();
+    }
+    if h_frame.is_some() || v_frame.is_some() {
+        guard.emitted += 1;
+        Some(GpuRenderedTick {
+            pts,
+            h_frame,
+            v_frame,
+            preview,
+        })
+    } else {
+        None
+    }
+}
+
+fn emit_gpu_tick_with_sinks(
+    h_out: Option<&(u32, u32, Arc<dyn FrameSink>)>,
+    v_out: Option<&(u32, u32, Arc<dyn FrameSink>)>,
+    preview_buf: &Arc<crate::preview::PreviewBuffer>,
+    tick: GpuRenderedTick,
+) {
+    if let Some((pw, ph, rgba)) = tick.preview {
+        preview_buf.update_rgba_direct(pw, ph, &rgba);
+    }
+    if let (Some((hw, hh, h_sink)), Some((gen_id, data))) = (h_out, tick.h_frame) {
+        let sf = SharedFrame::new(*hw, *hh, tick.pts, data)
+            .with_format(PixelFormat::Nv12)
+            .with_generation(gen_id);
+        h_sink.push_shared(sf);
+    }
+    if let (Some((vw, vh, v_sink)), Some((gen_id, data))) = (v_out, tick.v_frame) {
+        let sf = SharedFrame::new(*vw, *vh, tick.pts, data)
+            .with_format(PixelFormat::Nv12)
+            .with_generation(gen_id);
+        v_sink.push_shared(sf);
+    }
+}
+
+struct GpuSinks {
+    h_out: Option<(u32, u32, Arc<dyn FrameSink>)>,
+    v_out: Option<(u32, u32, Arc<dyn FrameSink>)>,
+    preview_buf: Arc<crate::preview::PreviewBuffer>,
+}
+
+fn split_gpu_sinks(plan: &mut GpuRecordingPlan) -> GpuSinks {
+    struct ArcSinkProxy(Arc<dyn FrameSink>);
+    impl FrameSink for ArcSinkProxy {
+        fn acquire(&self) -> Vec<u8> {
+            self.0.acquire()
+        }
+        fn push(&self, frame: Frame) -> bool {
+            self.0.push(frame)
+        }
+        fn push_shared(&self, frame: SharedFrame) -> bool {
+            self.0.push_shared(frame)
+        }
+    }
+
+    let h_out = plan.horizontal.as_mut().map(|h| {
+        let prev = std::mem::replace(&mut h.sink, Box::new(ArcSinkProxy(Arc::new(NoopSink))));
+        let arc: Arc<dyn FrameSink> = Arc::from(prev);
+        h.sink = Box::new(ArcSinkProxy(arc.clone()));
+        (h.width, h.height, arc)
+    });
+    let v_out = plan.vertical.as_mut().map(|v| {
+        let prev = std::mem::replace(
+            &mut v.output.sink,
+            Box::new(ArcSinkProxy(Arc::new(NoopSink))),
+        );
+        let arc: Arc<dyn FrameSink> = Arc::from(prev);
+        v.output.sink = Box::new(ArcSinkProxy(arc.clone()));
+        (v.output.width, v.output.height, arc)
+    });
+    GpuSinks {
+        h_out,
+        v_out,
+        preview_buf: plan.preview_buffer.clone(),
+    }
+}
+
+struct NoopSink;
+impl FrameSink for NoopSink {
+    fn acquire(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn push(&self, _frame: Frame) -> bool {
+        true
+    }
+}
+
+struct GpuDisplayFlags {
+    shared: Arc<Mutex<GpuRuntimeState>>,
+    sinks: Arc<GpuSinks>,
+}
+
+struct GpuDisplayHandler {
+    shared: Arc<Mutex<GpuRuntimeState>>,
+    sinks: Arc<GpuSinks>,
+}
+
+impl GraphicsCaptureApiHandler for GpuDisplayHandler {
+    type Flags = GpuDisplayFlags;
+    type Error = WindowsCaptureError;
+
+    fn new(ctx: CaptureContext<Self::Flags>) -> Result<Self, Self::Error> {
+        Ok(Self {
+            shared: ctx.flags.shared,
+            sinks: ctx.flags.sinks,
+        })
+    }
+
+    fn on_frame_arrived(
+        &mut self,
+        frame: &mut WgcFrame<'_>,
+        _control: InternalCaptureControl,
+    ) -> Result<(), Self::Error> {
+        let (src_w, src_h) = (frame.width(), frame.height());
+        if src_w == 0 || src_h == 0 {
+            return Ok(());
+        }
+        let needs_first_emit = {
+            let Ok(mut guard) = self.shared.lock() else {
+                return Ok(());
+            };
+            if guard.init_failed {
+                return Ok(());
+            }
+            if guard.compositor.is_none() {
+                match D3D11GpuCompositor::new(
+                    frame.device().clone(),
+                    frame.device_context().clone(),
+                ) {
+                    Ok(comp) => guard.compositor = Some(comp),
+                    Err(err) => {
+                        log::warn!("compositor GPU D3D11 indisponível na captura: {err:#}");
+                        guard.init_failed = true;
+                        return Err(WindowsCaptureError::Frame(err.to_string()));
+                    }
+                }
+            }
+            if let Some(comp) = guard.compositor.as_mut() {
+                if let Err(err) = comp.ingest_wgc_texture(frame.as_raw_texture(), src_w, src_h) {
+                    return Err(WindowsCaptureError::Frame(err.to_string()));
+                }
+                guard.has_source = true;
+            }
+            guard.emitted == 0
+        };
+        if needs_first_emit && let Some(tick) = render_gpu_tick(&self.shared) {
+            emit_gpu_tick_with_sinks(
+                self.sinks.h_out.as_ref(),
+                self.sinks.v_out.as_ref(),
+                &self.sinks.preview_buf,
+                tick,
+            );
+        }
+        Ok(())
+    }
+}
+
+fn spawn_gpu_pacer(shared: Arc<Mutex<GpuRuntimeState>>, sinks: Arc<GpuSinks>, fps: u32) -> Pacer {
+    Pacer::spawn(
+        move || {
+            if let Some(tick) = render_gpu_tick(&shared) {
+                emit_gpu_tick_with_sinks(
+                    sinks.h_out.as_ref(),
+                    sinks.v_out.as_ref(),
+                    &sinks.preview_buf,
+                    tick,
+                );
+            }
+        },
+        fps,
+    )
+}
+
+struct GpuWindowFlags {
+    hwnd_raw: usize,
+    generation: u64,
+    shared: Arc<Mutex<GpuRuntimeState>>,
+    sinks: Arc<GpuSinks>,
+}
+
+struct GpuWindowWgcHandler {
+    hwnd_raw: usize,
+    generation: u64,
+    shared: Arc<Mutex<GpuRuntimeState>>,
+    sinks: Arc<GpuSinks>,
+}
+
+impl GraphicsCaptureApiHandler for GpuWindowWgcHandler {
+    type Flags = GpuWindowFlags;
+    type Error = WindowsCaptureError;
+
+    fn new(ctx: CaptureContext<Self::Flags>) -> Result<Self, Self::Error> {
+        Ok(Self {
+            hwnd_raw: ctx.flags.hwnd_raw,
+            generation: ctx.flags.generation,
+            shared: ctx.flags.shared,
+            sinks: ctx.flags.sinks,
+        })
+    }
+
+    fn on_frame_arrived(
+        &mut self,
+        frame: &mut WgcFrame<'_>,
+        _control: InternalCaptureControl,
+    ) -> Result<(), Self::Error> {
+        let (src_w, src_h) = (frame.width(), frame.height());
+        if src_w == 0 || src_h == 0 {
+            return Ok(());
+        }
+        let hwnd = self.hwnd_raw as *mut c_void;
+        if win32::window_state(hwnd) != WindowState::Visible {
+            return Ok(());
+        }
+
+        let needs_first_emit = {
+            let Ok(mut guard) = self.shared.lock() else {
+                return Ok(());
+            };
+            if guard.init_failed
+                || guard.active_generation != self.generation
+                || guard.suppress_frames
+            {
+                return Ok(());
+            }
+            if guard.compositor.is_none() {
+                match D3D11GpuCompositor::new(
+                    frame.device().clone(),
+                    frame.device_context().clone(),
+                ) {
+                    Ok(comp) => guard.compositor = Some(comp),
+                    Err(err) => {
+                        log::warn!("compositor GPU D3D11 falhou na janela: {err:#}");
+                        guard.init_failed = true;
+                        return Err(WindowsCaptureError::Frame(err.to_string()));
+                    }
+                }
+            }
+            if let Some(comp) = guard.compositor.as_mut() {
+                if let Err(err) = comp.ingest_wgc_texture(frame.as_raw_texture(), src_w, src_h) {
+                    log::debug!("falha ao ingerir textura WGC GPU da janela: {err:#}");
+                    return Ok(());
+                }
+                guard.has_source = true;
+            }
+            guard.emitted == 0
+        };
+        if needs_first_emit && let Some(tick) = render_gpu_tick(&self.shared) {
+            emit_gpu_tick_with_sinks(
+                self.sinks.h_out.as_ref(),
+                self.sinks.v_out.as_ref(),
+                &self.sinks.preview_buf,
+                tick,
+            );
+        }
+        Ok(())
+    }
+}
+
+fn start_gpu_window_wgc(
+    hwnd: *mut c_void,
+    fps: u32,
+    generation: u64,
+    shared: Arc<Mutex<GpuRuntimeState>>,
+    sinks: Arc<GpuSinks>,
+) -> Result<CaptureControl<GpuWindowWgcHandler, WindowsCaptureError>> {
+    let window = Window::from_raw_hwnd(hwnd);
+    let settings = Settings::new(
+        window,
+        CursorCaptureSettings::Default,
+        DrawBorderSettings::WithoutBorder,
+        SecondaryWindowSettings::Default,
+        MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(1.0 / fps.max(1) as f64)),
+        DirtyRegionSettings::Default,
+        ColorFormat::Bgra8,
+        GpuWindowFlags {
+            hwnd_raw: hwnd as usize,
+            generation,
+            shared,
+            sinks,
+        },
+    );
+    GpuWindowWgcHandler::start_free_threaded(settings)
+        .map_err(|err| anyhow!("falha ao iniciar captura GPU da janela: {err}"))
+}
+
+struct GpuWindowSession {
+    halt: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    status: Arc<AtomicU8>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl GpuWindowSession {
+    fn start(
+        target: WindowId,
+        fps: u32,
+        mut plan: GpuRecordingPlan,
+        blank_when_hidden: bool,
+    ) -> Result<Self> {
+        let hwnd = target.0 as usize as *mut c_void;
+        let initial_state = win32::window_state(hwnd);
+        if matches!(initial_state, WindowState::Hidden | WindowState::Closed) {
+            cache_remove(target);
+            anyhow::bail!("a janela selecionada está fechada ou oculta na bandeja do sistema");
+        }
+        let pid = win32::process_id(hwnd);
+        let title = Window::from_raw_hwnd(hwnd)
+            .title()
+            .unwrap_or_else(|_| "janela".to_string());
+        let label = format!("janela \"{title}\"");
+
+        let sinks = Arc::new(split_gpu_sinks(&mut plan));
+        let interval = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
+        let shared = Arc::new(Mutex::new(GpuRuntimeState::new(plan, fps)));
+        let control = start_gpu_window_wgc(hwnd, fps, 1, shared.clone(), sinks.clone())
+            .with_context(|| label.clone())?;
+
+        let halt = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(AtomicU8::new(status_to_u8(WindowCaptureStatus::Live)));
+
+        let t_halt = halt.clone();
+        let t_finished = finished.clone();
+        let t_status = status.clone();
+        let hwnd_raw = hwnd as usize;
+        let thread = std::thread::Builder::new()
+            .name("deskrec-window-gpu-pacer".into())
+            .spawn(move || {
+                run_gpu_window_pacer(
+                    target,
+                    hwnd_raw,
+                    pid,
+                    fps,
+                    interval,
+                    blank_when_hidden,
+                    control,
+                    shared,
+                    sinks,
+                    t_halt,
+                    t_finished,
+                    t_status,
+                );
+            })
+            .context("falha ao iniciar pacer GPU da janela")?;
+
+        log::info!("captura GPU D3D11/HLSL iniciada em {label} (@ {fps} fps)");
+        Ok(Self {
+            halt,
+            finished,
+            status,
+            thread: Some(thread),
+        })
+    }
+
+    fn is_capturing(&self) -> bool {
+        !self.finished.load(Ordering::Acquire)
+    }
+
+    fn status(&self) -> WindowCaptureStatus {
+        status_from_u8(self.status.load(Ordering::Acquire))
+    }
+
+    fn stop(mut self) {
+        self.halt.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gpu_window_pacer(
+    target: WindowId,
+    hwnd_raw: usize,
+    pid: u32,
+    fps: u32,
+    interval: Duration,
+    blank_when_hidden: bool,
+    initial_control: CaptureControl<GpuWindowWgcHandler, WindowsCaptureError>,
+    shared: Arc<Mutex<GpuRuntimeState>>,
+    sinks: Arc<GpuSinks>,
+    halt: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    status: Arc<AtomicU8>,
+) {
+    let hwnd = hwnd_raw as *mut c_void;
+    let mut last_state = WindowState::Visible;
+    let mut wgc_control = Some(initial_control);
+    let mut generation: u64 = 1;
+    let mut last_wgc_retry: Option<Instant> = None;
+    let timer = win32::HighResTimer::new();
+    let mut next_tick = Instant::now() + interval;
+
+    let emit_frozen_or_blank = |use_frozen: bool| {
+        let tick = shared.lock().ok().and_then(|mut guard| {
+            let pts = guard.interval.mul_f64(guard.emitted as f64);
+            let h_frame = if use_frozen {
+                guard.last_h_nv12.clone()
+            } else {
+                guard.black_h_nv12.clone().map(|d| (0, d))
+            };
+            let v_frame = if use_frozen {
+                guard.last_v_nv12.clone()
+            } else {
+                guard.black_v_nv12.clone().map(|d| (0, d))
+            };
+            if h_frame.is_some() || v_frame.is_some() {
+                guard.emitted += 1;
+                Some(GpuRenderedTick {
+                    pts,
+                    h_frame,
+                    v_frame,
+                    preview: None,
+                })
+            } else {
+                None
+            }
+        });
+        if let Some(tick) = tick {
+            emit_gpu_tick_with_sinks(
+                sinks.h_out.as_ref(),
+                sinks.v_out.as_ref(),
+                &sinks.preview_buf,
+                tick,
+            );
+        }
+    };
+
+    while !halt.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if next_tick > now {
+            timer.sleep(next_tick - now);
+        }
+        if halt.load(Ordering::Acquire) {
+            break;
+        }
+        next_tick += interval;
+        let after = Instant::now();
+        if next_tick + interval < after {
+            next_tick = after + interval;
+        }
+
+        let current_state = win32::window_state(hwnd);
+        match current_state {
+            WindowState::Visible => {
+                let needs_wgc = last_state != WindowState::Visible
+                    || wgc_control.is_none()
+                    || wgc_control
+                        .as_ref()
+                        .is_some_and(CaptureControl::is_finished);
+                if needs_wgc
+                    && last_wgc_retry.is_none_or(|prev| prev.elapsed() >= WGC_RETRY_BACKOFF)
+                {
+                    if let Ok(mut guard) = shared.lock() {
+                        guard.suppress_frames = true;
+                    }
+                    if let Some(old) = wgc_control.take() {
+                        let _ = old.stop();
+                    }
+                    if win32::window_state(hwnd) == WindowState::Visible {
+                        generation = generation.wrapping_add(1);
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.active_generation = generation;
+                            guard.suppress_frames = false;
+                            guard.compositor = None;
+                            guard.init_failed = false;
+                        }
+                        match start_gpu_window_wgc(
+                            hwnd,
+                            fps,
+                            generation,
+                            shared.clone(),
+                            sinks.clone(),
+                        ) {
+                            Ok(ctrl) => {
+                                wgc_control = Some(ctrl);
+                                last_wgc_retry = None;
+                            }
+                            Err(err) => {
+                                log::debug!("aguardando retomada GPU WGC da janela: {err:#}");
+                                last_wgc_retry = Some(Instant::now());
+                            }
+                        }
+                    }
+                }
+                status.store(status_to_u8(WindowCaptureStatus::Live), Ordering::Release);
+                if let Some(tick) = render_gpu_tick(&shared) {
+                    emit_gpu_tick_with_sinks(
+                        sinks.h_out.as_ref(),
+                        sinks.v_out.as_ref(),
+                        &sinks.preview_buf,
+                        tick,
+                    );
+                } else if blank_when_hidden {
+                    emit_frozen_or_blank(false);
+                }
+            }
+            WindowState::Minimized => {
+                if last_state == WindowState::Visible || wgc_control.is_some() {
+                    let snapshot = shared.lock().ok().and_then(|mut guard| {
+                        guard.suppress_frames = true;
+                        guard
+                            .compositor
+                            .as_ref()
+                            .and_then(D3D11GpuCompositor::snapshot_src_bgra)
+                    });
+                    if let Some((w, h, data)) = snapshot {
+                        cache_store(target, pid, w, h, &data);
+                    }
+                    if let Some(old) = wgc_control.take() {
+                        let _ = old.stop();
+                    }
+                    last_wgc_retry = None;
+                }
+                let has_frozen = shared
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.last_h_nv12.is_some() || g.last_v_nv12.is_some());
+                if has_frozen {
+                    status.store(
+                        status_to_u8(WindowCaptureStatus::MinimizedFrozen),
+                        Ordering::Release,
+                    );
+                    emit_frozen_or_blank(true);
+                } else {
+                    status.store(
+                        status_to_u8(WindowCaptureStatus::MinimizedWaiting),
+                        Ordering::Release,
+                    );
+                    if blank_when_hidden {
+                        emit_frozen_or_blank(false);
+                    }
+                }
+            }
+            WindowState::Hidden => {
+                if last_state != WindowState::Hidden || wgc_control.is_some() {
+                    if let Ok(mut guard) = shared.lock() {
+                        guard.suppress_frames = true;
+                        guard.has_source = false;
+                        guard.last_h_nv12 = None;
+                        guard.last_v_nv12 = None;
+                    }
+                    cache_remove(target);
+                    if let Some(old) = wgc_control.take() {
+                        let _ = old.stop();
+                    }
+                    last_wgc_retry = None;
+                }
+                status.store(
+                    status_to_u8(WindowCaptureStatus::HiddenInTray),
+                    Ordering::Release,
+                );
+                if blank_when_hidden {
+                    emit_frozen_or_blank(false);
+                }
+            }
+            WindowState::Closed => {
+                if last_state != WindowState::Closed || wgc_control.is_some() {
+                    if let Ok(mut guard) = shared.lock() {
+                        guard.suppress_frames = true;
+                        guard.has_source = false;
+                        guard.last_h_nv12 = None;
+                        guard.last_v_nv12 = None;
+                    }
+                    cache_remove(target);
+                    if let Some(old) = wgc_control.take() {
+                        let _ = old.stop();
+                    }
+                    last_wgc_retry = None;
+                }
+                status.store(status_to_u8(WindowCaptureStatus::Closed), Ordering::Release);
+                if blank_when_hidden {
+                    emit_frozen_or_blank(false);
+                } else {
+                    break;
+                }
+            }
+        }
+        last_state = current_state;
+    }
+
+    let final_state = win32::window_state(hwnd);
+    let snapshot = shared.lock().ok().and_then(|mut guard| {
+        guard.suppress_frames = true;
+        guard
+            .compositor
+            .as_ref()
+            .and_then(D3D11GpuCompositor::snapshot_src_bgra)
+    });
+    if matches!(final_state, WindowState::Visible | WindowState::Minimized) {
+        if let Some((w, h, data)) = snapshot {
+            cache_store(target, pid, w, h, &data);
+        }
+    } else {
+        cache_remove(target);
+    }
+    if let Some(old) = wgc_control.take() {
+        let _ = old.stop();
+    }
+    finished.store(true, Ordering::Release);
+}
+
 enum ActiveSession {
     Display {
         control: CaptureControl<WindowsHandler, WindowsCaptureError>,
         pacer: Pacer,
     },
     Window(WindowSession),
+    GpuDisplay {
+        control: CaptureControl<GpuDisplayHandler, WindowsCaptureError>,
+        pacer: Pacer,
+    },
+    GpuWindow(GpuWindowSession),
+}
+
+struct CachedWindowRect {
+    id: WindowId,
+    rect: Option<(i32, i32, i32, i32)>,
+    updated_at: Instant,
 }
 
 /// Rastreador leve da posição normalizada do cursor dentro de um monitor ou
-/// janela capturada no Windows.
+/// janela capturada no Windows (com cache curto de IPC DWM).
 #[derive(Default)]
 pub(super) struct WindowsCursorTracker {
     cached_monitor: Option<(DisplayId, usize)>,
+    cached_window: Option<CachedWindowRect>,
 }
 
 impl WindowsCursorTracker {
@@ -1181,14 +2184,30 @@ impl WindowsCursorTracker {
                 normalize_point_in_rect(px, py, rect.0, rect.1, rect.2, rect.3)
             }
             CaptureTarget::Window(window_id) => {
-                let hwnd = window_id.0 as usize as *mut c_void;
-                if win32::window_state(hwnd) != WindowState::Visible {
-                    return None;
-                }
-                let rect = win32::window_visible_rect(hwnd)?;
+                let rect = self.resolve_window_rect(window_id)?;
                 normalize_point_in_rect(px, py, rect.0, rect.1, rect.2, rect.3)
             }
         }
+    }
+
+    fn resolve_window_rect(&mut self, window_id: WindowId) -> Option<(i32, i32, i32, i32)> {
+        let now = Instant::now();
+        if let Some(cached) = &self.cached_window
+            && cached.id == window_id
+            && now.duration_since(cached.updated_at) < WINDOW_RECT_CACHE_TTL
+        {
+            return cached.rect;
+        }
+        let hwnd = window_id.0 as usize as *mut c_void;
+        let rect = (win32::window_state(hwnd) == WindowState::Visible)
+            .then(|| win32::window_visible_rect(hwnd))
+            .flatten();
+        self.cached_window = Some(CachedWindowRect {
+            id: window_id,
+            rect,
+            updated_at: now,
+        });
+        rect
     }
 
     fn resolve_monitor_rect(&mut self, display_id: DisplayId) -> Option<(i32, i32, i32, i32)> {
@@ -1236,6 +2255,7 @@ impl WindowsCapturer {
             "geometria inválida: {width}x{height}"
         );
 
+        let shared_sink: Arc<dyn FrameSink> = Arc::from(sink);
         let settings = Settings::new(
             monitor,
             CursorCaptureSettings::Default,
@@ -1248,14 +2268,14 @@ impl WindowsCapturer {
                 width,
                 height,
                 fps,
-                sink,
+                sink: shared_sink.clone(),
             },
         );
 
         let control = WindowsHandler::start_free_threaded(settings)
             .map_err(|err| anyhow!("falha ao iniciar a captura: {err}"))?;
 
-        let pacer = spawn_pacer(&control, fps);
+        let pacer = spawn_pacer(&control, shared_sink, fps);
         self.session = Some(ActiveSession::Display { control, pacer });
         log::info!("captura iniciada em {label} ({width}x{height} @ {fps} fps)");
 
@@ -1383,6 +2403,74 @@ impl ScreenCapturer for WindowsCapturer {
         Ok(())
     }
 
+    fn start_gpu_direct(
+        &mut self,
+        target: CaptureTarget,
+        fps: u32,
+        mut plan: GpuRecordingPlan,
+    ) -> Result<bool> {
+        anyhow::ensure!(self.session.is_none(), "já existe uma captura em andamento");
+        anyhow::ensure!(fps > 0, "fps inválido: 0");
+
+        if std::env::var_os("DESKREC_DISABLE_GPU_COMPOSITOR").is_some()
+            || !shaders_available()
+            || !probe_hardware_support()
+            || !gpu_plan_supports_nv12(&plan)
+        {
+            return Ok(false);
+        }
+
+        match target {
+            CaptureTarget::Display(display_id) => {
+                let index = display_id.0 as usize;
+                let monitors = Monitor::enumerate().context("falha ao enumerar monitores")?;
+                let monitor = monitors
+                    .into_iter()
+                    .nth(index)
+                    .ok_or_else(|| anyhow!("monitor {index} não existe mais"))?;
+                let width = monitor.width().context("largura do monitor")?;
+                let height = monitor.height().context("altura do monitor")?;
+
+                let sinks = Arc::new(split_gpu_sinks(&mut plan));
+                let shared = Arc::new(Mutex::new(GpuRuntimeState::new(plan, fps)));
+                let settings = Settings::new(
+                    monitor,
+                    CursorCaptureSettings::Default,
+                    DrawBorderSettings::WithoutBorder,
+                    SecondaryWindowSettings::Default,
+                    MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(
+                        1.0 / fps as f64,
+                    )),
+                    DirtyRegionSettings::Default,
+                    ColorFormat::Bgra8,
+                    GpuDisplayFlags {
+                        shared: shared.clone(),
+                        sinks: sinks.clone(),
+                    },
+                );
+                let control = GpuDisplayHandler::start_free_threaded(settings)
+                    .map_err(|err| anyhow!("falha ao iniciar captura GPU: {err}"))?;
+                let pacer = spawn_gpu_pacer(shared, sinks, fps);
+                self.session = Some(ActiveSession::GpuDisplay { control, pacer });
+                log::info!(
+                    "captura GPU D3D11/HLSL iniciada em monitor {index} ({width}x{height} @ {fps} fps)"
+                );
+                Ok(true)
+            }
+            CaptureTarget::Window(window_id) => {
+                let hwnd = window_id.0 as usize as *mut c_void;
+                if win32::window_state(hwnd) != WindowState::Visible {
+                    // Janela minimizada ao iniciar usa fallback CPU para herdar cache imediato.
+                    return Ok(false);
+                }
+                let session =
+                    GpuWindowSession::start(window_id, fps, plan, self.blank_when_hidden)?;
+                self.session = Some(ActiveSession::GpuWindow(session));
+                Ok(true)
+            }
+        }
+    }
+
     fn stop(&mut self) -> Result<()> {
         let Some(session) = self.session.take() else {
             return Ok(());
@@ -1398,6 +2486,15 @@ impl ScreenCapturer for WindowsCapturer {
             ActiveSession::Window(window_session) => {
                 window_session.stop();
             }
+            ActiveSession::GpuDisplay { control, pacer } => {
+                pacer.stop();
+                control
+                    .stop()
+                    .map_err(|err| anyhow!("falha ao encerrar a captura GPU: {err}"))?;
+            }
+            ActiveSession::GpuWindow(window_session) => {
+                window_session.stop();
+            }
         }
 
         log::info!("captura encerrada");
@@ -1408,6 +2505,8 @@ impl ScreenCapturer for WindowsCapturer {
         match self.session.as_ref() {
             Some(ActiveSession::Display { control, .. }) => !control.is_finished(),
             Some(ActiveSession::Window(session)) => session.is_capturing(),
+            Some(ActiveSession::GpuDisplay { control, .. }) => !control.is_finished(),
+            Some(ActiveSession::GpuWindow(session)) => session.is_capturing(),
             None => false,
         }
     }
@@ -1415,6 +2514,7 @@ impl ScreenCapturer for WindowsCapturer {
     fn window_status(&self) -> WindowCaptureStatus {
         match self.session.as_ref() {
             Some(ActiveSession::Window(session)) => session.status(),
+            Some(ActiveSession::GpuWindow(session)) => session.status(),
             _ => WindowCaptureStatus::Live,
         }
     }
@@ -1433,6 +2533,13 @@ impl Drop for WindowsCapturer {
                     let _ = control.stop();
                 }
                 ActiveSession::Window(window_session) => {
+                    window_session.stop();
+                }
+                ActiveSession::GpuDisplay { control, pacer } => {
+                    pacer.stop();
+                    let _ = control.stop();
+                }
+                ActiveSession::GpuWindow(window_session) => {
                     window_session.stop();
                 }
             }

@@ -5,8 +5,10 @@
 //! `stdin` do ffmpeg, que faz o `yuv420p` e a codificação escolhida.
 
 pub mod ffmpeg;
+pub mod nv12;
 
 pub use ffmpeg::{FfmpegWriter, warm_up_hardware_encoders};
+pub use nv12::{bgra_to_nv12, nv12_frame_bytes};
 
 use std::path::PathBuf;
 
@@ -18,17 +20,30 @@ pub enum PixelFormat {
     Bgra8,
     /// Ordem nativa dos buffers SPA do PipeWire (RGBx/BGRx mapeados).
     Rgba8,
+    /// Planar semi-intercalado 4:2:0 (`Y` seguido de `UV`), nativo dos encoders.
+    Nv12,
 }
 
 impl PixelFormat {
     pub const fn bytes_per_pixel(self) -> usize {
-        4
+        match self {
+            Self::Bgra8 | Self::Rgba8 => 4,
+            Self::Nv12 => 1,
+        }
+    }
+
+    pub const fn frame_bytes(self, width: u32, height: u32) -> usize {
+        match self {
+            Self::Bgra8 | Self::Rgba8 => width as usize * height as usize * 4,
+            Self::Nv12 => nv12_frame_bytes(width, height),
+        }
     }
 
     pub const fn ffmpeg_name(self) -> &'static str {
         match self {
             Self::Bgra8 => "bgra",
             Self::Rgba8 => "rgba",
+            Self::Nv12 => "nv12",
         }
     }
 }
@@ -126,17 +141,19 @@ pub struct VideoSpec {
     pub container: Container,
     /// Usa preset mais leve em software (ex.: fonte de câmera em notebook).
     pub fast_preset: bool,
+    /// Limite opcional de threads do encoder em software (evita thrashing em modo simultâneo).
+    pub max_threads: Option<u32>,
 }
 
 impl VideoSpec {
-    /// Bytes de uma linha sem padding.
+    /// Bytes de uma linha do plano principal sem padding.
     pub fn row_bytes(&self) -> usize {
         self.width as usize * self.format.bytes_per_pixel()
     }
 
-    /// Bytes de um frame empacotado (stride == row_bytes).
+    /// Bytes de um frame empacotado (stride == row_bytes para packed; Y+UV para NV12).
     pub fn frame_bytes(&self) -> usize {
-        self.row_bytes() * self.height as usize
+        self.format.frame_bytes(self.width, self.height)
     }
 }
 
@@ -153,6 +170,10 @@ pub struct FrameView<'a> {
 impl FrameView<'_> {
     pub fn row_bytes(&self) -> usize {
         self.width as usize * self.format.bytes_per_pixel()
+    }
+
+    pub fn frame_bytes(&self) -> usize {
+        self.format.frame_bytes(self.width, self.height)
     }
 }
 

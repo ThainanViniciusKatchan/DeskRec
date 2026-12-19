@@ -10,7 +10,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::segmentation::{ModelShape, OnnxSegmenter, Segmenter};
+use crate::segmentation::{ModelShape, OnnxSegmenter, Segmenter, SharedPersonMask};
+
+/// Idade máxima de uma máscara compartilhada do `MatteSink` antes de recorrer
+/// ao `AsyncFaceTracker` próprio (usada como fallback quando `active == false`).
+const SHARED_MASK_MAX_AGE: Duration = Duration::from_millis(1500);
 
 /// Intervalo mínimo entre inferências de rastreamento de rosto (~15 Hz).
 const TRACK_INTERVAL: Duration = Duration::from_millis(66);
@@ -389,8 +393,8 @@ pub fn estimate_face_center(
     let mut neck_y: Option<usize> = None;
     let mut shoulders_y: Option<usize> = None;
 
-    let max_probe_y = (head_top + ((comp_h as f32 * 0.65).max(mh as f32 * 0.35) as usize))
-        .min(comp_bottom);
+    let max_probe_y =
+        (head_top + ((comp_h as f32 * 0.65).max(mh as f32 * 0.35) as usize)).min(comp_bottom);
     // Limite superior para medir o pico da largura da cabeça sem escorregar
     // para os ombros em silhuetas com cabelo comprido sem estreitamento no pescoço.
     let max_peak_dy = ((comp_h as f32 * 0.28).clamp(mh as f32 * 0.16, mh as f32 * 0.35)) as usize;
@@ -566,12 +570,7 @@ fn find_head_top(
     None
 }
 
-fn pick_head_run(
-    row_runs: &[Run],
-    min_w: usize,
-    torso_cx: f32,
-    prev: Option<Run>,
-) -> Option<Run> {
+fn pick_head_run(row_runs: &[Run], min_w: usize, torso_cx: f32, prev: Option<Run>) -> Option<Run> {
     if let Some(prev) = prev
         && let Some(connected) = row_runs
             .iter()
@@ -644,9 +643,9 @@ impl DetectionFilter {
                             self.jump_streak = 0;
                         } else {
                             self.jump_streak = self.jump_streak.saturating_add(1);
-                            let confirmed = self
-                                .pending_jump
-                                .is_some_and(|(px, py)| (nx - px).hypot(ny - py) <= JUMP_CONFIRM_RADIUS);
+                            let confirmed = self.pending_jump.is_some_and(|(px, py)| {
+                                (nx - px).hypot(ny - py) <= JUMP_CONFIRM_RADIUS
+                            });
                             if confirmed || self.jump_streak >= MAX_REJECTED_JUMP_STREAK {
                                 // Nova posição confirmada (ou movimento rápido consistente).
                                 self.stable = Some((nx, ny));
@@ -761,7 +760,10 @@ impl AsyncFaceTracker {
         })
     }
 
-    fn ensure_worker_started(&self, state: &mut LazyWorker) -> Option<Arc<(Mutex<JobSlot>, Condvar)>> {
+    fn ensure_worker_started(
+        &self,
+        state: &mut LazyWorker,
+    ) -> Option<Arc<(Mutex<JobSlot>, Condvar)>> {
         if let Some(worker) = &state.worker {
             return Some(worker.slot.clone());
         }
@@ -865,6 +867,92 @@ impl FaceTrackSource for AsyncFaceTracker {
     }
 }
 
+#[derive(Default)]
+struct SharedMaskTrackerState {
+    last_version: u64,
+    using_shared: bool,
+    latest: Option<(f32, f32)>,
+    filter: DetectionFilter,
+    mask_scratch: Vec<f32>,
+}
+
+/// Rastreador facial que reaproveita a máscara ONNX já produzida pelo
+/// `MatteSink` (evitando rodar uma 2ª rede neural em CPU).
+///
+/// Quando a remoção/desfoque de fundo está desligada ou sem máscara recente,
+/// delega automaticamente ao `fallback` ([`AsyncFaceTracker`]).
+pub struct SharedMaskFaceTracker {
+    shared_mask: SharedPersonMask,
+    fallback: Arc<dyn FaceTrackSource>,
+    state: Mutex<SharedMaskTrackerState>,
+}
+
+impl SharedMaskFaceTracker {
+    pub fn new(shared_mask: SharedPersonMask, fallback: Arc<dyn FaceTrackSource>) -> Arc<Self> {
+        Arc::new(Self {
+            shared_mask,
+            fallback,
+            state: Mutex::new(SharedMaskTrackerState::default()),
+        })
+    }
+}
+
+impl FaceTrackSource for SharedMaskFaceTracker {
+    fn submit_bgra(&self, width: u32, height: u32, bgra: &[u8]) {
+        let delegate_to_fallback = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if let Some((version, mw, mh, src_w, src_h)) = self
+                .shared_mask
+                .copy_if_newer(state.last_version, &mut state.mask_scratch)
+            {
+                state.last_version = version;
+                state.using_shared = true;
+                let detected =
+                    estimate_face_center(mw, mh, src_w, src_h, &state.mask_scratch, None);
+                state.latest = state.filter.update(detected);
+                false
+            } else if self.shared_mask.is_active() || self.shared_mask.is_fresh(SHARED_MASK_MAX_AGE)
+            {
+                state.using_shared = true;
+                false
+            } else {
+                if state.using_shared {
+                    state.using_shared = false;
+                    state.latest = None;
+                    state.filter.reset();
+                }
+                true
+            }
+        };
+
+        if delegate_to_fallback {
+            self.fallback.submit_bgra(width, height, bgra);
+        }
+    }
+
+    fn latest(&self) -> Option<(f32, f32)> {
+        let state = self.state.lock().ok()?;
+        if state.using_shared {
+            state.latest
+        } else {
+            drop(state);
+            self.fallback.latest()
+        }
+    }
+
+    fn reset(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.last_version = 0;
+            state.using_shared = false;
+            state.latest = None;
+            state.filter.reset();
+        }
+        self.fallback.reset();
+    }
+}
+
 fn run_face_worker(
     mw: usize,
     mh: usize,
@@ -909,11 +997,7 @@ fn run_face_worker(
                 && let Some(rgb) = job_rgb.as_deref()
             {
                 let raw = det.detect_planar_rgb(mw, mh, job.src_w, job.src_h, rgb);
-                let filtered = filter
-                    .lock()
-                    .ok()
-                    .map(|mut f| f.update(raw))
-                    .unwrap_or(raw);
+                let filtered = filter.lock().ok().map(|mut f| f.update(raw)).unwrap_or(raw);
                 if let Ok(mut out) = latest.lock() {
                     *out = filtered;
                 }
@@ -955,9 +1039,7 @@ mod tests {
                 let dy = (y as f32 + 0.5) - head_cy;
 
                 let in_head = (dx / head_rx).powi(2) + (dy / head_ry).powi(2) <= 1.0;
-                let in_neck = y >= neck_top
-                    && y <= shoulder_top + 4
-                    && dx.abs() <= head_rx * 0.55;
+                let in_neck = y >= neck_top && y <= shoulder_top + 4 && dx.abs() <= head_rx * 0.55;
                 let in_shoulders = y >= shoulder_top && dx.abs() <= shoulder_rx;
 
                 if in_head || in_neck || in_shoulders {
@@ -1276,7 +1358,10 @@ mod tests {
                 if cond(cur) {
                     return cur;
                 }
-                assert!(Instant::now() < deadline, "timeout aguardando {label}: último={cur:?}");
+                assert!(
+                    Instant::now() < deadline,
+                    "timeout aguardando {label}: último={cur:?}"
+                );
                 thread::sleep(Duration::from_millis(5));
             }
         };
@@ -1292,7 +1377,10 @@ mod tests {
             }
         }
         *mask.lock().expect("mask") = shallow;
-        pump_until(&|p| p.is_some_and(|(_, y)| y > 0.85), "silhueta rasa na borda");
+        pump_until(
+            &|p| p.is_some_and(|(_, y)| y > 0.85),
+            "silhueta rasa na borda",
+        );
 
         // 3. Pessoa sai totalmente da cena -> rastreador pausa em `None`.
         *mask.lock().expect("mask") = vec![0.0f32; mw * mh];
@@ -1344,5 +1432,84 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[derive(Default)]
+    struct CountingFaceSource {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FaceTrackSource for CountingFaceSource {
+        fn submit_bgra(&self, _width: u32, _height: u32, _bgra: &[u8]) {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn latest(&self) -> Option<(f32, f32)> {
+            Some((0.1, 0.2))
+        }
+
+        fn reset(&self) {}
+    }
+
+    #[test]
+    fn shared_mask_face_tracker_skips_fallback_when_mask_is_fresh() {
+        let shared = SharedPersonMask::new();
+        let fallback = Arc::new(CountingFaceSource::default());
+        let tracker = SharedMaskFaceTracker::new(shared.clone(), fallback.clone());
+        let frame = vec![0u8; 64 * 36 * 4];
+
+        // Desenha uma silhueta centrada à direita em máscara 32×18.
+        let (mw, mh) = (32usize, 18usize);
+        let mut mask = vec![0.0f32; mw * mh];
+        for y in 2..16 {
+            for x in 18..28 {
+                mask[y * mw + x] = 1.0;
+            }
+        }
+        shared.publish(mw, mh, 1280, 720, &mask);
+
+        tracker.submit_bgra(64, 36, &frame);
+        assert_eq!(
+            fallback.calls.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "com máscara compartilhada fresca não deve rodar fallback ONNX"
+        );
+        let pos = tracker
+            .latest()
+            .expect("rosto estimado pela máscara compartilhada");
+        assert!(pos.0 > 0.55, "esperado à direita, obtido {pos:?}");
+
+        // Limpar a máscara devolve imediatamente o controle ao fallback.
+        shared.clear();
+        tracker.submit_bgra(64, 36, &frame);
+        assert_eq!(
+            fallback.calls.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "sem máscara compartilhada deve delegar ao fallback"
+        );
+        assert_eq!(tracker.latest(), Some((0.1, 0.2)));
+    }
+
+    #[test]
+    fn shared_mask_face_tracker_does_not_start_fallback_while_active_without_mask() {
+        let shared = SharedPersonMask::new();
+        let fallback = Arc::new(CountingFaceSource::default());
+        let tracker = SharedMaskFaceTracker::new(shared.clone(), fallback.clone());
+        let frame = vec![0u8; 64 * 36 * 4];
+
+        // Efeito ativo em carga fria (ainda sem máscara publicada): não deve abrir 2ª rede ONNX.
+        shared.set_active(true);
+        tracker.submit_bgra(64, 36, &frame);
+        assert_eq!(
+            fallback.calls.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "com remoção de fundo ativa não deve disparar fallback mesmo sem máscara ainda"
+        );
+
+        // Quando o efeito é desligado, o fallback assume imediatamente.
+        shared.set_active(false);
+        tracker.submit_bgra(64, 36, &frame);
+        assert_eq!(fallback.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

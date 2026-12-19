@@ -12,7 +12,8 @@
 //!
 //! `CaptureTarget` diz o que gravar: um monitor inteiro ou uma janela.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -20,7 +21,11 @@ use anyhow::Result;
 pub use crate::encoder::PixelFormat;
 
 #[cfg(windows)]
+pub(crate) mod d3d11_gpu;
+#[cfg(windows)]
 pub mod windows;
+
+static NEXT_FRAME_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Identificador opaco de monitor, válido apenas no backend que o emitiu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,6 +94,9 @@ pub struct Frame {
     pub pts: Duration,
     /// Latência estimada desde a captura até a entrega ao pipeline.
     pub latency: Duration,
+    /// Identificador monotônico do conteúdo (`0` = sem geração conhecida).
+    /// Quadros repetidos pelo pacer preservam a mesma geração.
+    pub generation: u64,
     pub data: Vec<u8>,
 }
 
@@ -99,6 +107,7 @@ impl Frame {
             height,
             pts,
             latency: Duration::ZERO,
+            generation: 0,
             data,
         }
     }
@@ -108,9 +117,120 @@ impl Frame {
         self
     }
 
+    pub fn with_generation(mut self, generation: u64) -> Self {
+        self.generation = generation;
+        self
+    }
+
     pub fn frame_bytes(width: u32, height: u32) -> usize {
         width as usize * height as usize * 4
     }
+
+    /// Gera um identificador global monotônico diferente de `0`, evitando
+    /// colisões entre sessões ao trocar de monitor/janela ou compor PiP.
+    pub fn next_generation() -> u64 {
+        loop {
+            let gen_id = NEXT_FRAME_GENERATION.fetch_add(1, Ordering::Relaxed);
+            if gen_id != 0 {
+                return gen_id;
+            }
+        }
+    }
+}
+
+/// Frame imutável compartilhado (`Arc`), permitindo entregar o mesmo quadro a
+/// múltiplos destinos (ex.: gravação horizontal + vertical) sem cópias extras.
+#[derive(Clone, Debug)]
+pub struct SharedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pts: Duration,
+    pub latency: Duration,
+    pub generation: u64,
+    pub format: PixelFormat,
+    pub data: Arc<Vec<u8>>,
+}
+
+impl SharedFrame {
+    pub fn new(width: u32, height: u32, pts: Duration, data: Arc<Vec<u8>>) -> Self {
+        Self {
+            width,
+            height,
+            pts,
+            latency: Duration::ZERO,
+            generation: 0,
+            format: PixelFormat::Bgra8,
+            data,
+        }
+    }
+
+    pub fn with_latency(mut self, latency: Duration) -> Self {
+        self.latency = latency;
+        self
+    }
+
+    pub fn with_generation(mut self, generation: u64) -> Self {
+        self.generation = generation;
+        self
+    }
+
+    pub fn with_format(mut self, format: PixelFormat) -> Self {
+        self.format = format;
+        self
+    }
+
+    /// Converte em [`Frame`] exclusivo sem copiar quando este é o único dono do
+    /// `Arc`; caso contrário, copia para um buffer fornecido por `alloc`.
+    /// Retorna `None` para formatos que não sejam `Bgra8` packed (ex.: `Nv12`).
+    pub fn into_owned_frame(self, alloc: impl FnOnce() -> Vec<u8>) -> Option<Frame> {
+        if self.format != PixelFormat::Bgra8 {
+            return None;
+        }
+        let needed = Frame::frame_bytes(self.width, self.height);
+        if self.data.len() < needed {
+            return None;
+        }
+        let data = match Arc::try_unwrap(self.data) {
+            Ok(vec) => vec,
+            Err(shared) => {
+                let mut buf = alloc();
+                buf.resize(needed, 0);
+                buf[..needed].copy_from_slice(&shared[..needed]);
+                buf
+            }
+        };
+        Some(
+            Frame::new(self.width, self.height, self.pts, data)
+                .with_latency(self.latency)
+                .with_generation(self.generation),
+        )
+    }
+}
+
+/// Saída individual configurada para o compositor GPU (Onda 3).
+pub struct GpuBranchOutput {
+    pub width: u32,
+    pub height: u32,
+    pub sink: Box<dyn FrameSink>,
+    pub preview_enabled: Arc<AtomicBool>,
+}
+
+/// Configuração do ramo vertical (9:16) para o compositor GPU (Onda 3).
+pub struct GpuVerticalBranch {
+    pub output: GpuBranchOutput,
+    pub vertical_config: Arc<RwLock<crate::settings::VerticalSettings>>,
+    pub split_image_slot: Arc<crate::vertical::SplitImageSlot>,
+    pub cursor: Arc<dyn crate::vertical::CursorLocator>,
+}
+
+/// Plano agnóstico de SO para captura e composição direta na GPU (D3D11/HLSL).
+pub struct GpuRecordingPlan {
+    pub horizontal: Option<GpuBranchOutput>,
+    pub vertical: Option<GpuVerticalBranch>,
+    pub camera_slot: Arc<crate::overlay::CameraSlot>,
+    pub overlay_config: Arc<RwLock<crate::settings::CameraOverlay>>,
+    pub preview_buffer: Arc<crate::preview::PreviewBuffer>,
+    pub preview_interval: Duration,
 }
 
 /// Destino dos frames de uma sessão (implementado pelo pipeline).
@@ -120,6 +240,14 @@ impl Frame {
 pub trait FrameSink: Send + Sync {
     fn acquire(&self) -> Vec<u8>;
     fn push(&self, frame: Frame) -> bool;
+
+    /// Entrega um quadro compartilhado sem cópia quando suportado pelo destino.
+    fn push_shared(&self, frame: SharedFrame) -> bool {
+        let Some(owned) = frame.into_owned_frame(|| self.acquire()) else {
+            return false;
+        };
+        self.push(owned)
+    }
 }
 
 /// Backend de captura de tela.
@@ -139,6 +267,18 @@ pub trait ScreenCapturer: Send {
 
     /// Inicia a captura de `target` na cadência pedida, enviando ao `sink`.
     fn start(&mut self, target: CaptureTarget, fps: u32, sink: Box<dyn FrameSink>) -> Result<()>;
+
+    /// Tenta iniciar captura com composição e conversão `NV12` diretas na GPU.
+    /// Retorna `Ok(true)` quando o backend assumiu o modo GPU, ou `Ok(false)`
+    /// para indicar fallback transparente ao caminho CPU.
+    fn start_gpu_direct(
+        &mut self,
+        _target: CaptureTarget,
+        _fps: u32,
+        _plan: GpuRecordingPlan,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 
     /// Encerra a sessão e espera a thread de captura terminar. Idempotente.
     fn stop(&mut self) -> Result<()>;
@@ -248,8 +388,9 @@ impl FrameSink for Arc<SwitchSink> {
         );
 
         let source = frame.data;
-        let result =
-            Frame::new(self.width, self.height, frame.pts, data).with_latency(frame.latency);
+        let result = Frame::new(self.width, self.height, frame.pts, data)
+            .with_latency(frame.latency)
+            .with_generation(frame.generation);
         let pushed = self.inner.push(result);
 
         if let Ok(mut pool) = self.pool.lock()
@@ -259,6 +400,37 @@ impl FrameSink for Arc<SwitchSink> {
         }
 
         pushed
+    }
+
+    fn push_shared(&self, frame: SharedFrame) -> bool {
+        if frame.format == PixelFormat::Nv12 {
+            return if frame.width == self.width && frame.height == self.height {
+                self.inner.push_shared(frame)
+            } else {
+                false
+            };
+        }
+        if frame.width == self.width && frame.height == self.height {
+            return self.inner.push_shared(frame);
+        }
+
+        let mut data = self.inner.acquire();
+        data.resize(Frame::frame_bytes(self.width, self.height), 0);
+        let x_map = self.x_map_for(frame.width, self.width);
+        resample_bgra_with_x_map(
+            frame.width,
+            frame.height,
+            &frame.data,
+            self.width,
+            self.height,
+            &mut data,
+            &x_map,
+        );
+
+        let result = Frame::new(self.width, self.height, frame.pts, data)
+            .with_latency(frame.latency)
+            .with_generation(frame.generation);
+        self.inner.push(result)
     }
 }
 

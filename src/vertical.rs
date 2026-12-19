@@ -9,7 +9,7 @@
 //! câmera principal com recorte central (`cover`) sem distorcer a imagem.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -18,9 +18,9 @@ use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Sender, TrySendError, bounded};
 use image::ImageDecoder;
 
-use crate::capture::{CaptureTarget, Frame, FrameSink, TargetCursorTracker};
+use crate::capture::{CaptureTarget, Frame, FrameSink, SharedFrame, TargetCursorTracker};
 use crate::face_tracker::{AsyncFaceTracker, FaceTrackSource};
-use crate::overlay::{CameraSlot, OverlayRect, blit_bgra_rounded, corner_radius};
+use crate::overlay::{CameraSlot, OverlayRect, blit_bgra_rounded_with_x_map, corner_radius};
 use crate::settings::{
     CameraOverlay, VerticalPipStyle, VerticalSettings, VerticalSplitImageFit, VerticalSplitSource,
 };
@@ -36,9 +36,9 @@ pub const VERTICAL_HEIGHT: u32 = 1920;
 const MAX_SPLIT_IMAGE_DIM: u32 = 2160;
 
 /// Fundo escuro usado para regiões sem câmera ou pixels transparentes (BGRA).
-const EMPTY_BG_BGRA: [u8; 4] = [22, 18, 18, 255];
+pub(crate) const EMPTY_BG_BGRA: [u8; 4] = [22, 18, 18, 255];
 /// Cor da linha divisória sutil entre tela e painel secundário no modo dividido (BGRA).
-const SPLIT_DIVIDER_BGRA: [u8; 4] = [44, 38, 38, 255];
+pub(crate) const SPLIT_DIVIDER_BGRA: [u8; 4] = [44, 38, 38, 255];
 
 /// Imagem estática decodificada em BGRA8 pronta para composição no modo vertical.
 #[derive(Debug, Clone)]
@@ -137,7 +137,7 @@ impl StaticImage {
         let thumb_w = ((self.width as f32 * scale).round() as u32).clamp(1, max_w);
         let thumb_h = ((self.height as f32 * scale).round() as u32).clamp(1, max_h);
         let mut out = vec![0u8; Frame::frame_bytes(thumb_w, thumb_h)];
-        let mut scratch = Vec::new();
+        let mut scratch = BilinearScratch::default();
         crop_scale_bilinear_bgra_rect(
             self.width,
             self.height,
@@ -494,10 +494,186 @@ struct BilinearXEntry {
     wx: u32,
 }
 
+/// Scratch reutilizável da interpolação bilinear separável em 2 passadas.
+///
+/// Mantém a tabela horizontal em cache e 2 linhas horizontais pré-interpoladas
+/// (`~4,3 KB` cada em 1080px, residentes no cache L1).
+#[derive(Default)]
+struct BilinearScratch {
+    x_key: (u32, u32, u32, u32),
+    x_table: Vec<BilinearXEntry>,
+    row0: Vec<[u8; 4]>,
+    row1: Vec<[u8; 4]>,
+}
+
+impl BilinearScratch {
+    fn ensure_x_table(&mut self, src_w: u32, dst_region_w: u32, crop: CropRectF) {
+        let key = (src_w, dst_region_w, crop.x.to_bits(), crop.width.to_bits());
+        if self.x_key == key && self.x_table.len() == dst_region_w as usize {
+            return;
+        }
+        let max_x = (src_w - 1) as f32;
+        let scale_x = crop.width / dst_region_w as f32;
+        self.x_table.clear();
+        self.x_table.reserve(dst_region_w as usize);
+        for dx in 0..dst_region_w as usize {
+            let fx = (crop.x + (dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_x);
+            let sx0 = fx.floor() as usize;
+            let sx1 = (sx0 + 1).min(src_w as usize - 1);
+            let wx = (((fx - sx0 as f32) * 256.0).round() as u32).min(256);
+            self.x_table.push(BilinearXEntry { sx0, sx1, wx });
+        }
+        self.x_key = key;
+    }
+
+    fn ensure_rows(&mut self, dst_region_w: usize) {
+        if self.row0.len() < dst_region_w {
+            self.row0.resize(dst_region_w, [0; 4]);
+        }
+        if self.row1.len() < dst_region_w {
+            self.row1.resize(dst_region_w, [0; 4]);
+        }
+    }
+}
+
+#[inline]
+fn horiz_interpolate_row(
+    src_px: &[[u8; 4]],
+    x_table: &[BilinearXEntry],
+    out: &mut [[u8; 4]],
+) -> bool {
+    let mut all_opaque = true;
+    for (dst, entry) in out.iter_mut().zip(x_table) {
+        let wx = entry.wx;
+        let px = if wx == 0 {
+            src_px[entry.sx0]
+        } else if wx == 256 {
+            src_px[entry.sx1]
+        } else {
+            let inv_wx = 256 - wx;
+            let p0 = src_px[entry.sx0];
+            let p1 = src_px[entry.sx1];
+            let br = lerp_pair(pack_br(p0), pack_br(p1), wx, inv_wx);
+            let ga = lerp_pair(pack_ga(p0), pack_ga(p1), wx, inv_wx);
+            [br as u8, ga as u8, (br >> 16) as u8, (ga >> 16) as u8]
+        };
+        if px[3] != 255 {
+            all_opaque = false;
+        }
+        *dst = px;
+    }
+    all_opaque
+}
+
+#[inline]
+fn blend_vertical_opaque_scalar(row0: &[[u8; 4]], row1: &[[u8; 4]], wy: u32, out: &mut [[u8; 4]]) {
+    let inv_wy = 256 - wy;
+    for ((dst, &p0), &p1) in out.iter_mut().zip(row0).zip(row1) {
+        let br = lerp_pair(pack_br(p0), pack_br(p1), wy, inv_wy);
+        let ga = lerp_pair(pack_ga(p0), pack_ga(p1), wy, inv_wy);
+        *dst = [br as u8, ga as u8, (br >> 16) as u8, 255];
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn blend_vertical_opaque_avx2(
+    row0: &[[u8; 4]],
+    row1: &[[u8; 4]],
+    wy: u32,
+    out: &mut [[u8; 4]],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let len = out.len().min(row0.len()).min(row1.len());
+    let simd_len = len & !7;
+    let w_vec = _mm256_set1_epi16(wy as i16);
+    let inv_vec = _mm256_set1_epi16((256 - wy) as i16);
+    let round_vec = _mm256_set1_epi16(128);
+    let zero = _mm256_setzero_si256();
+    let alpha_mask = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+
+    let mut i = 0;
+    while i < simd_len {
+        // SAFETY: `i + 8 <= simd_len <= len`, garantindo 32 bytes válidos em
+        // `row0`, `row1` e `out`.
+        unsafe {
+            let a = _mm256_loadu_si256(row0.as_ptr().add(i).cast::<__m256i>());
+            let b = _mm256_loadu_si256(row1.as_ptr().add(i).cast::<__m256i>());
+
+            let a_lo = _mm256_unpacklo_epi8(a, zero);
+            let b_lo = _mm256_unpacklo_epi8(b, zero);
+            let a_hi = _mm256_unpackhi_epi8(a, zero);
+            let b_hi = _mm256_unpackhi_epi8(b, zero);
+
+            // `0..=255 * 256 + 128 = 65408` cabe em `u16` sem overflow (usar `srli_epi16`!).
+            let res_lo = _mm256_srli_epi16(
+                _mm256_add_epi16(
+                    _mm256_add_epi16(
+                        _mm256_mullo_epi16(a_lo, inv_vec),
+                        _mm256_mullo_epi16(b_lo, w_vec),
+                    ),
+                    round_vec,
+                ),
+                8,
+            );
+            let res_hi = _mm256_srli_epi16(
+                _mm256_add_epi16(
+                    _mm256_add_epi16(
+                        _mm256_mullo_epi16(a_hi, inv_vec),
+                        _mm256_mullo_epi16(b_hi, w_vec),
+                    ),
+                    round_vec,
+                ),
+                8,
+            );
+
+            let packed = _mm256_or_si256(_mm256_packus_epi16(res_lo, res_hi), alpha_mask);
+            _mm256_storeu_si256(out.as_mut_ptr().add(i).cast::<__m256i>(), packed);
+        }
+        i += 8;
+    }
+
+    if i < len {
+        blend_vertical_opaque_scalar(&row0[i..len], &row1[i..len], wy, &mut out[i..len]);
+    }
+}
+
+#[inline]
+fn blend_vertical_opaque_row(row0: &[[u8; 4]], row1: &[[u8; 4]], wy: u32, out: &mut [[u8; 4]]) {
+    if wy == 0 {
+        for (dst, &p0) in out.iter_mut().zip(row0) {
+            *dst = [p0[0], p0[1], p0[2], 255];
+        }
+        return;
+    }
+    if wy == 256 {
+        for (dst, &p1) in out.iter_mut().zip(row1) {
+            *dst = [p1[0], p1[1], p1[2], 255];
+        }
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: guarda `is_x86_feature_detected!("avx2")` garante suporte
+            // e `wy` está em `1..=255`, evitando overflow em `u16` (`255*256+128`).
+            unsafe {
+                blend_vertical_opaque_avx2(row0, row1, wy, out);
+            }
+            return;
+        }
+    }
+    blend_vertical_opaque_scalar(row0, row1, wy, out);
+}
+
 /// Recorta `crop` de `src` (`src_w × src_h`, BGRA) e escala com interpolação
-/// bilinear sub-pixel (ponto fixo SWAR) para o sub-retângulo
-/// `(dst_x_offset, dst_y_offset, dst_region_w, dst_region_h)` do buffer `dst`
-/// (`dst_w × dst_total_h`, BGRA).
+/// bilinear separável em 2 passadas (cache L1 + AVX2 quando disponível) para o
+/// sub-retângulo `(dst_x_offset, dst_y_offset, dst_region_w, dst_region_h)` de
+/// `dst` (`dst_w × dst_total_h`, BGRA).
 ///
 /// Quando `alpha_bg` é `Some(bg)`, pixels semitransparentes (ex.: webcam com
 /// remoção de fundo ou imagem PNG com transparência) são compostos sobre `bg`,
@@ -516,7 +692,7 @@ fn crop_scale_bilinear_bgra_rect(
     dst_region_h: u32,
     dst: &mut [u8],
     alpha_bg: Option<[u8; 4]>,
-    x_table: &mut Vec<BilinearXEntry>,
+    scratch: &mut BilinearScratch,
 ) {
     if src_w == 0
         || src_h == 0
@@ -537,62 +713,62 @@ fn crop_scale_bilinear_bgra_rect(
         return;
     }
 
-    let max_x = (src_w - 1) as f32;
+    let rw = dst_region_w as usize;
     let max_y = (src_h - 1) as f32;
-    let scale_x = crop.width / dst_region_w as f32;
     let scale_y = crop.height / dst_region_h as f32;
 
-    x_table.clear();
-    x_table.reserve(dst_region_w as usize);
-    for dx in 0..dst_region_w as usize {
-        let fx = (crop.x + (dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_x);
-        let sx0 = fx.floor() as usize;
-        let sx1 = (sx0 + 1).min(src_w as usize - 1);
-        let wx = ((fx - sx0 as f32) * 256.0).round() as u32;
-        x_table.push(BilinearXEntry {
-            sx0,
-            sx1,
-            wx: wx.min(256),
-        });
-    }
+    scratch.ensure_x_table(src_w, dst_region_w, crop);
+    scratch.ensure_rows(rw);
+
+    let x_table = &scratch.x_table[..rw];
+    let mut row0 = &mut scratch.row0[..rw];
+    let mut row1 = &mut scratch.row1[..rw];
+    let mut cached_sy0: Option<usize> = None;
+    let mut cached_sy1: Option<usize> = None;
+    let mut row0_opaque = true;
+    let mut row1_opaque = true;
 
     let row_x_byte_start = dst_x_offset as usize * 4;
-    let row_x_byte_end = row_x_byte_start + dst_region_w as usize * 4;
+    let row_x_byte_end = row_x_byte_start + rw * 4;
 
     for dy in 0..dst_region_h as usize {
         let fy = (crop.y + (dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_y);
         let sy0 = fy.floor() as usize;
         let sy1 = (sy0 + 1).min(src_h as usize - 1);
         let wy = (((fy - sy0 as f32) * 256.0).round() as u32).min(256);
-        let inv_wy = 256 - wy;
 
-        let row0 = &src[sy0 * src_stride..sy0 * src_stride + src_stride];
-        let row1 = &src[sy1 * src_stride..sy1 * src_stride + src_stride];
-        let (px0, _) = row0.as_chunks::<4>();
-        let (px1, _) = row1.as_chunks::<4>();
+        if cached_sy0 != Some(sy0) {
+            if cached_sy1 == Some(sy0) {
+                std::mem::swap(&mut row0, &mut row1);
+                std::mem::swap(&mut cached_sy0, &mut cached_sy1);
+                std::mem::swap(&mut row0_opaque, &mut row1_opaque);
+            } else {
+                let src_row = &src[sy0 * src_stride..(sy0 + 1) * src_stride];
+                let (px, _) = src_row.as_chunks::<4>();
+                row0_opaque = horiz_interpolate_row(px, x_table, row0);
+                cached_sy0 = Some(sy0);
+            }
+        }
+        if sy1 != sy0 && cached_sy1 != Some(sy1) {
+            let src_row = &src[sy1 * src_stride..(sy1 + 1) * src_stride];
+            let (px, _) = src_row.as_chunks::<4>();
+            row1_opaque = horiz_interpolate_row(px, x_table, row1);
+            cached_sy1 = Some(sy1);
+        }
 
         let dst_row_start = (dst_y_offset as usize + dy) * dst_stride;
         let dst_row = &mut dst[dst_row_start + row_x_byte_start..dst_row_start + row_x_byte_end];
         let (out_px, _) = dst_row.as_chunks_mut::<4>();
+        let eff_row1 = if sy1 == sy0 { &*row0 } else { &*row1 };
+        let both_opaque = row0_opaque && (sy1 == sy0 || row1_opaque);
 
-        if let Some(bg) = alpha_bg {
-            for (dst_pixel, entry) in out_px.iter_mut().zip(x_table.iter()) {
-                let wx = entry.wx;
-                let inv_wx = 256 - wx;
-
-                let p00 = px0[entry.sx0];
-                let p01 = px0[entry.sx1];
-                let p10 = px1[entry.sx0];
-                let p11 = px1[entry.sx1];
-
-                let top_br = lerp_pair(pack_br(p00), pack_br(p01), wx, inv_wx);
-                let bot_br = lerp_pair(pack_br(p10), pack_br(p11), wx, inv_wx);
-                let out_br = lerp_pair(top_br, bot_br, wy, inv_wy);
-
-                let top_ga = lerp_pair(pack_ga(p00), pack_ga(p01), wx, inv_wx);
-                let bot_ga = lerp_pair(pack_ga(p10), pack_ga(p11), wx, inv_wx);
-                let out_ga = lerp_pair(top_ga, bot_ga, wy, inv_wy);
-
+        if let Some(bg) = alpha_bg
+            && !both_opaque
+        {
+            let inv_wy = 256 - wy;
+            for ((dst_pixel, &p0), &p1) in out_px.iter_mut().zip(row0.iter()).zip(eff_row1.iter()) {
+                let out_br = lerp_pair(pack_br(p0), pack_br(p1), wy, inv_wy);
+                let out_ga = lerp_pair(pack_ga(p0), pack_ga(p1), wy, inv_wy);
                 let b = out_br as u8;
                 let r = (out_br >> 16) as u8;
                 let g = out_ga as u8;
@@ -614,25 +790,8 @@ fn crop_scale_bilinear_bgra_rect(
                 }
             }
         } else {
-            for (dst_pixel, entry) in out_px.iter_mut().zip(x_table.iter()) {
-                let wx = entry.wx;
-                let inv_wx = 256 - wx;
-
-                let p00 = px0[entry.sx0];
-                let p01 = px0[entry.sx1];
-                let p10 = px1[entry.sx0];
-                let p11 = px1[entry.sx1];
-
-                let top_br = lerp_pair(pack_br(p00), pack_br(p01), wx, inv_wx);
-                let bot_br = lerp_pair(pack_br(p10), pack_br(p11), wx, inv_wx);
-                let out_br = lerp_pair(top_br, bot_br, wy, inv_wy);
-
-                let top_ga = lerp_pair(pack_ga(p00), pack_ga(p01), wx, inv_wx);
-                let bot_ga = lerp_pair(pack_ga(p10), pack_ga(p11), wx, inv_wx);
-                let out_ga = lerp_pair(top_ga, bot_ga, wy, inv_wy);
-
-                *dst_pixel = [out_br as u8, out_ga as u8, (out_br >> 16) as u8, 255];
-            }
+            let eff_wy = if sy1 == sy0 { 0 } else { wy };
+            blend_vertical_opaque_row(row0, eff_row1, eff_wy, out_px);
         }
     }
 }
@@ -650,7 +809,7 @@ fn crop_scale_bilinear_bgra_with_scratch(
     dst_region_h: u32,
     dst: &mut [u8],
     alpha_bg: Option<[u8; 4]>,
-    x_table: &mut Vec<BilinearXEntry>,
+    scratch: &mut BilinearScratch,
 ) {
     crop_scale_bilinear_bgra_rect(
         src_w,
@@ -665,7 +824,7 @@ fn crop_scale_bilinear_bgra_with_scratch(
         dst_region_h,
         dst,
         alpha_bg,
-        x_table,
+        scratch,
     );
 }
 
@@ -680,7 +839,7 @@ pub fn crop_scale_bilinear_bgra(
     dst_h: u32,
     dst: &mut [u8],
 ) {
-    let mut scratch = Vec::new();
+    let mut scratch = BilinearScratch::default();
     crop_scale_bilinear_bgra_with_scratch(
         src_w,
         src_h,
@@ -728,7 +887,7 @@ fn render_split_image_band(
     band_h: u32,
     fit: VerticalSplitImageFit,
     dst: &mut Vec<u8>,
-    x_table: &mut Vec<BilinearXEntry>,
+    scratch: &mut BilinearScratch,
 ) {
     let bytes = Frame::frame_bytes(band_w, band_h);
     dst.resize(bytes, 0);
@@ -748,7 +907,7 @@ fn render_split_image_band(
                 band_h,
                 dst,
                 Some(EMPTY_BG_BGRA),
-                x_table,
+                scratch,
             );
         }
         VerticalSplitImageFit::Contain => {
@@ -773,7 +932,7 @@ fn render_split_image_band(
                 fh,
                 dst,
                 Some(EMPTY_BG_BGRA),
-                x_table,
+                scratch,
             );
         }
     }
@@ -810,12 +969,72 @@ struct CachedSplitBand {
     data: Vec<u8>,
 }
 
+struct CachedCameraBand {
+    generation: u64,
+    cam_w: u32,
+    cam_h: u32,
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CropBits {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+impl CropBits {
+    fn from_crop(crop: CropRectF) -> Self {
+        Self {
+            x: crop.x.to_bits(),
+            y: crop.y.to_bits(),
+            w: crop.width.to_bits(),
+            h: crop.height.to_bits(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LastRenderKey {
+    is_camera_main: bool,
+    src_gen: u64,
+    src_w: u32,
+    src_h: u32,
+    crop: CropBits,
+    split_mode: bool,
+    screen_y: u32,
+    screen_h: u32,
+    panel_h: u32,
+    use_split_image: bool,
+    image_gen: u64,
+    image_fit: VerticalSplitImageFit,
+    cam_gen: u64,
+    overlay_rect: Option<OverlayRect>,
+    overlay_radius_bits: u32,
+}
+
+struct CachedVerticalFrame {
+    key: LastRenderKey,
+    data: Arc<Vec<u8>>,
+    out_gen: u64,
+}
+
 struct VerticalState {
     screen_camera: FollowCamera,
     face_camera: FollowCamera,
-    x_table: Vec<BilinearXEntry>,
+    screen_scratch: BilinearScratch,
+    cam_scratch: BilinearScratch,
+    pip_x_map_key: (u32, u32, u32),
+    pip_x_map: Vec<usize>,
     /// Cache da faixa da imagem estática pré-escalada para o modo dividido.
     cached_split_band: Option<CachedSplitBand>,
+    /// Cache da faixa da webcam no modo dividido (evita reescalar 60×/s).
+    cached_camera_band: Option<CachedCameraBand>,
+    /// Cache do último quadro vertical completo (evita recalcular em tela parada).
+    last_rendered: Option<CachedVerticalFrame>,
     /// Buffers de destino reciclados quando `inner` é `None`.
     output_pool: Vec<Vec<u8>>,
 }
@@ -936,6 +1155,32 @@ impl VerticalSink {
         )
     }
 
+    /// Cria um sink com dimensões, imagem dividida e rastreador facial injetável.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_split_image_and_face_tracker(
+        inner: Option<Box<dyn FrameSink>>,
+        out_w: u32,
+        out_h: u32,
+        camera_slot: Arc<CameraSlot>,
+        split_image_slot: Arc<SplitImageSlot>,
+        overlay_config: Arc<RwLock<CameraOverlay>>,
+        vertical_config: Arc<RwLock<VerticalSettings>>,
+        cursor: Arc<dyn CursorLocator>,
+        face_tracker: Arc<dyn FaceTrackSource>,
+    ) -> Arc<Self> {
+        Self::with_all(
+            inner,
+            out_w,
+            out_h,
+            camera_slot,
+            split_image_slot,
+            overlay_config,
+            vertical_config,
+            cursor,
+            face_tracker,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn with_all(
         inner: Option<Box<dyn FrameSink>>,
@@ -962,8 +1207,13 @@ impl VerticalSink {
             state: Mutex::new(VerticalState {
                 screen_camera: FollowCamera::new(),
                 face_camera: FollowCamera::new_centered(),
-                x_table: Vec::with_capacity(out_w as usize),
+                screen_scratch: BilinearScratch::default(),
+                cam_scratch: BilinearScratch::default(),
+                pip_x_map_key: (0, 0, 0),
+                pip_x_map: Vec::new(),
                 cached_split_band: None,
+                cached_camera_band: None,
+                last_rendered: None,
                 output_pool: Vec::new(),
             }),
         })
@@ -1039,13 +1289,24 @@ impl VerticalSink {
         true
     }
 
-    fn push_screen(&self, frame: Frame) -> bool {
+    fn forward_shared(&self, frame: SharedFrame) -> bool {
+        if let Some(inner) = &self.inner {
+            return inner.push_shared(frame);
+        }
+        true
+    }
+
+    fn process_screen_slice(
+        &self,
+        src_w: u32,
+        src_h: u32,
+        src_gen: u64,
+        src_data: &[u8],
+        pts: std::time::Duration,
+        latency: std::time::Duration,
+    ) -> bool {
         let out_bytes = Frame::frame_bytes(self.out_w, self.out_h);
-        if frame.width == 0
-            || frame.height == 0
-            || frame.data.len() < Frame::frame_bytes(frame.width, frame.height)
-        {
-            self.recycle_source(frame.data);
+        if src_w == 0 || src_h == 0 || src_data.len() < Frame::frame_bytes(src_w, src_h) {
             return false;
         }
 
@@ -1080,244 +1341,447 @@ impl VerticalSink {
         } else {
             None
         };
+        let cam_gen = camera_frame.as_ref().map_or(0, |c| c.generation);
         let cursor = self.cursor.locate();
 
-        let mut out = self.acquire_output();
-        out.resize(out_bytes, 0);
+        let (screen_y, screen_h, panel_y, panel_h, divider_y) = if split_mode {
+            let (sh, ph) = split_heights(self.out_h, vertical.split_camera_percent);
+            let (sy, py, dy) = match vertical.pip_style {
+                VerticalPipStyle::SplitScreenTop => (0, sh, sh),
+                VerticalPipStyle::SplitCameraTop => (ph, 0, ph),
+                VerticalPipStyle::Floating => unreachable!(),
+            };
+            (sy, sh, py, ph, dy)
+        } else {
+            (0, self.out_h, 0, 0, 0)
+        };
+
+        let (overlay_rect, overlay_radius) = if !split_mode
+            && !use_split_image
+            && let Some(cam) = camera_frame.as_ref()
+            && let Some(rect) =
+                OverlayRect::calculate(self.out_w, self.out_h, cam.width, cam.height, &overlay)
+        {
+            let radius = corner_radius(
+                rect.width,
+                rect.height,
+                overlay.rounded_corners,
+                overlay.roundness_percent,
+            );
+            (Some(rect), radius)
+        } else {
+            (None, 0.0)
+        };
+
+        let mut reused_shared: Option<SharedFrame> = None;
+        let mut rendered_shared: Option<SharedFrame> = None;
+        let mut rendered_owned: Option<Vec<u8>> = None;
 
         if let Ok(mut state) = self.state.lock() {
             let state = &mut *state;
-            if split_mode {
-                let (screen_h, panel_h) = split_heights(self.out_h, vertical.split_camera_percent);
-                let (screen_y, panel_y, divider_y) = match vertical.pip_style {
-                    VerticalPipStyle::SplitScreenTop => (0, screen_h, screen_h),
-                    VerticalPipStyle::SplitCameraTop => (panel_h, 0, panel_h),
-                    VerticalPipStyle::Floating => unreachable!(),
+            let screen_crop = state
+                .screen_camera
+                .step(src_w, src_h, self.out_w, screen_h, cursor, &vertical);
+
+            let key = LastRenderKey {
+                is_camera_main: false,
+                src_gen,
+                src_w,
+                src_h,
+                crop: CropBits::from_crop(screen_crop),
+                split_mode,
+                screen_y,
+                screen_h,
+                panel_h,
+                use_split_image,
+                image_gen,
+                image_fit: vertical.split_image_fit,
+                cam_gen,
+                overlay_rect,
+                overlay_radius_bits: overlay_radius.to_bits(),
+            };
+
+            let cacheable =
+                src_gen != 0 && (!overlay.enabled || camera_frame.is_none() || cam_gen != 0);
+            if cacheable
+                && let Some(cached) = state.last_rendered.as_ref()
+                && cached.key == key
+            {
+                reused_shared = Some(
+                    SharedFrame::new(self.out_w, self.out_h, pts, cached.data.clone())
+                        .with_latency(latency)
+                        .with_generation(cached.out_gen),
+                );
+            } else {
+                let mut out = if let Some(prev) = state.last_rendered.take() {
+                    Arc::try_unwrap(prev.data).unwrap_or_else(|_| self.acquire_output())
+                } else {
+                    self.acquire_output()
                 };
+                out.resize(out_bytes, 0);
 
-                let screen_crop = state.screen_camera.step(
-                    frame.width,
-                    frame.height,
-                    self.out_w,
-                    screen_h,
-                    cursor,
-                    &vertical,
-                );
-                crop_scale_bilinear_bgra_with_scratch(
-                    frame.width,
-                    frame.height,
-                    &frame.data,
-                    screen_crop,
-                    self.out_w,
-                    self.out_h,
-                    screen_y,
-                    screen_h,
-                    &mut out,
-                    None,
-                    &mut state.x_table,
-                );
+                if split_mode {
+                    state.cached_split_band = if use_split_image {
+                        state.cached_split_band.take()
+                    } else {
+                        None
+                    };
+                    crop_scale_bilinear_bgra_with_scratch(
+                        src_w,
+                        src_h,
+                        src_data,
+                        screen_crop,
+                        self.out_w,
+                        self.out_h,
+                        screen_y,
+                        screen_h,
+                        &mut out,
+                        None,
+                        &mut state.screen_scratch,
+                    );
 
-                if use_split_image && let Some(img) = split_image.as_ref() {
-                    let cache_hit = state.cached_split_band.as_ref().is_some_and(|cached| {
-                        cached.generation == image_gen
-                            && cached.width == self.out_w
-                            && cached.height == panel_h
-                            && cached.fit == vertical.split_image_fit
-                    });
-                    if !cache_hit {
-                        let mut data = state
-                            .cached_split_band
-                            .take()
-                            .map(|cached| cached.data)
-                            .unwrap_or_default();
-                        render_split_image_band(
-                            img,
-                            self.out_w,
-                            panel_h,
-                            vertical.split_image_fit,
-                            &mut data,
-                            &mut state.x_table,
-                        );
-                        state.cached_split_band = Some(CachedSplitBand {
-                            generation: image_gen,
-                            width: self.out_w,
-                            height: panel_h,
-                            fit: vertical.split_image_fit,
-                            data,
+                    if use_split_image && let Some(img) = split_image.as_ref() {
+                        state.cached_camera_band = None;
+                        let cache_hit = state.cached_split_band.as_ref().is_some_and(|cached| {
+                            cached.generation == image_gen
+                                && cached.width == self.out_w
+                                && cached.height == panel_h
+                                && cached.fit == vertical.split_image_fit
                         });
-                    }
-                    if let Some(cached) = state.cached_split_band.as_ref() {
-                        let dst_stride = self.out_w as usize * 4;
-                        let start = panel_y as usize * dst_stride;
-                        let end = start + cached.data.len();
-                        if end <= out.len() {
-                            out[start..end].copy_from_slice(&cached.data);
+                        if !cache_hit {
+                            let mut data = state
+                                .cached_split_band
+                                .take()
+                                .map(|cached| cached.data)
+                                .unwrap_or_default();
+                            render_split_image_band(
+                                img,
+                                self.out_w,
+                                panel_h,
+                                vertical.split_image_fit,
+                                &mut data,
+                                &mut state.cam_scratch,
+                            );
+                            state.cached_split_band = Some(CachedSplitBand {
+                                generation: image_gen,
+                                width: self.out_w,
+                                height: panel_h,
+                                fit: vertical.split_image_fit,
+                                data,
+                            });
+                        }
+                        if let Some(cached) = state.cached_split_band.as_ref() {
+                            let dst_stride = self.out_w as usize * 4;
+                            let start = panel_y as usize * dst_stride;
+                            let end = start + cached.data.len();
+                            if end <= out.len() {
+                                out[start..end].copy_from_slice(&cached.data);
+                            }
+                        }
+                    } else {
+                        state.cached_split_band = None;
+                        if let Some(cam) = camera_frame.as_ref()
+                            && cam.width > 0
+                            && cam.height > 0
+                        {
+                            let cache_hit = cam.generation != 0
+                                && state.cached_camera_band.as_ref().is_some_and(|cached| {
+                                    cached.generation == cam.generation
+                                        && cached.cam_w == cam.width
+                                        && cached.cam_h == cam.height
+                                        && cached.width == self.out_w
+                                        && cached.height == panel_h
+                                });
+                            if !cache_hit {
+                                let mut band = state
+                                    .cached_camera_band
+                                    .take()
+                                    .map(|cached| cached.data)
+                                    .unwrap_or_default();
+                                band.resize(Frame::frame_bytes(self.out_w, panel_h), 0);
+                                let cam_crop =
+                                    center_cover_crop(cam.width, cam.height, self.out_w, panel_h);
+                                crop_scale_bilinear_bgra_with_scratch(
+                                    cam.width,
+                                    cam.height,
+                                    &cam.data,
+                                    cam_crop,
+                                    self.out_w,
+                                    panel_h,
+                                    0,
+                                    panel_h,
+                                    &mut band,
+                                    Some(EMPTY_BG_BGRA),
+                                    &mut state.cam_scratch,
+                                );
+                                state.cached_camera_band = Some(CachedCameraBand {
+                                    generation: cam.generation,
+                                    cam_w: cam.width,
+                                    cam_h: cam.height,
+                                    width: self.out_w,
+                                    height: panel_h,
+                                    data: band,
+                                });
+                            }
+                            if let Some(cached) = state.cached_camera_band.as_ref() {
+                                let dst_stride = self.out_w as usize * 4;
+                                let start = panel_y as usize * dst_stride;
+                                let end = start + cached.data.len();
+                                if end <= out.len() {
+                                    out[start..end].copy_from_slice(&cached.data);
+                                }
+                            }
+                        } else {
+                            state.cached_camera_band = None;
+                            fill_band_bgra(
+                                self.out_w,
+                                self.out_h,
+                                panel_y,
+                                panel_h,
+                                &mut out,
+                                EMPTY_BG_BGRA,
+                            );
                         }
                     }
-                } else {
-                    state.cached_split_band = None;
-                    if let Some(cam) = camera_frame.as_ref()
-                        && cam.width > 0
-                        && cam.height > 0
-                    {
-                        let cam_crop =
-                            center_cover_crop(cam.width, cam.height, self.out_w, panel_h);
-                        crop_scale_bilinear_bgra_with_scratch(
-                            cam.width,
-                            cam.height,
-                            &cam.data,
-                            cam_crop,
-                            self.out_w,
-                            self.out_h,
-                            panel_y,
-                            panel_h,
-                            &mut out,
-                            Some(EMPTY_BG_BGRA),
-                            &mut state.x_table,
-                        );
-                    } else {
+
+                    // Linha divisória sutil de 2px na junção entre a tela e o painel secundário.
+                    if divider_y > 0 && divider_y < self.out_h {
+                        let start_y = divider_y.saturating_sub(1);
+                        let div_h = 2.min(self.out_h - start_y);
                         fill_band_bgra(
                             self.out_w,
                             self.out_h,
-                            panel_y,
-                            panel_h,
+                            start_y,
+                            div_h,
                             &mut out,
-                            EMPTY_BG_BGRA,
+                            SPLIT_DIVIDER_BGRA,
+                        );
+                    }
+                } else {
+                    state.cached_split_band = None;
+                    state.cached_camera_band = None;
+                    crop_scale_bilinear_bgra_with_scratch(
+                        src_w,
+                        src_h,
+                        src_data,
+                        screen_crop,
+                        self.out_w,
+                        self.out_h,
+                        0,
+                        self.out_h,
+                        &mut out,
+                        None,
+                        &mut state.screen_scratch,
+                    );
+
+                    if let (Some(cam), Some(rect)) = (camera_frame.as_ref(), overlay_rect) {
+                        blit_bgra_rounded_with_x_map(
+                            cam.width,
+                            cam.height,
+                            &cam.data,
+                            self.out_w,
+                            self.out_h,
+                            &mut out,
+                            rect,
+                            overlay_radius,
+                            &mut state.pip_x_map_key,
+                            &mut state.pip_x_map,
                         );
                     }
                 }
 
-                // Linha divisória sutil de 2px na junção entre a tela e o painel secundário.
-                if divider_y > 0 && divider_y < self.out_h {
-                    let start_y = divider_y.saturating_sub(1);
-                    let div_h = 2.min(self.out_h - start_y);
-                    fill_band_bgra(
-                        self.out_w,
-                        self.out_h,
-                        start_y,
-                        div_h,
-                        &mut out,
-                        SPLIT_DIVIDER_BGRA,
+                if cacheable {
+                    let out_gen = Frame::next_generation();
+                    let arc = Arc::new(out);
+                    state.last_rendered = Some(CachedVerticalFrame {
+                        key,
+                        data: arc.clone(),
+                        out_gen,
+                    });
+                    rendered_shared = Some(
+                        SharedFrame::new(self.out_w, self.out_h, pts, arc)
+                            .with_latency(latency)
+                            .with_generation(out_gen),
                     );
-                }
-            } else {
-                state.cached_split_band = None;
-                let screen_crop = state.screen_camera.step(
-                    frame.width,
-                    frame.height,
-                    self.out_w,
-                    self.out_h,
-                    cursor,
-                    &vertical,
-                );
-                crop_scale_bilinear_bgra_with_scratch(
-                    frame.width,
-                    frame.height,
-                    &frame.data,
-                    screen_crop,
-                    self.out_w,
-                    self.out_h,
-                    0,
-                    self.out_h,
-                    &mut out,
-                    None,
-                    &mut state.x_table,
-                );
-
-                if !use_split_image
-                    && let Some(cam) = camera_frame.as_ref()
-                    && let Some(rect) = OverlayRect::calculate(
-                        self.out_w, self.out_h, cam.width, cam.height, &overlay,
-                    )
-                {
-                    let radius = corner_radius(
-                        rect.width,
-                        rect.height,
-                        overlay.rounded_corners,
-                        overlay.roundness_percent,
-                    );
-                    blit_bgra_rounded(
-                        cam.width, cam.height, &cam.data, self.out_w, self.out_h, &mut out, rect,
-                        radius,
-                    );
+                } else {
+                    rendered_owned = Some(out);
                 }
             }
         }
 
-        let pts = frame.pts;
-        let latency = frame.latency;
-        self.recycle_source(frame.data);
-
-        let result = Frame::new(self.out_w, self.out_h, pts, out).with_latency(latency);
-        self.forward_output(result)
+        if let Some(shared) = reused_shared.or(rendered_shared) {
+            return self.forward_shared(shared);
+        }
+        if let Some(out) = rendered_owned {
+            let result = Frame::new(self.out_w, self.out_h, pts, out).with_latency(latency);
+            return self.forward_output(result);
+        }
+        false
     }
 
-    fn push_camera_main(&self, frame: Frame) -> bool {
+    fn push_screen(&self, frame: Frame) -> bool {
+        let ok = self.process_screen_slice(
+            frame.width,
+            frame.height,
+            frame.generation,
+            &frame.data,
+            frame.pts,
+            frame.latency,
+        );
+        self.recycle_source(frame.data);
+        ok
+    }
+
+    fn push_screen_shared(&self, frame: SharedFrame) -> bool {
+        self.process_screen_slice(
+            frame.width,
+            frame.height,
+            frame.generation,
+            &frame.data,
+            frame.pts,
+            frame.latency,
+        )
+    }
+
+    fn process_camera_main_slice(
+        &self,
+        src_w: u32,
+        src_h: u32,
+        src_gen: u64,
+        src_data: &[u8],
+        pts: std::time::Duration,
+        latency: std::time::Duration,
+    ) -> bool {
         let out_bytes = Frame::frame_bytes(self.out_w, self.out_h);
-        if frame.width == 0
-            || frame.height == 0
-            || frame.data.len() < Frame::frame_bytes(frame.width, frame.height)
-        {
-            self.recycle_source(frame.data);
+        if src_w == 0 || src_h == 0 || src_data.len() < Frame::frame_bytes(src_w, src_h) {
             return false;
         }
 
-        // Submete o quadro ao rastreador facial assíncrono (não bloqueia a câmera)
-        // e usa a posição mais recente para conduzir a câmera virtual suave.
-        self.face_tracker
-            .submit_bgra(frame.width, frame.height, &frame.data);
+        // Submete o quadro ao rastreador facial (ou reaproveita a máscara ONNX do
+        // `MatteSink` quando ativa) e conduz a câmera virtual suave.
+        self.face_tracker.submit_bgra(src_w, src_h, src_data);
         let vertical = self
             .vertical_config
             .read()
             .map(|cfg| cfg.clone().sanitized())
             .unwrap_or_default();
         let target_norm = self.face_tracker.latest().map(|(fx, fy)| {
-            let (_, crop_h) = crop_dimensions(
-                frame.width,
-                frame.height,
-                self.out_w,
-                self.out_h,
-                vertical.zoom_percent,
-            );
-            // Enquadra o rosto levemente acima do centro (~44% do topo) quando
-            // há zoom vertical, preservando headroom natural acima da cabeça.
-            let headroom = (0.06 * crop_h / frame.height as f32).clamp(0.0, 0.15);
+            let (_, crop_h) =
+                crop_dimensions(src_w, src_h, self.out_w, self.out_h, vertical.zoom_percent);
+            let headroom = (0.06 * crop_h / src_h as f32).clamp(0.0, 0.15);
             (fx, (fy + headroom).clamp(0.0, 1.0))
         });
 
-        let mut out = self.acquire_output();
-        out.resize(out_bytes, 0);
+        let mut reused_shared: Option<SharedFrame> = None;
+        let mut rendered_shared: Option<SharedFrame> = None;
+        let mut rendered_owned: Option<Vec<u8>> = None;
 
         if let Ok(mut state) = self.state.lock() {
             let crop = state.face_camera.step(
-                frame.width,
-                frame.height,
+                src_w,
+                src_h,
                 self.out_w,
                 self.out_h,
                 target_norm,
                 &vertical,
             );
-            crop_scale_bilinear_bgra_with_scratch(
-                frame.width,
-                frame.height,
-                &frame.data,
-                crop,
-                self.out_w,
-                self.out_h,
-                0,
-                self.out_h,
-                &mut out,
-                Some(EMPTY_BG_BGRA),
-                &mut state.x_table,
-            );
+            let key = LastRenderKey {
+                is_camera_main: true,
+                src_gen,
+                src_w,
+                src_h,
+                crop: CropBits::from_crop(crop),
+                split_mode: false,
+                screen_y: 0,
+                screen_h: self.out_h,
+                panel_h: 0,
+                use_split_image: false,
+                image_gen: 0,
+                image_fit: VerticalSplitImageFit::Cover,
+                cam_gen: 0,
+                overlay_rect: None,
+                overlay_radius_bits: 0,
+            };
+            if src_gen != 0
+                && let Some(cached) = state.last_rendered.as_ref()
+                && cached.key == key
+            {
+                reused_shared = Some(
+                    SharedFrame::new(self.out_w, self.out_h, pts, cached.data.clone())
+                        .with_latency(latency)
+                        .with_generation(cached.out_gen),
+                );
+            } else {
+                let mut out = if let Some(prev) = state.last_rendered.take() {
+                    Arc::try_unwrap(prev.data).unwrap_or_else(|_| self.acquire_output())
+                } else {
+                    self.acquire_output()
+                };
+                out.resize(out_bytes, 0);
+                crop_scale_bilinear_bgra_with_scratch(
+                    src_w,
+                    src_h,
+                    src_data,
+                    crop,
+                    self.out_w,
+                    self.out_h,
+                    0,
+                    self.out_h,
+                    &mut out,
+                    Some(EMPTY_BG_BGRA),
+                    &mut state.cam_scratch,
+                );
+                if src_gen != 0 {
+                    let out_gen = Frame::next_generation();
+                    let arc = Arc::new(out);
+                    state.last_rendered = Some(CachedVerticalFrame {
+                        key,
+                        data: arc.clone(),
+                        out_gen,
+                    });
+                    rendered_shared = Some(
+                        SharedFrame::new(self.out_w, self.out_h, pts, arc)
+                            .with_latency(latency)
+                            .with_generation(out_gen),
+                    );
+                } else {
+                    rendered_owned = Some(out);
+                }
+            }
         }
 
-        let pts = frame.pts;
-        let latency = frame.latency;
-        self.recycle_source(frame.data);
+        if let Some(shared) = reused_shared.or(rendered_shared) {
+            return self.forward_shared(shared);
+        }
+        if let Some(out) = rendered_owned {
+            let result = Frame::new(self.out_w, self.out_h, pts, out).with_latency(latency);
+            return self.forward_output(result);
+        }
+        false
+    }
 
-        let result = Frame::new(self.out_w, self.out_h, pts, out).with_latency(latency);
-        self.forward_output(result)
+    fn push_camera_main(&self, frame: Frame) -> bool {
+        let ok = self.process_camera_main_slice(
+            frame.width,
+            frame.height,
+            frame.generation,
+            &frame.data,
+            frame.pts,
+            frame.latency,
+        );
+        self.recycle_source(frame.data);
+        ok
+    }
+
+    fn push_camera_main_shared(&self, frame: SharedFrame) -> bool {
+        self.process_camera_main_slice(
+            frame.width,
+            frame.height,
+            frame.generation,
+            &frame.data,
+            frame.pts,
+            frame.latency,
+        )
     }
 }
 
@@ -1331,6 +1795,10 @@ impl FrameSink for VerticalScreenHandle {
     fn push(&self, frame: Frame) -> bool {
         self.0.push_screen(frame)
     }
+
+    fn push_shared(&self, frame: SharedFrame) -> bool {
+        self.0.push_screen_shared(frame)
+    }
 }
 
 struct VerticalCameraHandle(Arc<VerticalSink>);
@@ -1343,33 +1811,37 @@ impl FrameSink for VerticalCameraHandle {
     fn push(&self, frame: Frame) -> bool {
         self.0.push_camera_main(frame)
     }
+
+    fn push_shared(&self, frame: SharedFrame) -> bool {
+        self.0.push_camera_main_shared(frame)
+    }
 }
 
 /// Capacidade da fila limitada do worker vertical na gravação simultânea.
-const DUAL_VERTICAL_QUEUE_CAPACITY: usize = 2;
+/// Como o frame é compartilhado por `Arc<Vec<u8>>`, um slot extra quase não
+/// consome RAM e absorve melhor oscilações do worker.
+const DUAL_VERTICAL_QUEUE_CAPACITY: usize = 3;
 
 enum DualJob {
-    Screen(Frame),
-    CameraMain(Frame),
+    SharedScreen(SharedFrame),
+    SharedCameraMain(SharedFrame),
+    Shutdown,
 }
 
-/// Sink de gravação simultânea (horizontal + vertical) otimizado.
+/// Sink de gravação simultânea (horizontal + vertical) zero-copy.
 ///
-/// - O ramo **horizontal** recebe o frame original sem cópia extra (`zero-copy`),
-///   reaproveitando o pool de buffers do pipeline horizontal.
-/// - O ramo **vertical** processa em paralelo numa thread dedicada
-///   (`deskrec-vertical-worker`) com fila limitada (`bounded(2)`), recebendo
-///   uma cópia limpa do frame **antes** do `OverlaySink` horizontal desenhar o PiP.
-/// - Quando a fila vertical está cheia (com `drop_frames = true`), pula até a
-///   cópia de memória e contabiliza o descarte apenas no ramo vertical, sem
-///   bloquear a captura nem prejudicar o vídeo horizontal.
+/// - Ambos os ramos recebem o mesmo [`SharedFrame`] (`Arc<Vec<u8>>`), sem
+///   cópias extras de `~8 MiB` por quadro antes do processamento.
+/// - O ramo **vertical** processa em paralelo na thread dedicada
+///   (`deskrec-vertical-worker`) com fila limitada (`bounded(3)`), sem `Mutex`
+///   no caminho crítico.
+/// - Quando a fila vertical está cheia (com `drop_frames = true`), contabiliza
+///   o descarte apenas no ramo vertical sem bloquear o vídeo horizontal.
 pub struct DualSink {
     horizontal_screen: Box<dyn FrameSink>,
     horizontal_camera: Box<dyn FrameSink>,
-    vertical_screen: Arc<dyn FrameSink>,
-    vertical_camera: Arc<dyn FrameSink>,
-    vertical_tx: Mutex<Option<Sender<DualJob>>>,
-    fallback_pool: Mutex<Vec<Vec<u8>>>,
+    vertical_tx: Sender<DualJob>,
+    closing: Arc<AtomicBool>,
     drop_frames: bool,
     vertical_dropped: Arc<AtomicU64>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -1386,8 +1858,10 @@ impl DualSink {
     ) -> Result<Arc<Self>> {
         let vertical_screen: Arc<dyn FrameSink> = Arc::from(vertical_screen);
         let vertical_camera: Arc<dyn FrameSink> = Arc::from(vertical_camera);
-        let worker_screen = vertical_screen.clone();
-        let worker_camera = vertical_camera.clone();
+        let worker_screen = vertical_screen;
+        let worker_camera = vertical_camera;
+        let closing = Arc::new(AtomicBool::new(false));
+        let worker_closing = closing.clone();
 
         let (tx, rx) = bounded::<DualJob>(DUAL_VERTICAL_QUEUE_CAPACITY);
         let worker = thread::Builder::new()
@@ -1395,12 +1869,16 @@ impl DualSink {
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
                     match job {
-                        DualJob::Screen(frame) => {
-                            let _ = worker_screen.push(frame);
+                        DualJob::SharedScreen(frame) => {
+                            let _ = worker_screen.push_shared(frame);
                         }
-                        DualJob::CameraMain(frame) => {
-                            let _ = worker_camera.push(frame);
+                        DualJob::SharedCameraMain(frame) => {
+                            let _ = worker_camera.push_shared(frame);
                         }
+                        DualJob::Shutdown => break,
+                    }
+                    if worker_closing.load(Ordering::Acquire) && rx.is_empty() {
+                        break;
                     }
                 }
             })
@@ -1409,10 +1887,8 @@ impl DualSink {
         Ok(Arc::new(Self {
             horizontal_screen,
             horizontal_camera,
-            vertical_screen,
-            vertical_camera,
-            vertical_tx: Mutex::new(Some(tx)),
-            fallback_pool: Mutex::new(Vec::new()),
+            vertical_tx: tx,
+            closing,
             drop_frames,
             vertical_dropped: Arc::new(AtomicU64::new(0)),
             worker: Mutex::new(Some(worker)),
@@ -1439,96 +1915,58 @@ impl DualSink {
         self.vertical_dropped.load(Ordering::Relaxed)
     }
 
-    fn acquire_vertical_buf(&self, sink: &Arc<dyn FrameSink>) -> Vec<u8> {
-        if let Ok(mut pool) = self.fallback_pool.lock()
-            && let Some(buf) = pool.pop()
-        {
-            return buf;
-        }
-        sink.acquire()
-    }
-
-    fn recycle_fallback(&self, buf: Vec<u8>) {
-        if let Ok(mut pool) = self.fallback_pool.lock()
-            && pool.len() < 2
-        {
-            pool.push(buf);
-        }
-    }
-
-    fn dispatch_vertical(&self, frame: &Frame, is_camera_main: bool) {
+    fn dispatch_vertical_shared(&self, frame: SharedFrame, is_camera_main: bool) {
         let needed = Frame::frame_bytes(frame.width, frame.height);
         if frame.width == 0 || frame.height == 0 || frame.data.len() < needed {
             return;
         }
-
-        let tx = {
-            let Ok(guard) = self.vertical_tx.lock() else {
-                return;
-            };
-            let Some(tx) = guard.as_ref() else {
-                return;
-            };
-            // Caminho rápido sob pressão: evita copiar ~8 MiB se a fila vertical já está cheia.
-            if self.drop_frames && tx.is_full() {
-                self.vertical_dropped.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            tx.clone()
-        };
-
-        let target_sink = if is_camera_main {
-            &self.vertical_camera
-        } else {
-            &self.vertical_screen
-        };
-        let mut copy = self.acquire_vertical_buf(target_sink);
-        copy.resize(needed, 0);
-        copy[..needed].copy_from_slice(&frame.data[..needed]);
-
-        let vertical_frame =
-            Frame::new(frame.width, frame.height, frame.pts, copy).with_latency(frame.latency);
         let job = if is_camera_main {
-            DualJob::CameraMain(vertical_frame)
+            DualJob::SharedCameraMain(frame)
         } else {
-            DualJob::Screen(vertical_frame)
+            DualJob::SharedScreen(frame)
         };
 
         if self.drop_frames {
-            match tx.try_send(job) {
+            match self.vertical_tx.try_send(job) {
                 Ok(()) => {}
-                Err(TrySendError::Full(rejected)) | Err(TrySendError::Disconnected(rejected)) => {
-                    let data = match rejected {
-                        DualJob::Screen(f) | DualJob::CameraMain(f) => f.data,
-                    };
-                    self.recycle_fallback(data);
+                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
                     self.vertical_dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }
-        } else if let Err(err) = tx.send(job) {
-            let data = match err.0 {
-                DualJob::Screen(f) | DualJob::CameraMain(f) => f.data,
-            };
-            self.recycle_fallback(data);
+        } else {
+            let _ = self.vertical_tx.send(job);
         }
     }
 
+    fn push_screen_shared(&self, frame: SharedFrame) -> bool {
+        self.dispatch_vertical_shared(frame.clone(), false);
+        self.horizontal_screen.push_shared(frame)
+    }
+
+    fn push_camera_main_shared(&self, frame: SharedFrame) -> bool {
+        self.dispatch_vertical_shared(frame.clone(), true);
+        self.horizontal_camera.push_shared(frame)
+    }
+
     fn push_screen(&self, frame: Frame) -> bool {
-        self.dispatch_vertical(&frame, false);
-        self.horizontal_screen.push(frame)
+        let shared = SharedFrame::new(frame.width, frame.height, frame.pts, Arc::new(frame.data))
+            .with_latency(frame.latency)
+            .with_generation(frame.generation);
+        self.push_screen_shared(shared)
     }
 
     fn push_camera_main(&self, frame: Frame) -> bool {
-        self.dispatch_vertical(&frame, true);
-        self.horizontal_camera.push(frame)
+        let shared = SharedFrame::new(frame.width, frame.height, frame.pts, Arc::new(frame.data))
+            .with_latency(frame.latency)
+            .with_generation(frame.generation);
+        self.push_camera_main_shared(shared)
     }
 }
 
 impl Drop for DualSink {
     fn drop(&mut self) {
-        if let Ok(mut tx) = self.vertical_tx.lock() {
-            *tx = None;
-        }
+        self.closing.store(true, Ordering::Release);
+        let _ = self.vertical_tx.try_send(DualJob::Shutdown);
         if let Ok(mut worker) = self.worker.lock()
             && let Some(join) = worker.take()
         {
@@ -1547,6 +1985,10 @@ impl FrameSink for DualScreenHandle {
     fn push(&self, frame: Frame) -> bool {
         self.0.push_screen(frame)
     }
+
+    fn push_shared(&self, frame: SharedFrame) -> bool {
+        self.0.push_screen_shared(frame)
+    }
 }
 
 struct DualCameraHandle(Arc<DualSink>);
@@ -1558,6 +2000,10 @@ impl FrameSink for DualCameraHandle {
 
     fn push(&self, frame: Frame) -> bool {
         self.0.push_camera_main(frame)
+    }
+
+    fn push_shared(&self, frame: SharedFrame) -> bool {
+        self.0.push_camera_main_shared(frame)
     }
 }
 
@@ -2315,15 +2761,15 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("worker não entrou no 1º frame");
 
-        // Envia mais 5 quadros enquanto o worker está bloqueado no 1º:
-        // 2 entram na fila bounded(2) e os outros 3 são descartados só no vertical.
-        for _ in 0..5 {
+        // Envia mais 6 quadros enquanto o worker está bloqueado no 1º:
+        // 3 entram na fila bounded(3) e os outros 3 são descartados só no vertical.
+        for _ in 0..6 {
             assert!(screen.push(make_blue()));
         }
 
         assert_eq!(
             h_screen.frames.lock().expect("h").len(),
-            6,
+            7,
             "ramo horizontal nunca deve perder frames nem bloquear por causa do vertical"
         );
         assert_eq!(
@@ -2332,10 +2778,10 @@ mod tests {
             "os 3 quadros excedentes devem ser descartados na entrada do worker vertical"
         );
 
-        // Libera o worker vertical e aguarda drenar os 3 quadros em voo antes
+        // Libera o worker vertical e aguarda drenar os 4 quadros em voo antes
         // de enviar o quadro da câmera principal.
         let _ = release_tx.send(());
-        for _ in 0..3 {
+        for _ in 0..4 {
             done_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("worker vertical não drenou os frames enfileirados");
@@ -2353,7 +2799,7 @@ mod tests {
         drop(dual);
 
         let v_frames = v_screen.frames.lock().expect("v");
-        assert_eq!(v_frames.len(), 3);
+        assert_eq!(v_frames.len(), 4);
         for buf in v_frames.iter() {
             assert_eq!(
                 &buf[0..4],
@@ -2366,5 +2812,31 @@ mod tests {
         assert_eq!(v_cam_frames.len(), 1);
         assert_eq!(&v_cam_frames[0].data[0..4], &[10, 20, 240, 255]);
         assert_eq!(h_cam.frames.lock().expect("h_cam").len(), 1);
+    }
+
+    #[test]
+    fn blend_vertical_opaque_avx2_matches_scalar_bit_exact() {
+        let len = 19usize; // 16 via AVX2 + 3 no tail escalar
+        let row0: Vec<[u8; 4]> = (0..len)
+            .map(|i| [(i * 13) as u8, (i * 29) as u8, (i * 53) as u8, 255])
+            .collect();
+        let row1: Vec<[u8; 4]> = (0..len)
+            .map(|i| {
+                [
+                    ((i + 7) * 19) as u8,
+                    ((i + 3) * 41) as u8,
+                    ((i + 5) * 61) as u8,
+                    255,
+                ]
+            })
+            .collect();
+
+        for wy in [0u32, 1, 64, 128, 200, 255, 256] {
+            let mut scalar = vec![[0u8; 4]; len];
+            let mut fast = vec![[0u8; 4]; len];
+            blend_vertical_opaque_scalar(&row0, &row1, wy, &mut scalar);
+            blend_vertical_opaque_row(&row0, &row1, wy, &mut fast);
+            assert_eq!(fast, scalar, "divergência para wy={wy}");
+        }
     }
 }

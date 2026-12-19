@@ -31,18 +31,20 @@ use anyhow::{Context, Result, bail};
 use deskrec::audio::{self, AudioDevice, AudioRequest, AudioRole, AudioSession, AudioSource};
 use deskrec::camera::{self, CameraInfo, CameraSession};
 use deskrec::capture::{
-    self, CaptureTarget, DisplayInfo, Frame, FrameSink, ScreenCapturer, SwitchSink,
-    WindowCaptureStatus, WindowInfo,
+    self, CaptureTarget, DisplayInfo, Frame, FrameSink, GpuBranchOutput, GpuRecordingPlan,
+    GpuVerticalBranch, ScreenCapturer, SharedFrame, SwitchSink, WindowCaptureStatus, WindowInfo,
 };
 use deskrec::config;
 use deskrec::encoder::{self, Container, PixelFormat, VideoCodec};
+use deskrec::face_tracker::{AsyncFaceTracker, SharedMaskFaceTracker};
 use deskrec::hotkeys::{self, CaptureOutcome, HotkeyFailure, HotkeyManager, Shortcut};
 use deskrec::overlay::{CameraSlot, CameraTap, OverlaySink};
 use deskrec::pipeline::{
-    self, PipelineStats, RecordingClock, RecordingConfig, RecordingHandle, RecordingSummary,
+    self, PipelineSink, PipelineStats, RecordingClock, RecordingConfig, RecordingHandle,
+    RecordingSummary,
 };
 use deskrec::preview::{PreviewBuffer, PreviewTap};
-use deskrec::segmentation::{self, MatteSink, MatteStats, SegmentationConfig};
+use deskrec::segmentation::{self, MatteSink, MatteStats, SegmentationConfig, SharedPersonMask};
 use deskrec::settings::{
     AppSettings, BackgroundRemoval, BackgroundRemovalMode, CameraCorner, CameraOverlay,
     CaptureSource, DesktopIconViewMode, RecordingLayout, RecordingOrientation, SegmentationQuality,
@@ -50,7 +52,7 @@ use deskrec::settings::{
 };
 use deskrec::shell::{self, DesktopIcons};
 use deskrec::vertical::{
-    self, DualSink, SplitImageSlot, StaticImage, SystemCursorLocator, VerticalSink,
+    self, CursorLocator, DualSink, SplitImageSlot, StaticImage, SystemCursorLocator, VerticalSink,
 };
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, PhysicalPosition, RenderingState,
@@ -661,8 +663,16 @@ pub fn run() -> Result<()> {
             let initial_overlay_cfg = overlay_config(&ui);
             let shared_overlay = Arc::new(RwLock::new(initial_overlay_cfg.clone()));
             let initial_bg_removal = background_removal_config(&ui);
+            let shared_person_mask = SharedPersonMask::new();
 
-            let (recording_session, recording_clock, session_stats, live_sink, audio_video_path) =
+            let (
+                recording_session,
+                recording_clock,
+                session_stats,
+                live_sink,
+                audio_video_path,
+                gpu_plan,
+            ) =
                 match orientation {
                     RecordingOrientation::Horizontal => {
                         let out_width = target.width();
@@ -691,6 +701,7 @@ pub fn run() -> Result<()> {
                         };
                         let clock = handle.clock();
                         let session_stats = SessionStats::Single(handle.stats());
+                        let h_pipeline_sink = handle.sink();
                         let preview_tap: Box<dyn FrameSink> = Box::new(PreviewTap::with_enabled(
                             Some(Box::new(handle.sink())),
                             buffer.clone(),
@@ -706,12 +717,26 @@ pub fn run() -> Result<()> {
                             out_width,
                             out_height,
                         ));
+                        let gpu_plan = Some(GpuPlanFactory {
+                            horizontal: Some((
+                                out_width,
+                                out_height,
+                                h_pipeline_sink,
+                                preview_enabled.clone(),
+                            )),
+                            vertical: None,
+                            camera_slot: slot.clone(),
+                            overlay_config: shared_overlay.clone(),
+                            preview_buffer: buffer.clone(),
+                            preview_interval: PREVIEW_TICK,
+                        });
                         (
                             RecordingSession::Single(handle),
                             clock,
                             session_stats,
                             live_sink,
                             path,
+                            gpu_plan,
                         )
                     }
                     RecordingOrientation::Vertical => {
@@ -739,6 +764,7 @@ pub fn run() -> Result<()> {
                         };
                         let clock = handle.clock();
                         let session_stats = SessionStats::Single(handle.stats());
+                        let v_pipeline_sink = handle.sink();
                         let preview_tap: Box<dyn FrameSink> = Box::new(PreviewTap::with_enabled(
                             Some(Box::new(handle.sink())),
                             buffer.clone(),
@@ -755,26 +781,49 @@ pub fn run() -> Result<()> {
                         } else {
                             SplitImageSlot::new()
                         };
-                        let vsink = VerticalSink::with_split_image(
+                        let v_cfg_shared = Arc::new(RwLock::new(vertical_cfg.clone()));
+                        let face_tracker = SharedMaskFaceTracker::new(
+                            shared_person_mask.clone(),
+                            AsyncFaceTracker::new(),
+                        );
+                        let vsink = VerticalSink::with_split_image_and_face_tracker(
                             Some(preview_tap),
                             vertical::VERTICAL_WIDTH,
                             vertical::VERTICAL_HEIGHT,
                             slot.clone(),
-                            recording_split_slot,
+                            recording_split_slot.clone(),
                             shared_overlay.clone(),
-                            Arc::new(RwLock::new(vertical_cfg.clone())),
-                            locator,
+                            v_cfg_shared.clone(),
+                            locator.clone(),
+                            face_tracker,
                         );
                         let live_sink = RecordingSink::Vertical {
                             sink: vsink,
                             tracked_target,
                         };
+                        let gpu_plan = Some(GpuPlanFactory {
+                            horizontal: None,
+                            vertical: Some((
+                                vertical::VERTICAL_WIDTH,
+                                vertical::VERTICAL_HEIGHT,
+                                v_pipeline_sink,
+                                preview_enabled.clone(),
+                                v_cfg_shared,
+                                recording_split_slot,
+                                locator,
+                            )),
+                            camera_slot: slot.clone(),
+                            overlay_config: shared_overlay.clone(),
+                            preview_buffer: buffer.clone(),
+                            preview_interval: PREVIEW_TICK,
+                        });
                         (
                             RecordingSession::Single(handle),
                             clock,
                             session_stats,
                             live_sink,
                             path,
+                            gpu_plan,
                         )
                     }
                     RecordingOrientation::Both => {
@@ -783,8 +832,10 @@ pub fn run() -> Result<()> {
                         let dual_paths = config::unique_dual_output_paths(&dir, container);
                         let shared_clock = RecordingClock::new();
 
-                        // No modo simultâneo dividimos o orçamento de fila (~64 MiB cada)
-                        // e usamos preset rápido quando cair em software, mantendo RAM e CPU sob controle.
+                        // No modo simultâneo dividimos o orçamento de fila (~64 MiB cada),
+                        // preservamos o preset `superfast` em software (sem degradar para
+                        // `ultrafast`) e limitamos `-threads` para evitar thrashing de CPU.
+                        let sw_threads = dual_software_threads();
                         let mut h_recording = RecordingConfig::new(
                             &dual_paths.horizontal,
                             h_width,
@@ -795,7 +846,8 @@ pub fn run() -> Result<()> {
                         h_recording.codec = codec;
                         h_recording.container = container;
                         h_recording.drop_frames = drop_frames;
-                        h_recording.fast_preset = true;
+                        h_recording.fast_preset = false;
+                        h_recording.max_threads = Some(sw_threads);
                         h_recording.queue_capacity = (h_recording.queue_capacity / 2).max(3);
 
                         let mut v_recording = RecordingConfig::new(
@@ -808,7 +860,8 @@ pub fn run() -> Result<()> {
                         v_recording.codec = codec;
                         v_recording.container = container;
                         v_recording.drop_frames = drop_frames;
-                        v_recording.fast_preset = true;
+                        v_recording.fast_preset = false;
+                        v_recording.max_threads = Some(sw_threads);
                         v_recording.queue_capacity = (v_recording.queue_capacity / 2).max(3);
 
                         let h_handle =
@@ -843,11 +896,15 @@ pub fn run() -> Result<()> {
                         preview_vertical_enabled
                             .store(show_preview && show_dual_vertical, Ordering::Relaxed);
 
-                        let h_preview_tap: Box<dyn FrameSink> = Box::new(PreviewTap::with_enabled(
-                            Some(Box::new(h_handle.sink())),
-                            buffer.clone(),
-                            preview_horizontal_enabled.clone(),
-                        ));
+                        let h_pipeline_sink = h_handle.sink();
+                        let v_pipeline_sink = v_handle.sink();
+                        let h_preview_tap: Box<dyn FrameSink> =
+                            Box::new(PreviewTap::with_enabled_and_interval(
+                                Some(Box::new(h_handle.sink())),
+                                buffer.clone(),
+                                preview_horizontal_enabled.clone(),
+                                deskrec::preview::DUAL_MIN_INTERVAL,
+                            ));
                         let h_overlay: Box<dyn FrameSink> = Box::new(OverlaySink::shared(
                             Some(h_preview_tap),
                             slot.clone(),
@@ -855,11 +912,13 @@ pub fn run() -> Result<()> {
                         ));
                         let h_switch = SwitchSink::new(h_overlay, h_width, h_height);
 
-                        let v_preview_tap: Box<dyn FrameSink> = Box::new(PreviewTap::with_enabled(
-                            Some(Box::new(v_handle.sink())),
-                            buffer.clone(),
-                            preview_vertical_enabled.clone(),
-                        ));
+                        let v_preview_tap: Box<dyn FrameSink> =
+                            Box::new(PreviewTap::with_enabled_and_interval(
+                                Some(Box::new(v_handle.sink())),
+                                buffer.clone(),
+                                preview_vertical_enabled.clone(),
+                                deskrec::preview::DUAL_MIN_INTERVAL,
+                            ));
                         let initial_target = match &target {
                             RecordingTarget::Screen { target, .. } => Some(*target),
                             RecordingTarget::Camera { .. } => None,
@@ -871,15 +930,21 @@ pub fn run() -> Result<()> {
                         } else {
                             SplitImageSlot::new()
                         };
-                        let vsink = VerticalSink::with_split_image(
+                        let v_cfg_shared = Arc::new(RwLock::new(vertical_cfg.clone()));
+                        let face_tracker = SharedMaskFaceTracker::new(
+                            shared_person_mask.clone(),
+                            AsyncFaceTracker::new(),
+                        );
+                        let vsink = VerticalSink::with_split_image_and_face_tracker(
                             Some(v_preview_tap),
                             vertical::VERTICAL_WIDTH,
                             vertical::VERTICAL_HEIGHT,
                             slot.clone(),
-                            recording_split_slot,
+                            recording_split_slot.clone(),
                             shared_overlay.clone(),
-                            Arc::new(RwLock::new(vertical_cfg.clone())),
-                            locator,
+                            v_cfg_shared.clone(),
+                            locator.clone(),
+                            face_tracker,
                         );
 
                         let dual_sink = match DualSink::new(
@@ -912,6 +977,27 @@ pub fn run() -> Result<()> {
                             vertical: vsink,
                             tracked_target,
                         };
+                        let gpu_plan = Some(GpuPlanFactory {
+                            horizontal: Some((
+                                h_width,
+                                h_height,
+                                h_pipeline_sink,
+                                preview_horizontal_enabled.clone(),
+                            )),
+                            vertical: Some((
+                                vertical::VERTICAL_WIDTH,
+                                vertical::VERTICAL_HEIGHT,
+                                v_pipeline_sink,
+                                preview_vertical_enabled.clone(),
+                                v_cfg_shared,
+                                recording_split_slot,
+                                locator,
+                            )),
+                            camera_slot: slot.clone(),
+                            overlay_config: shared_overlay.clone(),
+                            preview_buffer: buffer.clone(),
+                            preview_interval: deskrec::preview::DUAL_MIN_INTERVAL,
+                        });
                         (
                             RecordingSession::Dual {
                                 horizontal: h_handle,
@@ -921,6 +1007,7 @@ pub fn run() -> Result<()> {
                             session_stats,
                             live_sink,
                             dual_paths.base,
+                            gpu_plan,
                         )
                     }
                 };
@@ -1025,9 +1112,11 @@ pub fn run() -> Result<()> {
                 bg_preview_buffer.clone(),
                 bg_preview_enabled.clone(),
                 bg_matte_stats.clone(),
+                shared_person_mask,
             );
             let live_recording = LiveRecording {
                 sink: live_sink,
+                gpu_plan,
                 target: target.clone(),
                 orientation,
                 fps,
@@ -3412,6 +3501,13 @@ fn spawn_face_model_warmup() {
     }
 }
 
+fn dual_software_threads() -> u32 {
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    (logical / 2).clamp(2, 8) as u32
+}
+
 fn pip_max_size_for_overlay(
     overlay: &CameraOverlay,
     vertical: &VerticalSettings,
@@ -4074,6 +4170,16 @@ impl FrameSink for RelaySink {
             None => true,
         }
     }
+
+    fn push_shared(&self, frame: SharedFrame) -> bool {
+        let Ok(guard) = self.target.read() else {
+            return false;
+        };
+        match guard.as_ref() {
+            Some(target) => target.push_shared(frame),
+            None => true,
+        }
+    }
 }
 
 struct CameraHandover {
@@ -4212,6 +4318,7 @@ struct SharedCamera {
     bg_preview_buffer: Arc<PreviewBuffer>,
     bg_preview_enabled: Arc<AtomicBool>,
     bg_matte_stats: Arc<Mutex<MatteStats>>,
+    shared_person_mask: SharedPersonMask,
     session: Option<CameraSession>,
     relay: Option<RelaySink>,
     name: Option<String>,
@@ -4228,6 +4335,7 @@ impl SharedCamera {
         bg_preview_buffer: Arc<PreviewBuffer>,
         bg_preview_enabled: Arc<AtomicBool>,
         bg_matte_stats: Arc<Mutex<MatteStats>>,
+        shared_person_mask: SharedPersonMask,
     ) -> Self {
         Self {
             slot,
@@ -4242,6 +4350,7 @@ impl SharedCamera {
             bg_preview_buffer,
             bg_preview_enabled,
             bg_matte_stats,
+            shared_person_mask,
             session: None,
             relay: None,
             name: None,
@@ -4257,13 +4366,14 @@ impl SharedCamera {
             self.main_sink.camera_main_handle(),
             self.forward_to_main.clone(),
         );
-        let matte = MatteSink::spawn(
+        let matte = MatteSink::spawn_with_shared_mask(
             Box::new(tap),
             cam_fps,
             self.segmentation_config.clone(),
             self.bg_preview_buffer.clone(),
             self.bg_preview_enabled.clone(),
             self.bg_matte_stats.clone(),
+            self.shared_person_mask.clone(),
         );
         drop(handover.relay.swap(Some(Box::new(matte))));
         self.session = Some(handover.session);
@@ -4307,13 +4417,14 @@ impl SharedCamera {
             self.main_sink.camera_main_handle(),
             self.forward_to_main.clone(),
         );
-        let matte = MatteSink::spawn(
+        let matte = MatteSink::spawn_with_shared_mask(
             Box::new(tap),
             cam_fps,
             self.segmentation_config.clone(),
             self.bg_preview_buffer.clone(),
             self.bg_preview_enabled.clone(),
             self.bg_matte_stats.clone(),
+            self.shared_person_mask.clone(),
         );
         let session = camera::start(camera, cam_fps, Box::new(matte))?;
         self.session = Some(session);
@@ -4376,8 +4487,66 @@ impl SharedCamera {
 /// O `SwitchSink` é o elo estável entre a captura e o pipeline: trocar de fonte
 /// reconstrói só a captura (e mantém a webcam compartilhada), então o arquivo
 /// continua o mesmo.
+type GpuVerticalFactoryFields = (
+    u32,
+    u32,
+    PipelineSink,
+    Arc<AtomicBool>,
+    Arc<RwLock<VerticalSettings>>,
+    Arc<SplitImageSlot>,
+    Arc<dyn CursorLocator>,
+);
+
+struct GpuPlanFactory {
+    horizontal: Option<(u32, u32, PipelineSink, Arc<AtomicBool>)>,
+    vertical: Option<GpuVerticalFactoryFields>,
+    camera_slot: Arc<CameraSlot>,
+    overlay_config: Arc<RwLock<CameraOverlay>>,
+    preview_buffer: Arc<PreviewBuffer>,
+    preview_interval: Duration,
+}
+
+impl GpuPlanFactory {
+    fn build(&self) -> GpuRecordingPlan {
+        let horizontal = self
+            .horizontal
+            .as_ref()
+            .map(|(w, h, sink, en)| GpuBranchOutput {
+                width: *w,
+                height: *h,
+                sink: Box::new(sink.clone()),
+                preview_enabled: en.clone(),
+            });
+        let vertical = self
+            .vertical
+            .as_ref()
+            .map(
+                |(w, h, sink, en, v_cfg, split_slot, cursor)| GpuVerticalBranch {
+                    output: GpuBranchOutput {
+                        width: *w,
+                        height: *h,
+                        sink: Box::new(sink.clone()),
+                        preview_enabled: en.clone(),
+                    },
+                    vertical_config: v_cfg.clone(),
+                    split_image_slot: split_slot.clone(),
+                    cursor: cursor.clone(),
+                },
+            );
+        GpuRecordingPlan {
+            horizontal,
+            vertical,
+            camera_slot: self.camera_slot.clone(),
+            overlay_config: self.overlay_config.clone(),
+            preview_buffer: self.preview_buffer.clone(),
+            preview_interval: self.preview_interval,
+        }
+    }
+}
+
 struct LiveRecording {
     sink: RecordingSink,
+    gpu_plan: Option<GpuPlanFactory>,
     target: RecordingTarget,
     orientation: RecordingOrientation,
     /// Cadência da captura; o fps do arquivo é o do início.
@@ -4535,6 +4704,7 @@ fn capture_loop(
                 &capturer,
                 recording.fps,
                 recording.sink.screen_handle(),
+                recording.gpu_plan.as_ref().map(GpuPlanFactory::build),
             ) {
                 recording.stop(&capturer);
                 let _ = events.send(CaptureEvent::StartFailed(format!("{err:#}")));
@@ -4713,6 +4883,7 @@ fn switch_capture(
                         capturer,
                         recording.fps,
                         recording.sink.screen_handle(),
+                        recording.gpu_plan.as_ref().map(GpuPlanFactory::build),
                     ) {
                         Ok(()) => {
                             recording.target = next;
@@ -4733,6 +4904,7 @@ fn switch_capture(
                         capturer,
                         recording.fps,
                         recording.sink.screen_handle(),
+                        recording.gpu_plan.as_ref().map(GpuPlanFactory::build),
                     ) {
                         notes.push(format!(" · fonte não trocada: {err:#}"));
                         recording.target = previous;
@@ -4742,6 +4914,7 @@ fn switch_capture(
                             capturer,
                             recording.fps,
                             recording.sink.screen_handle(),
+                            recording.gpu_plan.as_ref().map(GpuPlanFactory::build),
                         ) {
                             log::warn!("falha ao retomar a fonte anterior: {back:#}");
                             notes.push(format!(" · fonte anterior indisponível: {back:#}"));
@@ -4905,6 +5078,7 @@ fn start_screen_capture(
     capturer: &Arc<Mutex<Option<Box<dyn ScreenCapturer>>>>,
     fps: u32,
     sink: Box<dyn FrameSink>,
+    gpu_plan: Option<GpuRecordingPlan>,
 ) -> Result<()> {
     let RecordingTarget::Screen { target, .. } = target else {
         bail!("alvo de tela inválido");
@@ -4913,6 +5087,15 @@ fn start_screen_capture(
         .lock()
         .map_err(|_| anyhow::anyhow!("estado do capturador indisponível"))?;
     let capturer = guard.as_mut().context("backend de captura indisponível")?;
+    if let Some(plan) = gpu_plan {
+        match capturer.start_gpu_direct(*target, fps, plan) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(err) => {
+                log::warn!("falha ao iniciar caminho GPU D3D11, voltando para CPU: {err:#}");
+            }
+        }
+    }
     capturer.start(*target, fps, sink)
 }
 
@@ -4965,6 +5148,14 @@ impl FrameSink for PreviewRouteSink {
             self.vertical.push(frame)
         } else {
             self.horizontal.push(frame)
+        }
+    }
+
+    fn push_shared(&self, frame: SharedFrame) -> bool {
+        if self.vertical_enabled.load(Ordering::Acquire) {
+            self.vertical.push_shared(frame)
+        } else {
+            self.horizontal.push_shared(frame)
         }
     }
 }
@@ -5098,6 +5289,7 @@ struct PreviewRunner {
     bg_preview_buffer: Arc<PreviewBuffer>,
     bg_preview_enabled: Arc<AtomicBool>,
     bg_matte_stats: Arc<Mutex<MatteStats>>,
+    shared_person_mask: SharedPersonMask,
     segmentation_config: Arc<RwLock<SegmentationConfig>>,
     screen_capturer: Option<Box<dyn ScreenCapturer>>,
     screen_target: Option<CaptureTarget>,
@@ -5128,9 +5320,12 @@ impl PreviewRunner {
         let vertical_config = Arc::new(RwLock::new(VerticalSettings::default()));
         let vertical_target = Arc::new(RwLock::new(None));
         let locator = SystemCursorLocator::new(vertical_target.clone());
+        let shared_person_mask = SharedPersonMask::new();
+        let face_tracker =
+            SharedMaskFaceTracker::new(shared_person_mask.clone(), AsyncFaceTracker::new());
         // No preview renderizamos direto na resolução máxima exibida (270×480),
         // mantendo 1:1 de nitidez com 16× menos CPU do que escalar 1080×1920 à toa.
-        let vertical_sink = VerticalSink::with_split_image(
+        let vertical_sink = VerticalSink::with_split_image_and_face_tracker(
             Some(Box::new(PreviewTap::new(None, buffer.clone()))),
             deskrec::preview::MAX_HEIGHT,
             deskrec::preview::MAX_WIDTH,
@@ -5139,12 +5334,14 @@ impl PreviewRunner {
             overlay_config.clone(),
             vertical_config.clone(),
             locator,
+            face_tracker,
         );
         Self {
             buffer,
             bg_preview_buffer,
             bg_preview_enabled,
             bg_matte_stats,
+            shared_person_mask,
             segmentation_config: Arc::new(RwLock::new(SegmentationConfig::default())),
             screen_capturer: None,
             screen_target: None,
@@ -5444,13 +5641,14 @@ impl PreviewRunner {
                         camera_main_sink,
                         self.forward_camera.clone(),
                     );
-                    let matte = MatteSink::spawn(
+                    let matte = MatteSink::spawn_with_shared_mask(
                         Box::new(tap),
                         fps,
                         self.segmentation_config.clone(),
                         self.bg_preview_buffer.clone(),
                         self.bg_preview_enabled.clone(),
                         self.bg_matte_stats.clone(),
+                        self.shared_person_mask.clone(),
                     );
                     let relay = RelaySink::new(Box::new(matte));
                     match camera::start(camera, fps, Box::new(relay.clone())) {
@@ -5550,13 +5748,14 @@ impl PreviewRunner {
                         camera_main_sink,
                         self.forward_camera.clone(),
                     );
-                    let matte = MatteSink::spawn(
+                    let matte = MatteSink::spawn_with_shared_mask(
                         Box::new(tap),
                         fps,
                         self.segmentation_config.clone(),
                         self.bg_preview_buffer.clone(),
                         self.bg_preview_enabled.clone(),
                         self.bg_matte_stats.clone(),
+                        self.shared_person_mask.clone(),
                     );
                     let relay = RelaySink::new(Box::new(matte));
                     match camera::start(&camera, fps, Box::new(relay.clone())) {

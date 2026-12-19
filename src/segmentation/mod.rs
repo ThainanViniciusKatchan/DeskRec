@@ -309,6 +309,91 @@ impl InferJob {
     }
 }
 
+#[derive(Debug, Default)]
+struct SharedPersonMaskInner {
+    version: u64,
+    mw: usize,
+    mh: usize,
+    src_w: u32,
+    src_h: u32,
+    updated_at: Option<Instant>,
+    mask: Vec<f32>,
+}
+
+/// Última máscara de pessoa (`0.0..=1.0`) produzida pelo [`MatteSink`],
+/// reaproveitada pelo rastreador facial para evitar executar uma 2ª rede ONNX.
+#[derive(Clone, Default)]
+pub struct SharedPersonMask {
+    inner: Arc<Mutex<SharedPersonMaskInner>>,
+    active: Arc<AtomicBool>,
+}
+
+impl SharedPersonMask {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_active(&self, active: bool) {
+        self.active.store(active, Ordering::Release);
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub fn publish(&self, mw: usize, mh: usize, src_w: u32, src_h: u32, src_mask: &[f32]) {
+        let len = mw * mh;
+        if mw < 8 || mh < 8 || src_mask.len() < len {
+            return;
+        }
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.mask.resize(len, 0.0);
+            guard.mask.copy_from_slice(&src_mask[..len]);
+            guard.mw = mw;
+            guard.mh = mh;
+            guard.src_w = src_w;
+            guard.src_h = src_h;
+            guard.updated_at = Some(Instant::now());
+            guard.version = guard.version.wrapping_add(1).max(1);
+        }
+    }
+
+    pub fn is_fresh(&self, max_age: Duration) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|guard| guard.updated_at)
+            .is_some_and(|at| at.elapsed() <= max_age)
+    }
+
+    /// Copia a máscara para `out` somente se houver uma versão mais nova que `last_version`.
+    pub fn copy_if_newer(
+        &self,
+        last_version: u64,
+        out: &mut Vec<f32>,
+    ) -> Option<(u64, usize, usize, u32, u32)> {
+        let guard = self.inner.lock().ok()?;
+        guard.updated_at?;
+        if guard.version == 0 || guard.version == last_version || guard.mask.is_empty() {
+            return None;
+        }
+        out.resize(guard.mask.len(), 0.0);
+        out.copy_from_slice(&guard.mask);
+        Some((guard.version, guard.mw, guard.mh, guard.src_w, guard.src_h))
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.updated_at = None;
+            guard.mw = 0;
+            guard.mh = 0;
+            guard.src_w = 0;
+            guard.src_h = 0;
+            guard.mask.clear();
+        }
+    }
+}
+
 #[derive(Default)]
 struct InferSlot {
     pending: Option<InferJob>,
@@ -350,6 +435,26 @@ impl MatteSink {
         bg_preview_enabled: Arc<AtomicBool>,
         stats_out: Arc<Mutex<MatteStats>>,
     ) -> Self {
+        Self::spawn_with_shared_mask(
+            inner,
+            fps,
+            config,
+            bg_preview_buffer,
+            bg_preview_enabled,
+            stats_out,
+            SharedPersonMask::new(),
+        )
+    }
+
+    pub fn spawn_with_shared_mask(
+        inner: Box<dyn FrameSink>,
+        fps: u32,
+        config: Arc<RwLock<SegmentationConfig>>,
+        bg_preview_buffer: Arc<PreviewBuffer>,
+        bg_preview_enabled: Arc<AtomicBool>,
+        stats_out: Arc<Mutex<MatteStats>>,
+        shared_mask: SharedPersonMask,
+    ) -> Self {
         let inner = Arc::new(inner);
         let slot = Arc::new((Mutex::new(MatteSlot::default()), Condvar::new()));
         let infer_slot = Arc::new((Mutex::new(InferSlot::default()), Condvar::new()));
@@ -359,11 +464,18 @@ impl MatteSink {
         let infer_handle = {
             let infer_slot = infer_slot.clone();
             let mask_slot = mask_slot.clone();
+            let infer_shared_mask = shared_mask.clone();
             let initial_quality = config.read().map(|guard| guard.quality).unwrap_or_default();
             thread::Builder::new()
                 .name("deskrec-bgmatte-infer".into())
                 .spawn(move || {
-                    run_inference_worker(fps, initial_quality, infer_slot, mask_slot);
+                    run_inference_worker(
+                        fps,
+                        initial_quality,
+                        infer_slot,
+                        mask_slot,
+                        infer_shared_mask,
+                    );
                 })
         };
 
@@ -385,6 +497,7 @@ impl MatteSink {
             let worker_preview = bg_preview_buffer;
             let worker_preview_enabled = bg_preview_enabled;
             let worker_stats = stats_out;
+            let worker_shared_mask = shared_mask;
             thread::Builder::new()
                 .name("deskrec-bgmatte".into())
                 .spawn(move || {
@@ -398,6 +511,7 @@ impl MatteSink {
                         worker_preview,
                         worker_preview_enabled,
                         worker_stats,
+                        worker_shared_mask,
                     );
                 })
                 .ok()
@@ -435,6 +549,7 @@ fn run_inference_worker(
     initial_quality: SegmentationQuality,
     infer_slot: Arc<(Mutex<InferSlot>, Condvar)>,
     mask_slot: Arc<(Mutex<MaskSlot>, Condvar)>,
+    shared_mask: SharedPersonMask,
 ) {
     let fps = fps.max(1);
     let mut quality = initial_quality;
@@ -457,6 +572,8 @@ fn run_inference_worker(
                     break job;
                 }
                 if guard.closed {
+                    shared_mask.set_active(false);
+                    shared_mask.clear();
                     return;
                 }
                 guard = match cvar.wait(guard) {
@@ -521,6 +638,8 @@ fn run_inference_worker(
                         Ok(()) => {
                             let elapsed = started.elapsed();
                             last_error = None;
+                            let (mw, mh, raw_mask) = eng.person_mask();
+                            shared_mask.publish(mw, mh, job.width, job.height, raw_mask);
                             if let Some(next_level) =
                                 controller.record(Instant::now(), elapsed, false)
                             {
@@ -543,6 +662,8 @@ fn run_inference_worker(
                 (Err(err), _) | (_, Err(err)) => match err {
                     SegmentationError::Unavailable(reason) => {
                         log::warn!("remoção de fundo indisponível: {reason}");
+                        shared_mask.set_active(false);
+                        shared_mask.clear();
                         unavailable = Some(reason);
                     }
                     other => {
@@ -608,6 +729,7 @@ fn run_compose_worker(
     worker_preview: Arc<PreviewBuffer>,
     worker_preview_enabled: Arc<AtomicBool>,
     worker_stats: Arc<Mutex<MatteStats>>,
+    shared_mask: SharedPersonMask,
 ) {
     let session_start = Instant::now();
     let mut pipeline: Option<MattePipeline> = None;
@@ -633,6 +755,8 @@ fn run_compose_worker(
                     break frame;
                 }
                 if guard.closed {
+                    shared_mask.set_active(false);
+                    shared_mask.clear();
                     return;
                 }
                 guard = match cvar.wait(guard) {
@@ -644,12 +768,15 @@ fn run_compose_worker(
 
         let cfg = worker_config.read().map(|guard| *guard).unwrap_or_default();
         if cfg.effect.is_none() {
+            shared_mask.set_active(false);
+            shared_mask.clear();
             if let Ok(mut out) = worker_stats.lock() {
                 *out = MatteStats::default();
             }
             worker_inner.push(frame);
             continue;
         }
+        shared_mask.set_active(infer_stats.unavailable.is_none());
 
         // Otimização PiP (O7): reduz quadro para a resolução efetiva da sobreposição
         // e devolve o buffer grande ao pool de captura sem realocar.

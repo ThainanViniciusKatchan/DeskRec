@@ -258,6 +258,11 @@ impl MaskInferenceEngine {
         out.cells.copy_from_slice(&self.cells);
         Ok(())
     }
+
+    /// Retorna a última máscara bruta de pessoa (`0.0..=1.0`) em resolução 1/4.
+    pub(crate) fn person_mask(&self) -> (usize, usize, &[f32]) {
+        (self.w4, self.h4, &self.mask4)
+    }
 }
 
 /// Pipeline com buffers pré-alocados por resolução de câmera.
