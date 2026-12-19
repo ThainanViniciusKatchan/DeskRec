@@ -9,10 +9,13 @@
 //! câmera principal com recorte central (`cover`) sem distorcer a imagem.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use crossbeam_channel::{Sender, TrySendError, bounded};
 use image::ImageDecoder;
 
 use crate::capture::{CaptureTarget, Frame, FrameSink, TargetCursorTracker};
@@ -813,8 +816,6 @@ struct VerticalState {
     x_table: Vec<BilinearXEntry>,
     /// Cache da faixa da imagem estática pré-escalada para o modo dividido.
     cached_split_band: Option<CachedSplitBand>,
-    /// Buffers de origem reciclados (ex.: 1920×1080 da tela ou 1280×720 da webcam).
-    source_pool: Vec<Vec<u8>>,
     /// Buffers de destino reciclados quando `inner` é `None`.
     output_pool: Vec<Vec<u8>>,
 }
@@ -837,6 +838,9 @@ pub struct VerticalSink {
     vertical_config: Arc<RwLock<VerticalSettings>>,
     cursor: Arc<dyn CursorLocator>,
     face_tracker: Arc<dyn FaceTrackSource>,
+    /// Pool de buffers de origem separado de `state` para que `acquire()`
+    /// nunca dispute lock com o processamento bilinear em andamento.
+    source_pool: Mutex<Vec<Vec<u8>>>,
     state: Mutex<VerticalState>,
 }
 
@@ -954,12 +958,12 @@ impl VerticalSink {
             vertical_config,
             cursor,
             face_tracker,
+            source_pool: Mutex::new(Vec::new()),
             state: Mutex::new(VerticalState {
                 screen_camera: FollowCamera::new(),
                 face_camera: FollowCamera::new_centered(),
                 x_table: Vec::with_capacity(out_w as usize),
                 cached_split_band: None,
-                source_pool: Vec::new(),
                 output_pool: Vec::new(),
             }),
         })
@@ -995,8 +999,8 @@ impl VerticalSink {
     }
 
     fn acquire_source(&self) -> Vec<u8> {
-        if let Ok(mut state) = self.state.lock()
-            && let Some(buf) = state.source_pool.pop()
+        if let Ok(mut pool) = self.source_pool.lock()
+            && let Some(buf) = pool.pop()
         {
             return buf;
         }
@@ -1004,10 +1008,10 @@ impl VerticalSink {
     }
 
     fn recycle_source(&self, buf: Vec<u8>) {
-        if let Ok(mut state) = self.state.lock()
-            && state.source_pool.len() < 3
+        if let Ok(mut pool) = self.source_pool.lock()
+            && pool.len() < 4
         {
-            state.source_pool.push(buf);
+            pool.push(buf);
         }
     }
 
@@ -1334,6 +1338,222 @@ struct VerticalCameraHandle(Arc<VerticalSink>);
 impl FrameSink for VerticalCameraHandle {
     fn acquire(&self) -> Vec<u8> {
         self.0.acquire_source()
+    }
+
+    fn push(&self, frame: Frame) -> bool {
+        self.0.push_camera_main(frame)
+    }
+}
+
+/// Capacidade da fila limitada do worker vertical na gravação simultânea.
+const DUAL_VERTICAL_QUEUE_CAPACITY: usize = 2;
+
+enum DualJob {
+    Screen(Frame),
+    CameraMain(Frame),
+}
+
+/// Sink de gravação simultânea (horizontal + vertical) otimizado.
+///
+/// - O ramo **horizontal** recebe o frame original sem cópia extra (`zero-copy`),
+///   reaproveitando o pool de buffers do pipeline horizontal.
+/// - O ramo **vertical** processa em paralelo numa thread dedicada
+///   (`deskrec-vertical-worker`) com fila limitada (`bounded(2)`), recebendo
+///   uma cópia limpa do frame **antes** do `OverlaySink` horizontal desenhar o PiP.
+/// - Quando a fila vertical está cheia (com `drop_frames = true`), pula até a
+///   cópia de memória e contabiliza o descarte apenas no ramo vertical, sem
+///   bloquear a captura nem prejudicar o vídeo horizontal.
+pub struct DualSink {
+    horizontal_screen: Box<dyn FrameSink>,
+    horizontal_camera: Box<dyn FrameSink>,
+    vertical_screen: Arc<dyn FrameSink>,
+    vertical_camera: Arc<dyn FrameSink>,
+    vertical_tx: Mutex<Option<Sender<DualJob>>>,
+    fallback_pool: Mutex<Vec<Vec<u8>>>,
+    drop_frames: bool,
+    vertical_dropped: Arc<AtomicU64>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl DualSink {
+    /// Cria o sink duplo iniciando a thread dedicada do ramo vertical.
+    pub fn new(
+        horizontal_screen: Box<dyn FrameSink>,
+        horizontal_camera: Box<dyn FrameSink>,
+        vertical_screen: Box<dyn FrameSink>,
+        vertical_camera: Box<dyn FrameSink>,
+        drop_frames: bool,
+    ) -> Result<Arc<Self>> {
+        let vertical_screen: Arc<dyn FrameSink> = Arc::from(vertical_screen);
+        let vertical_camera: Arc<dyn FrameSink> = Arc::from(vertical_camera);
+        let worker_screen = vertical_screen.clone();
+        let worker_camera = vertical_camera.clone();
+
+        let (tx, rx) = bounded::<DualJob>(DUAL_VERTICAL_QUEUE_CAPACITY);
+        let worker = thread::Builder::new()
+            .name("deskrec-vertical-worker".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        DualJob::Screen(frame) => {
+                            let _ = worker_screen.push(frame);
+                        }
+                        DualJob::CameraMain(frame) => {
+                            let _ = worker_camera.push(frame);
+                        }
+                    }
+                }
+            })
+            .context("falha ao iniciar worker do fluxo vertical simultâneo")?;
+
+        Ok(Arc::new(Self {
+            horizontal_screen,
+            horizontal_camera,
+            vertical_screen,
+            vertical_camera,
+            vertical_tx: Mutex::new(Some(tx)),
+            fallback_pool: Mutex::new(Vec::new()),
+            drop_frames,
+            vertical_dropped: Arc::new(AtomicU64::new(0)),
+            worker: Mutex::new(Some(worker)),
+        }))
+    }
+
+    /// Handle para fontes de tela ou janela (alimenta horizontal + vertical).
+    pub fn screen_handle(self: &Arc<Self>) -> Box<dyn FrameSink> {
+        Box::new(DualScreenHandle(self.clone()))
+    }
+
+    /// Handle para a câmera como fonte principal (horizontal + rastreamento facial 9:16).
+    pub fn camera_main_handle(self: &Arc<Self>) -> Box<dyn FrameSink> {
+        Box::new(DualCameraHandle(self.clone()))
+    }
+
+    /// Contador atômico de quadros descartados na fila do worker vertical.
+    pub fn vertical_dropped_counter(&self) -> Arc<AtomicU64> {
+        self.vertical_dropped.clone()
+    }
+
+    /// Total de quadros descartados na entrada do worker vertical.
+    pub fn vertical_dropped(&self) -> u64 {
+        self.vertical_dropped.load(Ordering::Relaxed)
+    }
+
+    fn acquire_vertical_buf(&self, sink: &Arc<dyn FrameSink>) -> Vec<u8> {
+        if let Ok(mut pool) = self.fallback_pool.lock()
+            && let Some(buf) = pool.pop()
+        {
+            return buf;
+        }
+        sink.acquire()
+    }
+
+    fn recycle_fallback(&self, buf: Vec<u8>) {
+        if let Ok(mut pool) = self.fallback_pool.lock()
+            && pool.len() < 2
+        {
+            pool.push(buf);
+        }
+    }
+
+    fn dispatch_vertical(&self, frame: &Frame, is_camera_main: bool) {
+        let needed = Frame::frame_bytes(frame.width, frame.height);
+        if frame.width == 0 || frame.height == 0 || frame.data.len() < needed {
+            return;
+        }
+
+        let tx = {
+            let Ok(guard) = self.vertical_tx.lock() else {
+                return;
+            };
+            let Some(tx) = guard.as_ref() else {
+                return;
+            };
+            // Caminho rápido sob pressão: evita copiar ~8 MiB se a fila vertical já está cheia.
+            if self.drop_frames && tx.is_full() {
+                self.vertical_dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            tx.clone()
+        };
+
+        let target_sink = if is_camera_main {
+            &self.vertical_camera
+        } else {
+            &self.vertical_screen
+        };
+        let mut copy = self.acquire_vertical_buf(target_sink);
+        copy.resize(needed, 0);
+        copy[..needed].copy_from_slice(&frame.data[..needed]);
+
+        let vertical_frame =
+            Frame::new(frame.width, frame.height, frame.pts, copy).with_latency(frame.latency);
+        let job = if is_camera_main {
+            DualJob::CameraMain(vertical_frame)
+        } else {
+            DualJob::Screen(vertical_frame)
+        };
+
+        if self.drop_frames {
+            match tx.try_send(job) {
+                Ok(()) => {}
+                Err(TrySendError::Full(rejected)) | Err(TrySendError::Disconnected(rejected)) => {
+                    let data = match rejected {
+                        DualJob::Screen(f) | DualJob::CameraMain(f) => f.data,
+                    };
+                    self.recycle_fallback(data);
+                    self.vertical_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        } else if let Err(err) = tx.send(job) {
+            let data = match err.0 {
+                DualJob::Screen(f) | DualJob::CameraMain(f) => f.data,
+            };
+            self.recycle_fallback(data);
+        }
+    }
+
+    fn push_screen(&self, frame: Frame) -> bool {
+        self.dispatch_vertical(&frame, false);
+        self.horizontal_screen.push(frame)
+    }
+
+    fn push_camera_main(&self, frame: Frame) -> bool {
+        self.dispatch_vertical(&frame, true);
+        self.horizontal_camera.push(frame)
+    }
+}
+
+impl Drop for DualSink {
+    fn drop(&mut self) {
+        if let Ok(mut tx) = self.vertical_tx.lock() {
+            *tx = None;
+        }
+        if let Ok(mut worker) = self.worker.lock()
+            && let Some(join) = worker.take()
+        {
+            let _ = join.join();
+        }
+    }
+}
+
+struct DualScreenHandle(Arc<DualSink>);
+
+impl FrameSink for DualScreenHandle {
+    fn acquire(&self) -> Vec<u8> {
+        self.0.horizontal_screen.acquire()
+    }
+
+    fn push(&self, frame: Frame) -> bool {
+        self.0.push_screen(frame)
+    }
+}
+
+struct DualCameraHandle(Arc<DualSink>);
+
+impl FrameSink for DualCameraHandle {
+    fn acquire(&self) -> Vec<u8> {
+        self.0.horizontal_camera.acquire()
     }
 
     fn push(&self, frame: Frame) -> bool {
@@ -1868,6 +2088,7 @@ mod tests {
         }));
         let vertical_cfg = Arc::new(RwLock::new(VerticalSettings {
             enabled: true,
+            simultaneous: false,
             smoothness: 0,
             deadzone_percent: 0,
             zoom_percent: 100,
@@ -2004,5 +2225,146 @@ mod tests {
                 "ao voltar para Câmera, a webcam deve reaparecer"
             );
         }
+    }
+
+    struct MutatingHorizontalCollector {
+        frames: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl FrameSink for Arc<MutatingHorizontalCollector> {
+        fn acquire(&self) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn push(&self, mut frame: Frame) -> bool {
+            // Simula `OverlaySink` mutando o frame horizontal in-place para verde.
+            for px in frame.data.as_chunks_mut::<4>().0 {
+                *px = [0, 255, 0, 255];
+            }
+            self.frames.lock().expect("h_frames").push(frame.data);
+            true
+        }
+    }
+
+    struct BlockingCollector {
+        entered: Mutex<Option<Sender<()>>>,
+        gate: Mutex<Option<crossbeam_channel::Receiver<()>>>,
+        done: Sender<()>,
+        frames: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl FrameSink for Arc<BlockingCollector> {
+        fn acquire(&self) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn push(&self, frame: Frame) -> bool {
+            if let Some(tx) = self.entered.lock().expect("entered").take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.gate.lock().expect("gate").take() {
+                let _ = rx.recv();
+            }
+            self.frames.lock().expect("v_frames").push(frame.data);
+            let _ = self.done.try_send(());
+            true
+        }
+    }
+
+    #[test]
+    fn dual_sink_isolates_horizontal_mutations_and_backpressure() {
+        let h_screen = Arc::new(MutatingHorizontalCollector {
+            frames: Mutex::new(Vec::new()),
+        });
+        let h_cam = Arc::new(MutatingHorizontalCollector {
+            frames: Mutex::new(Vec::new()),
+        });
+        let (entered_tx, entered_rx) = bounded::<()>(1);
+        let (release_tx, release_rx) = bounded::<()>(1);
+        let (done_tx, done_rx) = bounded::<()>(16);
+        let v_screen = Arc::new(BlockingCollector {
+            entered: Mutex::new(Some(entered_tx)),
+            gate: Mutex::new(Some(release_rx)),
+            done: done_tx,
+            frames: Mutex::new(Vec::new()),
+        });
+        let v_cam = Arc::new(Collector::default());
+
+        let dual = DualSink::new(
+            Box::new(h_screen.clone()),
+            Box::new(h_cam.clone()),
+            Box::new(v_screen.clone()),
+            Box::new(v_cam.clone()),
+            true,
+        )
+        .expect("dual sink");
+        let screen = dual.screen_handle();
+        let cam = dual.camera_main_handle();
+
+        let make_blue = || {
+            let mut data = vec![0u8; 2 * 2 * 4];
+            for px in data.as_chunks_mut::<4>().0 {
+                *px = [255, 0, 0, 255];
+            }
+            Frame::new(2, 2, Duration::ZERO, data)
+        };
+
+        // 1º quadro entra no worker e trava no gate determinístico.
+        assert!(screen.push(make_blue()));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker não entrou no 1º frame");
+
+        // Envia mais 5 quadros enquanto o worker está bloqueado no 1º:
+        // 2 entram na fila bounded(2) e os outros 3 são descartados só no vertical.
+        for _ in 0..5 {
+            assert!(screen.push(make_blue()));
+        }
+
+        assert_eq!(
+            h_screen.frames.lock().expect("h").len(),
+            6,
+            "ramo horizontal nunca deve perder frames nem bloquear por causa do vertical"
+        );
+        assert_eq!(
+            dual.vertical_dropped(),
+            3,
+            "os 3 quadros excedentes devem ser descartados na entrada do worker vertical"
+        );
+
+        // Libera o worker vertical e aguarda drenar os 3 quadros em voo antes
+        // de enviar o quadro da câmera principal.
+        let _ = release_tx.send(());
+        for _ in 0..3 {
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker vertical não drenou os frames enfileirados");
+        }
+
+        let mut cam_data = vec![0u8; 2 * 2 * 4];
+        for px in cam_data.as_chunks_mut::<4>().0 {
+            *px = [10, 20, 240, 255];
+        }
+        assert!(cam.push(Frame::new(2, 2, Duration::ZERO, cam_data)));
+
+        // Drop do DualSink drena e encerra o worker vertical de forma limpa.
+        drop(screen);
+        drop(cam);
+        drop(dual);
+
+        let v_frames = v_screen.frames.lock().expect("v");
+        assert_eq!(v_frames.len(), 3);
+        for buf in v_frames.iter() {
+            assert_eq!(
+                &buf[0..4],
+                &[255, 0, 0, 255],
+                "ramo vertical precisa receber o frame limpo antes do overlay horizontal"
+            );
+        }
+
+        let v_cam_frames = v_cam.frames.lock().expect("v_cam");
+        assert_eq!(v_cam_frames.len(), 1);
+        assert_eq!(&v_cam_frames[0].data[0..4], &[10, 20, 240, 255]);
+        assert_eq!(h_cam.frames.lock().expect("h_cam").len(), 1);
     }
 }

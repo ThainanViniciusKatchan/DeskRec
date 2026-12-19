@@ -11,17 +11,21 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use deskrec::audio;
-use deskrec::capture::FrameSink;
+use deskrec::audio::{self, AudioRole};
+use deskrec::capture::{FrameSink, SwitchSink};
+use deskrec::config;
 use deskrec::encoder::{Container, PixelFormat, VideoCodec};
 use deskrec::face_tracker::FaceTrackSource;
-use deskrec::overlay::{CameraSlot, CameraTap};
-use deskrec::pipeline::{Frame, RecordingConfig, RecordingHandle, start};
+use deskrec::overlay::{CameraSlot, CameraTap, OverlaySink};
+use deskrec::pipeline::{
+    Frame, RecordingClock, RecordingConfig, RecordingHandle, start, start_with_clock,
+};
 use deskrec::settings::{
     CameraOverlay, VerticalPipStyle, VerticalSettings, VerticalSplitImageFit, VerticalSplitSource,
 };
 use deskrec::vertical::{
-    CursorLocator, SplitImageSlot, StaticImage, VERTICAL_HEIGHT, VERTICAL_WIDTH, VerticalSink,
+    CursorLocator, DualSink, SplitImageSlot, StaticImage, VERTICAL_HEIGHT, VERTICAL_WIDTH,
+    VerticalSink,
 };
 
 const WIDTH: u32 = 320;
@@ -841,6 +845,7 @@ fn vertical_split_with_static_image_produces_valid_1080x1920_video() {
     }));
     let vertical_cfg = Arc::new(RwLock::new(VerticalSettings {
         enabled: true,
+        simultaneous: false,
         smoothness: 60,
         deadzone_percent: 15,
         zoom_percent: 110,
@@ -915,6 +920,231 @@ fn vertical_split_with_static_image_produces_valid_1080x1920_video() {
     assert!(
         (0.7..=1.8).contains(&duration),
         "duração inesperada: {duration:.2}s"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn dual_recording_produces_synced_horizontal_and_vertical_videos_with_audio() {
+    if !tools_present() {
+        return;
+    }
+
+    let dir = temp_dir("dual-recording");
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = config::unique_dual_output_paths(&dir, Container::Mp4);
+
+    let base_stem = paths.base.file_stem().unwrap().to_string_lossy();
+    assert_eq!(
+        paths.horizontal.file_stem().unwrap().to_string_lossy(),
+        format!("{base_stem}-horizontal")
+    );
+    assert_eq!(
+        paths.vertical.file_stem().unwrap().to_string_lossy(),
+        format!("{base_stem}-vertical")
+    );
+
+    let src_w = 640u32;
+    let src_h = 360u32;
+    let clock = RecordingClock::new();
+
+    let mut h_config =
+        RecordingConfig::new(&paths.horizontal, src_w, src_h, FPS, PixelFormat::Bgra8);
+    h_config.codec = VideoCodec::H264;
+    h_config.container = Container::Mp4;
+    h_config.drop_frames = false;
+    h_config.fast_preset = true;
+    h_config.queue_capacity = (h_config.queue_capacity / 2).max(3);
+
+    let mut v_config = RecordingConfig::new(
+        &paths.vertical,
+        VERTICAL_WIDTH,
+        VERTICAL_HEIGHT,
+        FPS,
+        PixelFormat::Bgra8,
+    );
+    v_config.codec = VideoCodec::H264;
+    v_config.container = Container::Mp4;
+    v_config.drop_frames = false;
+    v_config.fast_preset = true;
+    v_config.queue_capacity = (v_config.queue_capacity / 2).max(3);
+
+    let h_handle =
+        start_with_clock(h_config, clock.clone()).expect("pipeline horizontal não iniciou");
+    let v_handle =
+        start_with_clock(v_config, clock.clone()).expect("pipeline vertical não iniciou");
+
+    let camera_slot = CameraSlot::new();
+    let cam_tap = CameraTap::new(camera_slot.clone());
+    let mut cam_frame = vec![0u8; 320 * 180 * 4];
+    for px in cam_frame.as_chunks_mut::<4>().0 {
+        *px = [30, 200, 90, 255];
+    }
+    cam_tap.push(Frame::new(320, 180, Duration::ZERO, cam_frame));
+
+    let overlay_cfg = Arc::new(RwLock::new(CameraOverlay {
+        enabled: true,
+        size_percent: 24,
+        ..CameraOverlay::default()
+    }));
+    let vertical_cfg = Arc::new(RwLock::new(VerticalSettings {
+        enabled: true,
+        simultaneous: true,
+        smoothness: 60,
+        deadzone_percent: 15,
+        zoom_percent: 115,
+        pip_style: VerticalPipStyle::SplitScreenTop,
+        split_camera_percent: 35,
+        ..VerticalSettings::default()
+    }));
+    let cursor = Arc::new(MockCursor(Mutex::new(Some((0.2, 0.5)))));
+
+    let h_overlay: Box<dyn FrameSink> = Box::new(OverlaySink::shared(
+        Some(Box::new(h_handle.sink())),
+        camera_slot.clone(),
+        overlay_cfg.clone(),
+    ));
+    let h_switch = SwitchSink::new(h_overlay, src_w, src_h);
+
+    let v_sink = VerticalSink::new(
+        Some(Box::new(v_handle.sink())),
+        camera_slot,
+        overlay_cfg,
+        vertical_cfg,
+        cursor.clone(),
+    );
+
+    let dual = DualSink::new(
+        h_switch.handle(),
+        h_switch.handle(),
+        v_sink.screen_handle(),
+        v_sink.camera_main_handle(),
+        false,
+    )
+    .expect("DualSink não iniciou");
+    let screen = dual.screen_handle();
+
+    let begin = clock.anchor(Instant::now());
+    let total = FPS; // 1 segundo
+    for i in 0..total {
+        let t = i as f32 / (total - 1).max(1) as f32;
+        *cursor.0.lock().expect("cursor") = Some((0.2 + 0.6 * t, 0.4 + 0.2 * t));
+        wait_until(begin, i);
+
+        let mut data = screen.acquire();
+        data.resize(Frame::frame_bytes(src_w, src_h), 0);
+        for (idx, px) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = (idx % src_w as usize) as u32;
+            let y = (idx / src_w as usize) as u32;
+            *px = [(x * 255 / src_w) as u8, (y * 255 / src_h) as u8, 210, 255];
+        }
+        assert!(screen.push(Frame::new(src_w, src_h, Duration::ZERO, data)));
+    }
+
+    clock.mark_end_at(Instant::now());
+    drop(screen);
+    drop(dual);
+    drop(h_switch);
+    drop(v_sink);
+
+    let (h_summary, v_summary) = std::thread::scope(|scope| {
+        let h_join = scope.spawn(|| h_handle.finish());
+        let v_res = v_handle.finish().expect("pipeline vertical não finalizou");
+        let h_res = h_join
+            .join()
+            .expect("join horizontal")
+            .expect("pipeline horizontal não finalizou");
+        (h_res, v_res)
+    });
+    assert!(h_summary.encoder.bytes > 0);
+    assert!(v_summary.encoder.bytes > 0);
+
+    // Gera duas faixas de áudio (mic + sys) com o stem base e aplica mux duplo otimizado.
+    let mut tracks = Vec::new();
+    for (role, freq) in [(AudioRole::Microphone, 660), (AudioRole::System, 330)] {
+        let track = audio::audio_path_for(&paths.base, role);
+        let status = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency={freq}:duration=1"),
+            ])
+            .args(["-c:a", "aac", "-b:a", "128k"])
+            .arg(&track)
+            .status()
+            .expect("ffmpeg não executou");
+        assert!(status.success(), "falha ao gerar faixa de áudio");
+        tracks.push(track);
+    }
+
+    audio::mux_into_videos(
+        &[paths.horizontal.as_path(), paths.vertical.as_path()],
+        &tracks,
+        Container::Mp4,
+    )
+    .expect("mux duplo falhou");
+
+    for track in &tracks {
+        assert!(
+            !track.exists(),
+            "faixa temporária deveria ter sido removida"
+        );
+    }
+
+    let h_probe = ffprobe_video(&paths.horizontal);
+    assert!(
+        h_probe.contains("codec_name=h264"),
+        "H inválido:\n{h_probe}"
+    );
+    assert!(h_probe.contains("width=640"), "H largura:\n{h_probe}");
+    assert!(h_probe.contains("height=360"), "H altura:\n{h_probe}");
+
+    let v_probe = ffprobe_video(&paths.vertical);
+    assert!(
+        v_probe.contains("codec_name=h264"),
+        "V inválido:\n{v_probe}"
+    );
+    assert!(v_probe.contains("width=1080"), "V largura:\n{v_probe}");
+    assert!(v_probe.contains("height=1920"), "V altura:\n{v_probe}");
+
+    for path in [&paths.horizontal, &paths.vertical] {
+        let streams = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,codec_name",
+                "-of",
+                "default=nw=1",
+            ])
+            .arg(path)
+            .output()
+            .expect("ffprobe streams");
+        let text = String::from_utf8_lossy(&streams.stdout);
+        assert_eq!(
+            text.matches("codec_name=aac").count(),
+            1,
+            "cada vídeo precisa ter exatamente 1 faixa AAC mixada ({}):\n{text}",
+            path.display()
+        );
+    }
+
+    let h_dur = ffprobe_duration(&paths.horizontal);
+    let v_dur = ffprobe_duration(&paths.vertical);
+    assert!(
+        (0.7..=1.8).contains(&h_dur),
+        "duração H inesperada: {h_dur}"
+    );
+    assert!(
+        (0.7..=1.8).contains(&v_dur),
+        "duração V inesperada: {v_dur}"
+    );
+    assert!(
+        (h_dur - v_dur).abs() < 0.25,
+        "vídeos simultâneos deveriam ter duração sincronizada: H={h_dur:.2}s, V={v_dur:.2}s"
     );
 
     std::fs::remove_dir_all(&dir).ok();

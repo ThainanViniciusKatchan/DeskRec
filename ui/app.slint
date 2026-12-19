@@ -269,6 +269,52 @@ component CollapsibleHeader inherits Rectangle {
     }
 }
 
+// Aviso sóbrio de consumo de recursos / impacto de desempenho (sem emojis, ícone vetorial 1.5px)
+component WarningBanner inherits Rectangle {
+    in property <string> message: "";
+
+    border-radius: Tokens.radius-md;
+    background: Tokens.warning-soft;
+    border-width: 1px;
+    border-color: Tokens.warning-border;
+
+    HorizontalLayout {
+        padding-left: Tokens.space-md;
+        padding-right: Tokens.space-md;
+        padding-top: Tokens.space-sm;
+        padding-bottom: Tokens.space-sm;
+        spacing: Tokens.space-sm;
+
+        VerticalLayout {
+            alignment: center;
+            Path {
+                width: 14px;
+                height: 14px;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 14;
+                viewbox-height: 14;
+                stroke: Tokens.warning;
+                stroke-width: 1.5px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+                fill: Tokens.transparent;
+                commands: "M 7 1.6 L 12.8 11.8 L 1.2 11.8 Z M 7 5.2 L 7 8.4 M 7 10.2 L 7 10.3";
+            }
+        }
+
+        Text {
+            text: root.message;
+            color: Tokens.warning-text;
+            font-size: Tokens.font-micro;
+            font-weight: 500;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
 component ToggleSwitch inherits Rectangle {
     in-out property <bool> checked: false;
     in property <bool> interactive: true;
@@ -755,6 +801,9 @@ component PreviewPanel inherits Card {
     in property <bool> preview-loading: false;
     in property <string> preview-label: "Nenhuma fonte selecionada";
     in property <bool> recording: false;
+    in property <bool> dual-mode: false;
+    in-out property <bool> dual-preview-vertical: true;
+    callback dual-preview-changed();
 
     background: Tokens.bg-preview;
 
@@ -818,6 +867,83 @@ component PreviewPanel inherits Card {
                     vertical-alignment: center;
                     overflow: elide;
                     horizontal-stretch: 1;
+                }
+
+                if root.dual-mode : VerticalLayout {
+                    alignment: center;
+
+                    Rectangle {
+                        height: 20px;
+                        border-radius: Tokens.radius-sm;
+                        background: Tokens.bg-app;
+                        border-width: 1px;
+                        border-color: Tokens.border-subtle;
+
+                        HorizontalLayout {
+                            padding: 1px;
+                            spacing: 2px;
+
+                            Rectangle {
+                                width: 34px;
+                                height: 18px;
+                                border-radius: Tokens.radius-sm;
+                                background: !root.dual-preview-vertical ? Tokens.accent-soft
+                                          : (prev-h.pressed ? Tokens.bg-pressed
+                                          : (prev-h.has-hover ? Tokens.bg-hover : Tokens.transparent));
+                                animate background { duration: 110ms; easing: ease-out; }
+
+                                Text {
+                                    text: "16:9";
+                                    color: !root.dual-preview-vertical ? Tokens.on-accent : Tokens.text-muted;
+                                    font-size: 10px;
+                                    font-weight: !root.dual-preview-vertical ? 600 : 500;
+                                    font-family: Tokens.font-mono;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                prev-h := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        if root.dual-preview-vertical {
+                                            root.dual-preview-vertical = false;
+                                            root.dual-preview-changed();
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                width: 34px;
+                                height: 18px;
+                                border-radius: Tokens.radius-sm;
+                                background: root.dual-preview-vertical ? Tokens.accent-soft
+                                          : (prev-v.pressed ? Tokens.bg-pressed
+                                          : (prev-v.has-hover ? Tokens.bg-hover : Tokens.transparent));
+                                animate background { duration: 110ms; easing: ease-out; }
+
+                                Text {
+                                    text: "9:16";
+                                    color: root.dual-preview-vertical ? Tokens.on-accent : Tokens.text-muted;
+                                    font-size: 10px;
+                                    font-weight: root.dual-preview-vertical ? 600 : 500;
+                                    font-family: Tokens.font-mono;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                prev-v := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        if !root.dual-preview-vertical {
+                                            root.dual-preview-vertical = true;
+                                            root.dual-preview-changed();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 VerticalLayout {
@@ -1369,8 +1495,10 @@ export component AppWindow inherits Window {
     // 0 = lista, 1 = grade
     in-out property <int> desktop-icons-view-mode: 0;
 
-    // ---------- modo vertical (9:16) ----------
+    // ---------- modo vertical (9:16) e gravação simultânea ----------
     in-out property <bool> vertical-enabled: false;
+    in-out property <bool> vertical-simultaneous: false;
+    in-out property <bool> dual-preview-vertical: true;
     in-out property <float> vertical-smoothness: 65;
     in-out property <float> vertical-deadzone: 20;
     in-out property <float> vertical-zoom: 100;
@@ -1414,6 +1542,7 @@ export component AppWindow inherits Window {
     callback bg-removal-preview-clicked();
     callback vertical-toggled();
     callback vertical-settings-changed();
+    callback dual-preview-changed();
     callback vertical-split-image-browse-clicked();
     callback vertical-split-image-clear-clicked();
 
@@ -1471,8 +1600,9 @@ export component AppWindow inherits Window {
                             active: !root.vertical-enabled;
                             interactive: !root.recording;
                             clicked => {
-                                if root.vertical-enabled {
+                                if root.vertical-enabled || root.vertical-simultaneous {
                                     root.vertical-enabled = false;
+                                    root.vertical-simultaneous = false;
                                     root.vertical-toggled();
                                 }
                             }
@@ -1481,11 +1611,26 @@ export component AppWindow inherits Window {
                         Chip {
                             height: 28px;
                             label: "Vertical 9:16";
-                            active: root.vertical-enabled;
+                            active: root.vertical-enabled && !root.vertical-simultaneous;
                             interactive: !root.recording;
                             clicked => {
-                                if !root.vertical-enabled {
+                                if !root.vertical-enabled || root.vertical-simultaneous {
                                     root.vertical-enabled = true;
+                                    root.vertical-simultaneous = false;
+                                    root.vertical-toggled();
+                                }
+                            }
+                        }
+
+                        Chip {
+                            height: 28px;
+                            label: "Ambos";
+                            active: root.vertical-enabled && root.vertical-simultaneous;
+                            interactive: !root.recording;
+                            clicked => {
+                                if !root.vertical-enabled || !root.vertical-simultaneous {
+                                    root.vertical-enabled = true;
+                                    root.vertical-simultaneous = true;
                                     root.vertical-toggled();
                                 }
                             }
@@ -1520,6 +1665,10 @@ export component AppWindow inherits Window {
                     horizontal-stretch: 1;
                     spacing: Tokens.space-sm;
 
+                    if root.vertical-enabled && root.vertical-simultaneous : WarningBanner {
+                        message: "Gravação simultânea (Horizontal + Vertical): consome mais recursos do computador e pode causar lentidão.";
+                    }
+
                     PreviewPanel {
                         vertical-stretch: 1;
                         preview-image: root.preview-image;
@@ -1527,6 +1676,9 @@ export component AppWindow inherits Window {
                         preview-loading: root.preview-loading;
                         preview-label: root.preview-label;
                         recording: root.recording;
+                        dual-mode: root.vertical-enabled && root.vertical-simultaneous;
+                        dual-preview-vertical <=> root.dual-preview-vertical;
+                        dual-preview-changed => { root.dual-preview-changed(); }
                     }
 
                     // Controles rápidos de 1 clique (áudio e câmera/imagem do layout ativo)
@@ -1574,7 +1726,7 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        if root.video-source != 2 && !(root.vertical-enabled && root.vertical-pip-style != 0 && root.vertical-split-source == 1) : QuickToggle {
+                        if root.video-source != 2 && (root.vertical-simultaneous || !(root.vertical-enabled && root.vertical-pip-style != 0 && root.vertical-split-source == 1)) : QuickToggle {
                             horizontal-stretch: 1;
                             label: "Câmera";
                             icon-commands: "M 1.5 4.2 C 1.5 3.5 2 3 2.7 3 L 8.3 3 C 9 3 9.5 3.5 9.5 4.2 L 9.5 9.8 C 9.5 10.5 9 11 8.3 11 L 2.7 11 C 2 11 1.5 10.5 1.5 9.8 Z M 9.5 5.6 L 12.5 3.8 L 12.5 10.2 L 9.5 8.4 Z";
@@ -1885,6 +2037,9 @@ export component AppWindow inherits Window {
                         preview-loading: root.preview-loading;
                         preview-label: root.preview-label;
                         recording: root.recording;
+                        dual-mode: root.vertical-enabled && root.vertical-simultaneous;
+                        dual-preview-vertical <=> root.dual-preview-vertical;
+                        dual-preview-changed => { root.dual-preview-changed(); }
                     }
 
                     Card {
@@ -2816,7 +2971,9 @@ export component AppWindow inherits Window {
 
                         SidebarNavItem {
                             title: "Modo vertical (9:16)";
-                            subtitle: root.vertical-enabled ? "Ativo · 1080×1920" : "Desligado";
+                            subtitle: root.vertical-enabled
+                                ? (root.vertical-simultaneous ? "Horizontal + 9:16" : "Ativo · 1080×1920")
+                                : "Desligado";
                             active: root.general-section == 1;
                             clicked => { root.general-section = 1; }
                         }
@@ -2890,14 +3047,68 @@ export component AppWindow inherits Window {
                                     padding: Tokens.space-lg;
                                     spacing: Tokens.space-md;
 
-                                    SectionTitle { text: "Formato vertical (Reels, TikTok, Shorts)"; }
+                                    SectionTitle { text: "Formato de gravação (Horizontal / Vertical 9:16)"; }
 
-                                    SettingToggleRow {
-                                        title: "Gravar vídeo na vertical (9:16)";
-                                        description: "Formato 1080×1920. Em telas e janelas acompanha o cursor; somente câmera acompanha o rosto.";
-                                        checked <=> root.vertical-enabled;
-                                        interactive: !root.recording;
-                                        toggled => { root.vertical-toggled(); }
+                                    HorizontalLayout {
+                                        height: 32px;
+                                        spacing: Tokens.space-sm;
+
+                                        Chip {
+                                            horizontal-stretch: 1;
+                                            label: "Horizontal";
+                                            active: !root.vertical-enabled;
+                                            interactive: !root.recording;
+                                            clicked => {
+                                                if root.vertical-enabled || root.vertical-simultaneous {
+                                                    root.vertical-enabled = false;
+                                                    root.vertical-simultaneous = false;
+                                                    root.vertical-toggled();
+                                                }
+                                            }
+                                        }
+
+                                        Chip {
+                                            horizontal-stretch: 1;
+                                            label: "Vertical (9:16)";
+                                            active: root.vertical-enabled && !root.vertical-simultaneous;
+                                            interactive: !root.recording;
+                                            clicked => {
+                                                if !root.vertical-enabled || root.vertical-simultaneous {
+                                                    root.vertical-enabled = true;
+                                                    root.vertical-simultaneous = false;
+                                                    root.vertical-toggled();
+                                                }
+                                            }
+                                        }
+
+                                        Chip {
+                                            horizontal-stretch: 1;
+                                            label: "Ambos (H + V)";
+                                            active: root.vertical-enabled && root.vertical-simultaneous;
+                                            interactive: !root.recording;
+                                            clicked => {
+                                                if !root.vertical-enabled || !root.vertical-simultaneous {
+                                                    root.vertical-enabled = true;
+                                                    root.vertical-simultaneous = true;
+                                                    root.vertical-toggled();
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Text {
+                                        text: !root.vertical-enabled
+                                            ? "Grava somente no formato horizontal padrão da fonte selecionada."
+                                            : (root.vertical-simultaneous
+                                                ? "Salva dois vídeos com o mesmo nome: um com -horizontal e outro com -vertical (1080×1920)."
+                                                : "Formato 1080×1920. Em telas e janelas acompanha o cursor; somente câmera acompanha o rosto.");
+                                        color: Tokens.text-muted;
+                                        font-size: Tokens.font-micro;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if root.vertical-enabled && root.vertical-simultaneous : WarningBanner {
+                                        message: "Atenção: gravar horizontal e vertical ao mesmo tempo consome mais recursos do computador e pode causar lentidão.";
                                     }
                                 }
                             }

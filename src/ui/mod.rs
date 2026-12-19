@@ -21,7 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -38,16 +38,20 @@ use deskrec::config;
 use deskrec::encoder::{self, Container, PixelFormat, VideoCodec};
 use deskrec::hotkeys::{self, CaptureOutcome, HotkeyFailure, HotkeyManager, Shortcut};
 use deskrec::overlay::{CameraSlot, CameraTap, OverlaySink};
-use deskrec::pipeline::{self, PipelineStats, RecordingClock, RecordingConfig, RecordingHandle};
+use deskrec::pipeline::{
+    self, PipelineStats, RecordingClock, RecordingConfig, RecordingHandle, RecordingSummary,
+};
 use deskrec::preview::{PreviewBuffer, PreviewTap};
 use deskrec::segmentation::{self, MatteSink, MatteStats, SegmentationConfig};
 use deskrec::settings::{
     AppSettings, BackgroundRemoval, BackgroundRemovalMode, CameraCorner, CameraOverlay,
-    CaptureSource, DesktopIconViewMode, RecordingLayout, SegmentationQuality, VerticalPipStyle,
-    VerticalSettings, VerticalSplitImageFit, VerticalSplitSource,
+    CaptureSource, DesktopIconViewMode, RecordingLayout, RecordingOrientation, SegmentationQuality,
+    VerticalPipStyle, VerticalSettings, VerticalSplitImageFit, VerticalSplitSource,
 };
 use deskrec::shell::{self, DesktopIcons};
-use deskrec::vertical::{self, SplitImageSlot, StaticImage, SystemCursorLocator, VerticalSink};
+use deskrec::vertical::{
+    self, DualSink, SplitImageSlot, StaticImage, SystemCursorLocator, VerticalSink,
+};
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, PhysicalPosition, RenderingState,
     Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel, WindowPosition,
@@ -185,6 +189,8 @@ pub fn run() -> Result<()> {
         .context("falha ao criar a janela de preview da remoção de fundo")?;
     let window_visible = Arc::new(AtomicBool::new(true));
     let preview_enabled = Arc::new(AtomicBool::new(true));
+    let preview_horizontal_enabled = Arc::new(AtomicBool::new(false));
+    let preview_vertical_enabled = Arc::new(AtomicBool::new(true));
     let bg_preview_visible = Arc::new(AtomicBool::new(false));
     let bg_preview_enabled = Arc::new(AtomicBool::new(false));
     let bg_preview_buffer = PreviewBuffer::new();
@@ -300,7 +306,7 @@ pub fn run() -> Result<()> {
     let cameras_loaded = Rc::new(Cell::new(false));
     let mic_devices: Rc<RefCell<Vec<AudioDevice>>> = Rc::new(RefCell::new(Vec::new()));
     let system_devices: Rc<RefCell<Vec<AudioDevice>>> = Rc::new(RefCell::new(Vec::new()));
-    let session: Rc<RefCell<Option<RecordingHandle>>> = Rc::new(RefCell::new(None));
+    let session: Rc<RefCell<Option<RecordingSession>>> = Rc::new(RefCell::new(None));
     // A captura em andamento vive numa thread própria: trocar de fonte não
     // bloqueia a UI nem disputa o dispositivo com a câmera sobreposta.
     let capture_worker: Rc<RefCell<Option<CaptureWorker>>> = Rc::new(RefCell::new(None));
@@ -310,7 +316,7 @@ pub fn run() -> Result<()> {
     let recording_container = Rc::new(Cell::new(0));
     let recording_separate = Rc::new(Cell::new(true));
     let audio_slot: Rc<RefCell<Option<Arc<Mutex<AudioSlot>>>>> = Rc::new(RefCell::new(None));
-    let stats: Rc<RefCell<Option<Arc<PipelineStats>>>> = Rc::new(RefCell::new(None));
+    let stats: Rc<RefCell<Option<SessionStats>>> = Rc::new(RefCell::new(None));
     // Origem do cronômetro; `None` quando não há gravação em andamento.
     let session_start: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
     let ticker = Rc::new(Timer::default());
@@ -395,6 +401,8 @@ pub fn run() -> Result<()> {
         let camera_scan = camera_scan.clone();
         let window_visible = window_visible.clone();
         let preview_enabled = preview_enabled.clone();
+        let preview_horizontal_enabled = preview_horizontal_enabled.clone();
+        let preview_vertical_enabled = preview_vertical_enabled.clone();
         let bg_preview_visible = bg_preview_visible.clone();
         let bg_preview_enabled = bg_preview_enabled.clone();
         let bg_preview_buffer = bg_preview_buffer.clone();
@@ -452,7 +460,11 @@ pub fn run() -> Result<()> {
 
             let show_preview =
                 window_visible.load(Ordering::Acquire) && !ui.window().is_minimized();
+            let show_dual_vertical = ui.get_dual_preview_vertical();
             preview_enabled.store(show_preview, Ordering::Relaxed);
+            preview_horizontal_enabled
+                .store(show_preview && !show_dual_vertical, Ordering::Relaxed);
+            preview_vertical_enabled.store(show_preview && show_dual_vertical, Ordering::Relaxed);
 
             let bg_window = weak_bg_preview.upgrade();
             let show_bg_preview = bg_preview_visible.load(Ordering::Acquire)
@@ -576,6 +588,8 @@ pub fn run() -> Result<()> {
         let session_start = session_start.clone();
         let preview_client = preview_client.clone();
         let preview_enabled = preview_enabled.clone();
+        let preview_horizontal_enabled = preview_horizontal_enabled.clone();
+        let preview_vertical_enabled = preview_vertical_enabled.clone();
         let preview_shown = preview_shown.clone();
         let bg_preview_enabled = bg_preview_enabled.clone();
         let bg_preview_buffer = bg_preview_buffer.clone();
@@ -627,11 +641,7 @@ pub fn run() -> Result<()> {
 
             let fps = target.fps();
             let vertical_cfg = vertical_settings_from_ui(&ui);
-            let (out_width, out_height) = if vertical_cfg.enabled {
-                (vertical::VERTICAL_WIDTH, vertical::VERTICAL_HEIGHT)
-            } else {
-                (target.width(), target.height())
-            };
+            let orientation = vertical_cfg.orientation();
             let codec = if ui.get_codec() == 1 {
                 VideoCodec::H265
             } else {
@@ -642,31 +652,279 @@ pub fn run() -> Result<()> {
             } else {
                 Container::Mkv
             };
+            let drop_frames = ui.get_drop_frames();
+            let fast_preset = matches!(target, RecordingTarget::Camera { .. })
+                || (!drop_frames && fps >= 60);
 
-            let path = config::unique_output_path(&dir, container);
-            let mut recording = RecordingConfig::new(
-                &path,
-                out_width,
-                out_height,
-                fps,
-                PixelFormat::Bgra8,
-            );
-            recording.codec = codec;
-            recording.container = container;
-            recording.drop_frames = ui.get_drop_frames();
-            recording.fast_preset =
-                matches!(target, RecordingTarget::Camera { .. }) || (!recording.drop_frames && fps >= 60);
-
-            let handle = match pipeline::start(recording) {
-                Ok(handle) => handle,
-                Err(err) => {
-                    ui.set_status_text(format!("Falha ao iniciar o encoder: {err}").into());
-                    return;
-                }
-            };
-
-            let recording_clock = handle.clock();
             let buffer = preview_client.buffer.clone();
+            let slot = CameraSlot::new();
+            let initial_overlay_cfg = overlay_config(&ui);
+            let shared_overlay = Arc::new(RwLock::new(initial_overlay_cfg.clone()));
+            let initial_bg_removal = background_removal_config(&ui);
+
+            let (recording_session, recording_clock, session_stats, live_sink, audio_video_path) =
+                match orientation {
+                    RecordingOrientation::Horizontal => {
+                        let out_width = target.width();
+                        let out_height = target.height();
+                        let path = config::unique_output_path(&dir, container);
+                        let mut recording = RecordingConfig::new(
+                            &path,
+                            out_width,
+                            out_height,
+                            fps,
+                            PixelFormat::Bgra8,
+                        );
+                        recording.codec = codec;
+                        recording.container = container;
+                        recording.drop_frames = drop_frames;
+                        recording.fast_preset = fast_preset;
+
+                        let handle = match pipeline::start(recording) {
+                            Ok(handle) => handle,
+                            Err(err) => {
+                                ui.set_status_text(
+                                    format!("Falha ao iniciar o encoder: {err}").into(),
+                                );
+                                return;
+                            }
+                        };
+                        let clock = handle.clock();
+                        let session_stats = SessionStats::Single(handle.stats());
+                        let preview_tap: Box<dyn FrameSink> = Box::new(PreviewTap::with_enabled(
+                            Some(Box::new(handle.sink())),
+                            buffer.clone(),
+                            preview_enabled.clone(),
+                        ));
+                        let overlay_sink: Box<dyn FrameSink> = Box::new(OverlaySink::shared(
+                            Some(preview_tap),
+                            slot.clone(),
+                            shared_overlay.clone(),
+                        ));
+                        let live_sink = RecordingSink::Horizontal(SwitchSink::new(
+                            overlay_sink,
+                            out_width,
+                            out_height,
+                        ));
+                        (
+                            RecordingSession::Single(handle),
+                            clock,
+                            session_stats,
+                            live_sink,
+                            path,
+                        )
+                    }
+                    RecordingOrientation::Vertical => {
+                        let path = config::unique_output_path(&dir, container);
+                        let mut recording = RecordingConfig::new(
+                            &path,
+                            vertical::VERTICAL_WIDTH,
+                            vertical::VERTICAL_HEIGHT,
+                            fps,
+                            PixelFormat::Bgra8,
+                        );
+                        recording.codec = codec;
+                        recording.container = container;
+                        recording.drop_frames = drop_frames;
+                        recording.fast_preset = fast_preset;
+
+                        let handle = match pipeline::start(recording) {
+                            Ok(handle) => handle,
+                            Err(err) => {
+                                ui.set_status_text(
+                                    format!("Falha ao iniciar o encoder: {err}").into(),
+                                );
+                                return;
+                            }
+                        };
+                        let clock = handle.clock();
+                        let session_stats = SessionStats::Single(handle.stats());
+                        let preview_tap: Box<dyn FrameSink> = Box::new(PreviewTap::with_enabled(
+                            Some(Box::new(handle.sink())),
+                            buffer.clone(),
+                            preview_enabled.clone(),
+                        ));
+                        let initial_target = match &target {
+                            RecordingTarget::Screen { target, .. } => Some(*target),
+                            RecordingTarget::Camera { .. } => None,
+                        };
+                        let tracked_target = Arc::new(RwLock::new(initial_target));
+                        let locator = SystemCursorLocator::new(tracked_target.clone());
+                        let recording_split_slot = if vertical_cfg.uses_split_image() {
+                            SplitImageSlot::with_image(split_image_slot.image())
+                        } else {
+                            SplitImageSlot::new()
+                        };
+                        let vsink = VerticalSink::with_split_image(
+                            Some(preview_tap),
+                            vertical::VERTICAL_WIDTH,
+                            vertical::VERTICAL_HEIGHT,
+                            slot.clone(),
+                            recording_split_slot,
+                            shared_overlay.clone(),
+                            Arc::new(RwLock::new(vertical_cfg.clone())),
+                            locator,
+                        );
+                        let live_sink = RecordingSink::Vertical {
+                            sink: vsink,
+                            tracked_target,
+                        };
+                        (
+                            RecordingSession::Single(handle),
+                            clock,
+                            session_stats,
+                            live_sink,
+                            path,
+                        )
+                    }
+                    RecordingOrientation::Both => {
+                        let h_width = target.width();
+                        let h_height = target.height();
+                        let dual_paths = config::unique_dual_output_paths(&dir, container);
+                        let shared_clock = RecordingClock::new();
+
+                        // No modo simultâneo dividimos o orçamento de fila (~64 MiB cada)
+                        // e usamos preset rápido quando cair em software, mantendo RAM e CPU sob controle.
+                        let mut h_recording = RecordingConfig::new(
+                            &dual_paths.horizontal,
+                            h_width,
+                            h_height,
+                            fps,
+                            PixelFormat::Bgra8,
+                        );
+                        h_recording.codec = codec;
+                        h_recording.container = container;
+                        h_recording.drop_frames = drop_frames;
+                        h_recording.fast_preset = true;
+                        h_recording.queue_capacity = (h_recording.queue_capacity / 2).max(3);
+
+                        let mut v_recording = RecordingConfig::new(
+                            &dual_paths.vertical,
+                            vertical::VERTICAL_WIDTH,
+                            vertical::VERTICAL_HEIGHT,
+                            fps,
+                            PixelFormat::Bgra8,
+                        );
+                        v_recording.codec = codec;
+                        v_recording.container = container;
+                        v_recording.drop_frames = drop_frames;
+                        v_recording.fast_preset = true;
+                        v_recording.queue_capacity = (v_recording.queue_capacity / 2).max(3);
+
+                        let h_handle =
+                            match pipeline::start_with_clock(h_recording, shared_clock.clone()) {
+                                Ok(handle) => handle,
+                                Err(err) => {
+                                    ui.set_status_text(
+                                        format!("Falha ao iniciar o encoder horizontal: {err}")
+                                            .into(),
+                                    );
+                                    return;
+                                }
+                            };
+                        let v_handle =
+                            match pipeline::start_with_clock(v_recording, shared_clock.clone()) {
+                                Ok(handle) => handle,
+                                Err(err) => {
+                                    let _ = h_handle.abort();
+                                    ui.set_status_text(
+                                        format!("Falha ao iniciar o encoder vertical: {err}")
+                                            .into(),
+                                    );
+                                    return;
+                                }
+                            };
+
+                        let show_preview =
+                            window_visible.load(Ordering::Acquire) && !ui.window().is_minimized();
+                        let show_dual_vertical = ui.get_dual_preview_vertical();
+                        preview_horizontal_enabled
+                            .store(show_preview && !show_dual_vertical, Ordering::Relaxed);
+                        preview_vertical_enabled
+                            .store(show_preview && show_dual_vertical, Ordering::Relaxed);
+
+                        let h_preview_tap: Box<dyn FrameSink> = Box::new(PreviewTap::with_enabled(
+                            Some(Box::new(h_handle.sink())),
+                            buffer.clone(),
+                            preview_horizontal_enabled.clone(),
+                        ));
+                        let h_overlay: Box<dyn FrameSink> = Box::new(OverlaySink::shared(
+                            Some(h_preview_tap),
+                            slot.clone(),
+                            shared_overlay.clone(),
+                        ));
+                        let h_switch = SwitchSink::new(h_overlay, h_width, h_height);
+
+                        let v_preview_tap: Box<dyn FrameSink> = Box::new(PreviewTap::with_enabled(
+                            Some(Box::new(v_handle.sink())),
+                            buffer.clone(),
+                            preview_vertical_enabled.clone(),
+                        ));
+                        let initial_target = match &target {
+                            RecordingTarget::Screen { target, .. } => Some(*target),
+                            RecordingTarget::Camera { .. } => None,
+                        };
+                        let tracked_target = Arc::new(RwLock::new(initial_target));
+                        let locator = SystemCursorLocator::new(tracked_target.clone());
+                        let recording_split_slot = if vertical_cfg.uses_split_image() {
+                            SplitImageSlot::with_image(split_image_slot.image())
+                        } else {
+                            SplitImageSlot::new()
+                        };
+                        let vsink = VerticalSink::with_split_image(
+                            Some(v_preview_tap),
+                            vertical::VERTICAL_WIDTH,
+                            vertical::VERTICAL_HEIGHT,
+                            slot.clone(),
+                            recording_split_slot,
+                            shared_overlay.clone(),
+                            Arc::new(RwLock::new(vertical_cfg.clone())),
+                            locator,
+                        );
+
+                        let dual_sink = match DualSink::new(
+                            h_switch.handle(),
+                            h_switch.handle(),
+                            vsink.screen_handle(),
+                            vsink.camera_main_handle(),
+                            drop_frames,
+                        ) {
+                            Ok(dual) => dual,
+                            Err(err) => {
+                                drop(h_switch);
+                                drop(vsink);
+                                let _ = h_handle.abort();
+                                let _ = v_handle.abort();
+                                ui.set_status_text(
+                                    format!("Falha ao iniciar o fluxo simultâneo: {err}").into(),
+                                );
+                                return;
+                            }
+                        };
+
+                        let session_stats = SessionStats::Dual {
+                            horizontal: h_handle.stats(),
+                            vertical: v_handle.stats(),
+                            vertical_worker_dropped: dual_sink.vertical_dropped_counter(),
+                        };
+                        let live_sink = RecordingSink::Dual {
+                            dual: dual_sink,
+                            vertical: vsink,
+                            tracked_target,
+                        };
+                        (
+                            RecordingSession::Dual {
+                                horizontal: h_handle,
+                                vertical: v_handle,
+                            },
+                            shared_clock,
+                            session_stats,
+                            live_sink,
+                            dual_paths.base,
+                        )
+                    }
+                };
+
             buffer.clear();
             preview_shown.set(0);
             ui.set_preview_loading(matches!(target, RecordingTarget::Camera { .. }));
@@ -686,64 +944,10 @@ pub fn run() -> Result<()> {
                 );
             }
 
-            let preview_tap: Box<dyn FrameSink> = Box::new(PreviewTap::with_enabled(
-                Some(Box::new(handle.sink())),
-                buffer,
-                preview_enabled.clone(),
-            ));
-
-            // Câmera sobreposta: o sink fica montado sempre (transparente
-            // enquanto não há câmera), então ligar, mover ou desligar a
-            // sobreposição ao trocar de layout não mexe no pipeline.
-            let slot = CameraSlot::new();
-            let initial_overlay_cfg = overlay_config(&ui);
-            let shared_overlay = Arc::new(RwLock::new(initial_overlay_cfg.clone()));
-            let initial_bg_removal = background_removal_config(&ui);
-
-            // Sink estável: a fonte (tela/janela/câmera) pode ser trocada no
-            // meio da gravação sem reabrir o pipeline nem o arquivo.
-            let live_sink = if vertical_cfg.enabled {
-                let initial_target = match &target {
-                    RecordingTarget::Screen { target, .. } => Some(*target),
-                    RecordingTarget::Camera { .. } => None,
-                };
-                let tracked_target = Arc::new(RwLock::new(initial_target));
-                let locator = SystemCursorLocator::new(tracked_target.clone());
-                let recording_split_slot = if vertical_cfg.uses_split_image() {
-                    SplitImageSlot::with_image(split_image_slot.image())
-                } else {
-                    SplitImageSlot::new()
-                };
-                let vsink = VerticalSink::with_split_image(
-                    Some(preview_tap),
-                    vertical::VERTICAL_WIDTH,
-                    vertical::VERTICAL_HEIGHT,
-                    slot.clone(),
-                    recording_split_slot,
-                    shared_overlay.clone(),
-                    Arc::new(RwLock::new(vertical_cfg.clone())),
-                    locator,
-                );
-                RecordingSink::Vertical {
-                    sink: vsink,
-                    tracked_target,
-                }
-            } else {
-                let overlay_sink: Box<dyn FrameSink> = Box::new(OverlaySink::shared(
-                    Some(preview_tap),
-                    slot.clone(),
-                    shared_overlay.clone(),
-                ));
-                RecordingSink::Horizontal(SwitchSink::new(
-                    overlay_sink,
-                    out_width,
-                    out_height,
-                ))
-            };
-
+            let suppress_overlay_cam = vertical_cfg.suppresses_overlay_camera();
             let initial_overlay_cam = if matches!(target, RecordingTarget::Screen { .. })
                 && initial_overlay_cfg.enabled
-                && !vertical_cfg.uses_split_image()
+                && !suppress_overlay_cam
             {
                 overlay_camera(&ui, &cameras)
             } else {
@@ -755,7 +959,7 @@ pub fn run() -> Result<()> {
                     find_any_layout_camera(
                         &layouts.borrow(),
                         &cameras.borrow(),
-                        vertical_cfg.uses_split_image(),
+                        suppress_overlay_cam,
                     )
                 }),
             };
@@ -782,6 +986,16 @@ pub fn run() -> Result<()> {
             };
 
             let overlay_note = match (&target, &initial_overlay_cam) {
+                (RecordingTarget::Screen { .. }, Some(cam)) if vertical_cfg.uses_split_image() => {
+                    let img_part = if split_image_slot.has_image() {
+                        split_image_display_name(vertical_cfg.split_image.as_deref())
+                            .map(|name| format!(" · imagem 9:16: {name}"))
+                            .unwrap_or_else(|| " · imagem 9:16".to_string())
+                    } else {
+                        String::new()
+                    };
+                    format!(" · câmera (16:9): {}{img_part}", cam.name)
+                }
                 (RecordingTarget::Screen { .. }, _) if vertical_cfg.uses_split_image() => {
                     if split_image_slot.has_image() {
                         split_image_display_name(vertical_cfg.split_image.as_deref())
@@ -815,13 +1029,13 @@ pub fn run() -> Result<()> {
             let live_recording = LiveRecording {
                 sink: live_sink,
                 target: target.clone(),
-                vertical_enabled: vertical_cfg.enabled,
+                orientation,
                 fps,
                 camera: shared_camera,
             };
 
-            *stats.borrow_mut() = Some(handle.stats());
-            *session.borrow_mut() = Some(handle);
+            *stats.borrow_mut() = Some(session_stats);
+            *session.borrow_mut() = Some(recording_session);
             *session_start.borrow_mut() = None;
             recording_container.set(if container == Container::Mp4 { 1 } else { 0 });
             recording_separate.set(ui.get_audio_separate());
@@ -899,7 +1113,11 @@ pub fn run() -> Result<()> {
                 join: Some(join),
                 fps,
             });
-            let vertical_note = if vertical_cfg.enabled { " · 9:16" } else { "" };
+            let vertical_note = match orientation {
+                RecordingOrientation::Horizontal => "",
+                RecordingOrientation::Vertical => " · 9:16",
+                RecordingOrientation::Both => " · Horizontal + 9:16",
+            };
             ui.set_preview_active(!matches!(target, RecordingTarget::Camera { .. }));
             ui.set_preview_label(format!("{}{vertical_note}", target.label()).into());
 
@@ -924,7 +1142,7 @@ pub fn run() -> Result<()> {
                 };
 
                 let mut request = AudioRequest {
-                    video: path.clone(),
+                    video: audio_video_path,
                     source,
                     microphone,
                     system,
@@ -2261,20 +2479,47 @@ pub fn run() -> Result<()> {
             if ui.get_recording() {
                 return;
             }
-            let enabled = ui.get_vertical_enabled();
-            if enabled && ui.get_video_source() == 2 {
+            let vertical = vertical_settings_from_ui(&ui);
+            if vertical.enabled && ui.get_video_source() == 2 {
                 spawn_face_model_warmup();
             }
             persist(&ui, &layouts, active.get(), &desktop_icon_entries);
             preview_dirty.store(true, Ordering::Relaxed);
             ui.set_status_text(
-                if enabled {
-                    "Modo vertical (9:16 · 1080×1920) ativado."
-                } else {
-                    "Modo horizontal (padrão) restaurado."
+                match vertical.orientation() {
+                    RecordingOrientation::Horizontal => "Modo horizontal (padrão) restaurado.",
+                    RecordingOrientation::Vertical => "Modo vertical (9:16 · 1080×1920) ativado.",
+                    RecordingOrientation::Both => {
+                        "Gravação simultânea (Horizontal + Vertical) ativada — consome mais recursos e pode causar lentidão."
+                    }
                 }
                 .into(),
             );
+        }
+    });
+
+    ui.on_dual_preview_changed({
+        let weak = ui.as_weak();
+        let window_visible = window_visible.clone();
+        let preview_horizontal_enabled = preview_horizontal_enabled.clone();
+        let preview_vertical_enabled = preview_vertical_enabled.clone();
+        let preview_client = preview_client.clone();
+        let preview_shown = preview_shown.clone();
+        let preview_dirty = preview_dirty.clone();
+
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let show_vertical = ui.get_dual_preview_vertical();
+            if ui.get_recording() {
+                let show_preview =
+                    window_visible.load(Ordering::Acquire) && !ui.window().is_minimized();
+                preview_horizontal_enabled.store(show_preview && !show_vertical, Ordering::Relaxed);
+                preview_vertical_enabled.store(show_preview && show_vertical, Ordering::Relaxed);
+                preview_client.buffer.clear();
+                preview_shown.set(0);
+            } else {
+                preview_dirty.store(true, Ordering::Relaxed);
+            }
         }
     });
 
@@ -3171,8 +3416,9 @@ fn pip_max_size_for_overlay(
     overlay: &CameraOverlay,
     vertical: &VerticalSettings,
 ) -> Option<(u32, u32)> {
-    // No modo dividido a webcam ocupa toda a largura (1080px): mantém resolução cheia.
-    if vertical.enabled && vertical.pip_style != VerticalPipStyle::Floating {
+    // No modo dividido com câmera a webcam ocupa toda a largura (1080px): mantém resolução cheia.
+    // Quando o painel dividido usa imagem estática (ex.: modo simultâneo), a webcam só vai ao PiP horizontal.
+    if vertical.is_split() && !vertical.uses_split_image() {
         return None;
     }
     (overlay.enabled && overlay.size_percent <= PIP_DOWNSCALE_MAX_PERCENT)
@@ -3483,11 +3729,76 @@ fn sync_layouts(
     sync_selected_layout(ui, tray, floating, layouts, active);
 }
 
+/// Sessão de gravação ativa: um único pipeline (horizontal ou vertical) ou
+/// dois pipelines simultâneos compartilhando o mesmo relógio.
+enum RecordingSession {
+    Single(RecordingHandle),
+    Dual {
+        horizontal: RecordingHandle,
+        vertical: RecordingHandle,
+    },
+}
+
+impl RecordingSession {
+    fn mark_end_at(&self, at: Instant) {
+        match self {
+            Self::Single(handle) => handle.mark_end_at(at),
+            Self::Dual {
+                horizontal,
+                vertical,
+            } => {
+                horizontal.mark_end_at(at);
+                vertical.mark_end_at(at);
+            }
+        }
+    }
+
+    fn abort(self) -> Result<()> {
+        match self {
+            Self::Single(handle) => handle.abort(),
+            Self::Dual {
+                horizontal,
+                vertical,
+            } => {
+                let h = horizontal.abort();
+                let v = vertical.abort();
+                h.and(v)
+            }
+        }
+    }
+}
+
+/// Contadores de descarte da sessão ativa (simples ou dupla).
+enum SessionStats {
+    Single(Arc<PipelineStats>),
+    Dual {
+        horizontal: Arc<PipelineStats>,
+        vertical: Arc<PipelineStats>,
+        vertical_worker_dropped: Arc<AtomicU64>,
+    },
+}
+
+impl SessionStats {
+    fn dropped(&self) -> u64 {
+        match self {
+            Self::Single(stats) => stats.dropped(),
+            Self::Dual {
+                horizontal,
+                vertical,
+                vertical_worker_dropped,
+            } => horizontal
+                .dropped()
+                .saturating_add(vertical.dropped())
+                .saturating_add(vertical_worker_dropped.load(Ordering::Relaxed)),
+        }
+    }
+}
+
 fn finalize_recording_files(
     capture_worker: Option<CaptureWorker>,
     desktop_icons: &DesktopIcons,
     audio_session: Option<AudioSession>,
-    handle: RecordingHandle,
+    session: RecordingSession,
     separate: bool,
     container: Container,
     stop_at: Instant,
@@ -3513,13 +3824,94 @@ fn finalize_recording_files(
     }
 
     let audio_result = audio_session.map(|session| session.stop_at(Some(stop_at)));
-    let video_result = handle.finish();
 
-    match video_result {
-        Ok(summary) => {
-            let output = summary.encoder.output.clone();
+    match session {
+        RecordingSession::Single(handle) => match handle.finish() {
+            Ok(summary) => {
+                let output = summary.encoder.output.clone();
+                let mut note = String::new();
+
+                match audio_result {
+                    Some(Ok(audios)) if !audios.is_empty() => {
+                        let paths: Vec<PathBuf> =
+                            audios.iter().map(|audio| audio.output.clone()).collect();
+
+                        if separate {
+                            let names = paths
+                                .iter()
+                                .map(|path| path.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            note = format!(" · áudio em {names}");
+                        } else {
+                            match audio::mux_into_video(&output, &paths, container) {
+                                Ok(_) => note = " · áudio junto ao vídeo".to_string(),
+                                Err(err) => note = format!(" · áudio mantido separado ({err})"),
+                            }
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(err)) => note = format!(" · áudio com erro: {err:#}"),
+                    None => {}
+                }
+
+                // Tamanho final (muda quando o áudio é juntado).
+                let bytes = std::fs::metadata(&output)
+                    .map(|meta| meta.len())
+                    .unwrap_or(summary.encoder.bytes);
+
+                let message = format!(
+                    "Salvo em {} · {} frames · {:.1} MB · {} descartados{note}",
+                    output.display(),
+                    summary.encoder.frames_written,
+                    bytes as f64 / 1_048_576.0,
+                    summary.frames_dropped
+                );
+                (message, None)
+            }
+            Err(err) => (
+                String::new(),
+                Some(format!("Falha ao finalizar a gravação: {err}")),
+            ),
+        },
+        RecordingSession::Dual {
+            horizontal,
+            vertical,
+        } => {
+            // Finaliza os dois encoders FFmpeg em paralelo para reduzir a espera ao parar.
+            let (h_result, v_result) = std::thread::scope(|scope| {
+                let h_join = scope.spawn(|| horizontal.finish());
+                let v_res = vertical.finish();
+                let h_res = h_join.join().unwrap_or_else(|_| {
+                    Err(anyhow::anyhow!(
+                        "thread de finalização horizontal entrou em pânico"
+                    ))
+                });
+                (h_res, v_res)
+            });
+
+            let mut saved: Vec<(&'static str, RecordingSummary)> = Vec::new();
+            let mut failures: Vec<String> = Vec::new();
+            match h_result {
+                Ok(summary) => saved.push(("horizontal", summary)),
+                Err(err) => failures.push(format!("horizontal: {err}")),
+            }
+            match v_result {
+                Ok(summary) => saved.push(("vertical", summary)),
+                Err(err) => failures.push(format!("vertical: {err}")),
+            }
+
+            if saved.is_empty() {
+                return (
+                    String::new(),
+                    Some(format!(
+                        "Falha ao finalizar a gravação simultânea ({})",
+                        failures.join("; ")
+                    )),
+                );
+            }
+
             let mut note = String::new();
-
             match audio_result {
                 Some(Ok(audios)) if !audios.is_empty() => {
                     let paths: Vec<PathBuf> =
@@ -3533,8 +3925,18 @@ fn finalize_recording_files(
                             .join(", ");
                         note = format!(" · áudio em {names}");
                     } else {
-                        match audio::mux_into_video(&output, &paths, container) {
-                            Ok(_) => note = " · áudio junto ao vídeo".to_string(),
+                        let targets: Vec<&Path> = saved
+                            .iter()
+                            .map(|(_, summary)| summary.encoder.output.as_path())
+                            .collect();
+                        match audio::mux_into_videos(&targets, &paths, container) {
+                            Ok(()) => {
+                                note = if targets.len() == 2 {
+                                    " · áudio nos dois vídeos".to_string()
+                                } else {
+                                    " · áudio junto ao vídeo".to_string()
+                                };
+                            }
                             Err(err) => note = format!(" · áudio mantido separado ({err})"),
                         }
                     }
@@ -3544,24 +3946,38 @@ fn finalize_recording_files(
                 None => {}
             }
 
-            // Tamanho final (muda quando o áudio é juntado).
-            let bytes = std::fs::metadata(&output)
-                .map(|meta| meta.len())
-                .unwrap_or(summary.encoder.bytes);
+            if !failures.is_empty() {
+                note.push_str(&format!(" · falha em {}", failures.join("; ")));
+            }
 
+            let mut parts: Vec<String> = Vec::with_capacity(saved.len());
+            let mut total_dropped: u64 = 0;
+            for (_, summary) in &saved {
+                total_dropped = total_dropped.saturating_add(summary.frames_dropped);
+                let output = &summary.encoder.output;
+                let bytes = std::fs::metadata(output)
+                    .map(|meta| meta.len())
+                    .unwrap_or(summary.encoder.bytes);
+                let name = output
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| output.display().to_string());
+                parts.push(format!("{name} ({:.1} MB)", bytes as f64 / 1_048_576.0));
+            }
+
+            let dir_hint = saved[0]
+                .1
+                .encoder
+                .output
+                .parent()
+                .map(|p| format!(" em {}", p.display()))
+                .unwrap_or_default();
             let message = format!(
-                "Salvo em {} · {} frames · {:.1} MB · {} descartados{note}",
-                output.display(),
-                summary.encoder.frames_written,
-                bytes as f64 / 1_048_576.0,
-                summary.frames_dropped
+                "Salvos{dir_hint}: {} · {total_dropped} descartados{note}",
+                parts.join(" e ")
             );
             (message, None)
         }
-        Err(err) => (
-            String::new(),
-            Some(format!("Falha ao finalizar a gravação: {err}")),
-        ),
     }
 }
 
@@ -3727,12 +4143,17 @@ impl EnvPrep {
     }
 }
 
-/// Sink estável da gravação (horizontal ou vertical 9:16).
+/// Sink estável da gravação (horizontal, vertical 9:16 ou ambos simultaneamente).
 #[derive(Clone)]
 enum RecordingSink {
     Horizontal(Arc<SwitchSink>),
     Vertical {
         sink: Arc<VerticalSink>,
+        tracked_target: Arc<RwLock<Option<CaptureTarget>>>,
+    },
+    Dual {
+        dual: Arc<DualSink>,
+        vertical: Arc<VerticalSink>,
         tracked_target: Arc<RwLock<Option<CaptureTarget>>>,
     },
 }
@@ -3742,6 +4163,7 @@ impl RecordingSink {
         match self {
             Self::Horizontal(sink) => sink.handle(),
             Self::Vertical { sink, .. } => sink.screen_handle(),
+            Self::Dual { dual, .. } => dual.screen_handle(),
         }
     }
 
@@ -3749,24 +4171,31 @@ impl RecordingSink {
         match self {
             Self::Horizontal(sink) => sink.handle(),
             Self::Vertical { sink, .. } => sink.camera_main_handle(),
+            Self::Dual { dual, .. } => dual.camera_main_handle(),
         }
     }
 
     fn update_tracked_target(&self, target: &RecordingTarget) {
-        if let Self::Vertical {
-            sink,
-            tracked_target,
-        } = self
-        {
-            let next = match target {
-                RecordingTarget::Screen { target, .. } => Some(*target),
-                RecordingTarget::Camera { .. } => None,
-            };
-            if let Ok(mut guard) = tracked_target.write() {
-                *guard = next;
-            }
-            sink.reset_tracking();
+        let (sink, tracked_target) = match self {
+            Self::Horizontal(_) => return,
+            Self::Vertical {
+                sink,
+                tracked_target,
+            } => (sink, tracked_target),
+            Self::Dual {
+                vertical,
+                tracked_target,
+                ..
+            } => (vertical, tracked_target),
+        };
+        let next = match target {
+            RecordingTarget::Screen { target, .. } => Some(*target),
+            RecordingTarget::Camera { .. } => None,
+        };
+        if let Ok(mut guard) = tracked_target.write() {
+            *guard = next;
         }
+        sink.reset_tracking();
     }
 }
 
@@ -3950,7 +4379,7 @@ impl SharedCamera {
 struct LiveRecording {
     sink: RecordingSink,
     target: RecordingTarget,
-    vertical_enabled: bool,
+    orientation: RecordingOrientation,
     /// Cadência da captura; o fps do arquivo é o do início.
     fps: u32,
     camera: SharedCamera,
@@ -3958,10 +4387,10 @@ struct LiveRecording {
 
 impl LiveRecording {
     fn label(&self) -> String {
-        if self.vertical_enabled {
-            format!("{} · 9:16", self.target.label())
-        } else {
-            self.target.label().to_string()
+        match self.orientation {
+            RecordingOrientation::Horizontal => self.target.label().to_string(),
+            RecordingOrientation::Vertical => format!("{} · 9:16", self.target.label()),
+            RecordingOrientation::Both => format!("{} · Horizontal + 9:16", self.target.label()),
         }
     }
 
@@ -4328,7 +4757,7 @@ fn switch_capture(
         return notes.join("");
     }
 
-    if overlay_config.enabled && !recording.camera.vertical_config.uses_split_image() {
+    if overlay_config.enabled && !recording.camera.vertical_config.suppresses_overlay_camera() {
         if let Some(camera) = overlay_camera.as_ref() {
             match recording.camera.ensure_open(camera, recording.fps) {
                 Ok(()) => {
@@ -4510,6 +4939,7 @@ struct PreviewRequest {
     overlay: Option<(CameraInfo, CameraOverlay)>,
     bg_removal: BackgroundRemoval,
     vertical: VerticalSettings,
+    preview_vertical: bool,
     split_image_gen: u64,
 }
 
@@ -4951,11 +5381,11 @@ impl PreviewRunner {
         };
         let prev_vertical_enabled = self
             .vertical_enabled
-            .swap(req.vertical.enabled, Ordering::AcqRel);
+            .swap(req.preview_vertical, Ordering::AcqRel);
         if let Ok(mut guard) = self.vertical_config.write() {
             *guard = req.vertical.clone();
         }
-        if prev_vertical_enabled != req.vertical.enabled {
+        if prev_vertical_enabled != req.preview_vertical {
             self.vertical_sink.reset_tracking();
         }
 
@@ -5265,18 +5695,29 @@ fn preview_request(
 
     let (_, source, mut label) = source?;
     let vertical = vertical_settings_from_ui(ui);
+    let preview_vertical =
+        vertical.enabled && (!vertical.simultaneous || ui.get_dual_preview_vertical());
     let overlay = match source {
-        PreviewSource::Screen(_) if !vertical.uses_split_image() => {
+        PreviewSource::Screen(_) if !vertical.suppresses_overlay_camera() => {
             overlay_for_recording(ui, cameras)
         }
         _ => None,
     };
 
-    if vertical.enabled {
-        label.push_str(" · 9:16");
+    match vertical.orientation() {
+        RecordingOrientation::Horizontal => {}
+        RecordingOrientation::Vertical => label.push_str(" · 9:16"),
+        RecordingOrientation::Both => {
+            label.push_str(if preview_vertical {
+                " · H+V (9:16)"
+            } else {
+                " · H+V (16:9)"
+            });
+        }
     }
 
-    if vertical.uses_split_image() && matches!(source, PreviewSource::Screen(_)) {
+    if preview_vertical && vertical.uses_split_image() && matches!(source, PreviewSource::Screen(_))
+    {
         if split_image_slot.has_image()
             && let Some(name) = split_image_display_name(vertical.split_image.as_deref())
         {
@@ -5292,6 +5733,7 @@ fn preview_request(
         overlay,
         bg_removal: background_removal_config(ui),
         vertical,
+        preview_vertical,
         split_image_gen: split_image_slot.generation(),
     })
 }
@@ -5392,8 +5834,9 @@ fn switch_layout_live(
 
     let target = recording_target(ui, displays, windows, cameras, worker.fps)?;
     // A sobreposição nunca aparece sobre a própria câmera nem quando o modo
-    // vertical dividido substitui a câmera por uma imagem estática.
-    let suppress_overlay_cam = vertical_settings_from_ui(ui).uses_split_image();
+    // somente vertical dividido substitui a câmera por uma imagem estática.
+    // No modo simultâneo, a câmera continua disponível para o vídeo horizontal.
+    let suppress_overlay_cam = vertical_settings_from_ui(ui).suppresses_overlay_camera();
     let camera = if layout.overlay.enabled
         && !suppress_overlay_cam
         && !matches!(target, RecordingTarget::Camera { .. })
@@ -5880,6 +6323,7 @@ fn load_and_apply_split_image(ui: &AppWindow, slot: &Arc<SplitImageSlot>, path: 
 
 fn apply_vertical_settings(ui: &AppWindow, vertical: &VerticalSettings) {
     ui.set_vertical_enabled(vertical.enabled);
+    ui.set_vertical_simultaneous(vertical.is_simultaneous());
     ui.set_vertical_smoothness(vertical.smoothness as f32);
     ui.set_vertical_deadzone(vertical.deadzone_percent as f32);
     ui.set_vertical_zoom(vertical.zoom_percent as f32);
@@ -5909,6 +6353,7 @@ fn vertical_settings_from_ui(ui: &AppWindow) -> VerticalSettings {
     };
     VerticalSettings {
         enabled: ui.get_vertical_enabled(),
+        simultaneous: ui.get_vertical_enabled() && ui.get_vertical_simultaneous(),
         smoothness: ui.get_vertical_smoothness().round().clamp(0.0, 100.0) as u32,
         deadzone_percent: ui.get_vertical_deadzone().round().clamp(0.0, 50.0) as u32,
         zoom_percent: ui.get_vertical_zoom().round().clamp(100.0, 250.0) as u32,
@@ -6811,6 +7256,19 @@ mod tests {
             ..VerticalSettings::default()
         };
         assert_eq!(pip_max_size_for_overlay(&overlay, &vertical_split), None);
+
+        let dual_split_image = VerticalSettings {
+            enabled: true,
+            simultaneous: true,
+            pip_style: VerticalPipStyle::SplitScreenTop,
+            split_source: VerticalSplitSource::Image,
+            ..VerticalSettings::default()
+        };
+        assert_eq!(
+            pip_max_size_for_overlay(&overlay, &dual_split_image),
+            Some(PIP_MATTE_MAX_SIZE),
+            "no modo simultâneo com imagem dividida, a câmera só vai para o PiP horizontal"
+        );
     }
 
     #[test]
@@ -6889,6 +7347,58 @@ mod tests {
         assert!(
             find_any_layout_camera(&with_main_cam, std::slice::from_ref(&cam), true).is_some(),
             "layout somente de câmera ainda deve manter pré-aquecimento para troca ao vivo"
+        );
+    }
+
+    #[test]
+    fn dual_recording_keeps_overlay_camera_with_split_image() {
+        let cam = CameraInfo {
+            name: "Webcam USB".to_string(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            mode: None,
+            format: None,
+        };
+        let overlay_only = vec![RecordingLayout {
+            source: CaptureSource::Screen,
+            overlay: CameraOverlay {
+                enabled: true,
+                camera: Some("Webcam USB".to_string()),
+                ..CameraOverlay::default()
+            },
+            ..RecordingLayout::default()
+        }];
+        let vertical_only_image = VerticalSettings {
+            enabled: true,
+            simultaneous: false,
+            pip_style: VerticalPipStyle::SplitScreenTop,
+            split_source: VerticalSplitSource::Image,
+            ..VerticalSettings::default()
+        };
+        assert!(vertical_only_image.suppresses_overlay_camera());
+        assert!(
+            find_any_layout_camera(
+                &overlay_only,
+                std::slice::from_ref(&cam),
+                vertical_only_image.suppresses_overlay_camera()
+            )
+            .is_none()
+        );
+
+        let dual_with_image = VerticalSettings {
+            simultaneous: true,
+            ..vertical_only_image
+        };
+        assert!(!dual_with_image.suppresses_overlay_camera());
+        assert!(
+            find_any_layout_camera(
+                &overlay_only,
+                std::slice::from_ref(&cam),
+                dual_with_image.suppresses_overlay_camera()
+            )
+            .is_some(),
+            "no modo simultâneo, a webcam precisa permanecer disponível para o vídeo horizontal"
         );
     }
 }

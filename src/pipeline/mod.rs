@@ -96,7 +96,21 @@ pub struct RecordingClock {
     inner: Arc<SessionClock>,
 }
 
+impl Default for RecordingClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RecordingClock {
+    /// Cria um novo relógio de sessão para ser compartilhado entre um ou mais
+    /// pipelines simultâneos (ex.: horizontal + vertical).
+    pub fn new() -> Self {
+        Self {
+            inner: SessionClock::new(Instant::now()),
+        }
+    }
+
     /// Fixa a origem da linha do tempo na primeira chamada; chamadas seguintes
     /// são idempotentes e retornam a mesma âncora.
     pub fn anchor(&self, at: Instant) -> Instant {
@@ -105,6 +119,12 @@ impl RecordingClock {
 
     pub fn started(&self) -> Instant {
         self.inner.started()
+    }
+
+    /// Registra o instante final da sessão para todos os pipelines que
+    /// compartilham este relógio.
+    pub fn mark_end_at(&self, at: Instant) {
+        self.inner.mark_end_at(at);
     }
 }
 
@@ -362,6 +382,12 @@ impl Drop for RecordingHandle {
 
 /// Inicia a sessão: processo ffmpeg + thread de escrita + fila limitada.
 pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
+    start_with_clock(config, RecordingClock::new())
+}
+
+/// Inicia a sessão usando um [`RecordingClock`] compartilhado (permite manter
+/// dois pipelines simultâneos sincronizados no mesmo `t = 0` e `end_at`).
+pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Result<RecordingHandle> {
     if config.fps == 0 {
         bail!("fps inválido: 0");
     }
@@ -401,7 +427,7 @@ pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
     let (recycle_tx, recycle_rx) = bounded::<Vec<u8>>(capacity);
     let thread_recycle_tx = recycle_tx.clone();
 
-    let clock = SessionClock::new(Instant::now());
+    let clock = clock.inner;
     let stats = Arc::new(PipelineStats::default());
 
     let thread_stats = stats.clone();
@@ -736,5 +762,27 @@ mod tests {
 
         clock.mark_end_at(anchored_at + Duration::from_millis(350));
         assert_eq!(clock.end_duration(), Some(Duration::from_millis(350)));
+    }
+
+    #[test]
+    fn shared_clock_synchronizes_multiple_handles() {
+        let shared = super::RecordingClock::new();
+        let horizontal = shared.clone();
+        let vertical = shared.clone();
+
+        let anchor_at = Instant::now();
+        assert_eq!(horizontal.anchor(anchor_at), anchor_at);
+        assert_eq!(vertical.started(), anchor_at);
+
+        let end_at = anchor_at + Duration::from_millis(420);
+        shared.mark_end_at(end_at);
+        assert_eq!(
+            horizontal.inner.end_duration(),
+            Some(Duration::from_millis(420))
+        );
+        assert_eq!(
+            vertical.inner.end_duration(),
+            Some(Duration::from_millis(420))
+        );
     }
 }

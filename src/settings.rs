@@ -203,12 +203,26 @@ pub enum VerticalSplitImageFit {
     Contain,
 }
 
+/// Orientação dos arquivos gerados pela gravação.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecordingOrientation {
+    /// Grava apenas o vídeo horizontal na resolução nativa da fonte.
+    #[default]
+    Horizontal,
+    /// Grava apenas o vídeo vertical 9:16 (`1080×1920`).
+    Vertical,
+    /// Grava horizontal e vertical simultaneamente em dois arquivos sincronizados.
+    Both,
+}
+
 /// Preferências globais do modo de gravação vertical (9:16 — Reels/TikTok/Shorts).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VerticalSettings {
-    /// `true` = grava e pré-visualiza em 9:16 (1080×1920) seguindo o cursor.
+    /// `true` = habilita a saída vertical 9:16 (`1080×1920`) seguindo cursor/rosto.
     pub enabled: bool,
+    /// `true` (com `enabled = true`) = grava horizontal e vertical ao mesmo tempo.
+    pub simultaneous: bool,
     /// Suavidade do rastreamento do mouse (`0` = instantâneo, `100` = bem suave).
     pub smoothness: u32,
     /// Zona morta central em porcentagem da área recortada (`0..=50`).
@@ -248,6 +262,7 @@ impl Default for VerticalSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            simultaneous: false,
             smoothness: default_vertical_smoothness(),
             deadzone_percent: default_vertical_deadzone(),
             zoom_percent: default_vertical_zoom(),
@@ -261,6 +276,48 @@ impl Default for VerticalSettings {
 }
 
 impl VerticalSettings {
+    /// Modo de orientação ativo (`Horizontal`, `Vertical` ou `Both`).
+    pub fn orientation(&self) -> RecordingOrientation {
+        match (self.enabled, self.simultaneous) {
+            (false, _) => RecordingOrientation::Horizontal,
+            (true, false) => RecordingOrientation::Vertical,
+            (true, true) => RecordingOrientation::Both,
+        }
+    }
+
+    /// Define os flags `enabled`/`simultaneous` a partir de uma orientação.
+    pub fn set_orientation(&mut self, orientation: RecordingOrientation) {
+        match orientation {
+            RecordingOrientation::Horizontal => {
+                self.enabled = false;
+                self.simultaneous = false;
+            }
+            RecordingOrientation::Vertical => {
+                self.enabled = true;
+                self.simultaneous = false;
+            }
+            RecordingOrientation::Both => {
+                self.enabled = true;
+                self.simultaneous = true;
+            }
+        }
+    }
+
+    /// `true` quando a sessão produz o vídeo horizontal (padrão ou simultâneo).
+    pub fn records_horizontal(&self) -> bool {
+        !self.enabled || self.simultaneous
+    }
+
+    /// `true` quando a sessão produz o vídeo vertical 9:16 (somente vertical ou simultâneo).
+    pub fn records_vertical(&self) -> bool {
+        self.enabled
+    }
+
+    /// `true` quando horizontal e vertical são gravados juntos.
+    pub fn is_simultaneous(&self) -> bool {
+        self.enabled && self.simultaneous
+    }
+
     /// `true` quando o modo vertical está ativo com tela dividida.
     pub fn is_split(&self) -> bool {
         self.enabled
@@ -276,8 +333,19 @@ impl VerticalSettings {
         self.is_split() && self.split_source == VerticalSplitSource::Image
     }
 
+    /// `true` quando a webcam de sobreposição (PiP) pode ser totalmente
+    /// dispensada: somente quando gravando exclusivamente em vertical dividido
+    /// com imagem estática. No modo simultâneo, a câmera ainda pode ser usada
+    /// como PiP no vídeo horizontal.
+    pub fn suppresses_overlay_camera(&self) -> bool {
+        self.uses_split_image() && !self.records_horizontal()
+    }
+
     /// Limita suavidade, zona morta, zoom e proporção dividida ao que a UI oferece.
     pub fn sanitized(mut self) -> Self {
+        if !self.enabled {
+            self.simultaneous = false;
+        }
         self.smoothness = self.smoothness.min(100);
         self.deadzone_percent = self.deadzone_percent.min(50);
         self.zoom_percent = self.zoom_percent.clamp(100, 250);
@@ -691,6 +759,7 @@ mod tests {
             desktop_icons_view: DesktopIconViewMode::Grid,
             vertical: VerticalSettings {
                 enabled: true,
+                simultaneous: true,
                 smoothness: 78,
                 deadzone_percent: 25,
                 zoom_percent: 145,
@@ -891,6 +960,7 @@ mod tests {
     fn vertical_settings_limits_are_clamped() {
         let clamped_high = VerticalSettings {
             enabled: true,
+            simultaneous: false,
             smoothness: 500,
             deadzone_percent: 90,
             zoom_percent: 999,
@@ -928,6 +998,52 @@ mod tests {
         assert_eq!(clamped_low.split_camera_percent, 25);
         assert!(!clamped_low.is_split());
         assert!(!clamped_low.uses_split_image());
+    }
+
+    #[test]
+    fn vertical_simultaneous_orientation_and_sanitization() {
+        let mut settings = VerticalSettings::default();
+        assert_eq!(settings.orientation(), RecordingOrientation::Horizontal);
+        assert!(settings.records_horizontal());
+        assert!(!settings.records_vertical());
+        assert!(!settings.is_simultaneous());
+
+        settings.set_orientation(RecordingOrientation::Vertical);
+        settings.pip_style = VerticalPipStyle::SplitScreenTop;
+        settings.split_source = VerticalSplitSource::Image;
+        assert_eq!(settings.orientation(), RecordingOrientation::Vertical);
+        assert!(!settings.records_horizontal());
+        assert!(settings.records_vertical());
+        assert!(!settings.is_simultaneous());
+        assert!(settings.uses_split_image());
+        assert!(settings.suppresses_overlay_camera());
+
+        settings.set_orientation(RecordingOrientation::Both);
+        assert_eq!(settings.orientation(), RecordingOrientation::Both);
+        assert!(settings.records_horizontal());
+        assert!(settings.records_vertical());
+        assert!(settings.is_simultaneous());
+        assert!(settings.uses_split_image());
+        assert!(
+            !settings.suppresses_overlay_camera(),
+            "no modo simultâneo a câmera sobreposta ainda é usada no vídeo horizontal"
+        );
+
+        // `enabled = false` sempre desliga `simultaneous` ao sanitizar.
+        let inconsistent = VerticalSettings {
+            enabled: false,
+            simultaneous: true,
+            ..VerticalSettings::default()
+        }
+        .sanitized();
+        assert!(!inconsistent.enabled);
+        assert!(!inconsistent.simultaneous);
+        assert_eq!(inconsistent.orientation(), RecordingOrientation::Horizontal);
+
+        // Retrocompatibilidade com JSON antigo sem o campo `simultaneous`.
+        let legacy: VerticalSettings = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert_eq!(legacy.orientation(), RecordingOrientation::Vertical);
+        assert!(!legacy.simultaneous);
     }
 
     #[test]

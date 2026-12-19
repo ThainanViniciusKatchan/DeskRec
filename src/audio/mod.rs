@@ -321,17 +321,55 @@ pub fn start(_request: &AudioRequest) -> Result<AudioSession> {
     bail!("captura de áudio ainda não implementada nesta plataforma")
 }
 
-/// Junta áudio e vídeo num único arquivo, substituindo o vídeo original.
-///
-/// Com uma faixa usa `-c copy` (sem recompressão). Com duas, mixa as faixas
-/// com `amix` e reencoda apenas o áudio, porque dois streams de áudio num só
-/// contêiner costumam resultar em só o primeiro sendo ouvido. Os `.m4a` são
-/// removidos ao final; em caso de falha eles são preservados.
-pub fn mux_into_video(video: &Path, audios: &[PathBuf], container: Container) -> Result<u64> {
-    if audios.is_empty() {
-        bail!("nenhuma faixa de áudio para juntar");
+/// Mixa duas ou mais faixas de áudio em um único arquivo AAC `.m4a` mantendo
+/// os ganhos aplicados em cada fonte (`normalize=0`).
+fn mix_audio_tracks(audios: &[PathBuf], output: &Path) -> Result<()> {
+    let mut cmd = ffmpeg_command();
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    for audio in audios {
+        cmd.arg("-i").arg(audio);
     }
 
+    let inputs: String = (0..audios.len())
+        .map(|index| format!("[{index}:a:0]"))
+        .collect();
+    let filter = format!(
+        "{inputs}amix=inputs={}:duration=longest:normalize=0[aout]",
+        audios.len()
+    );
+    cmd.args(["-filter_complex", &filter])
+        .args(["-map", "[aout]"])
+        .args(["-c:a", "aac", "-b:a", "192k"])
+        .args(["-f", "ipod"])
+        .arg(output)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let result = cmd.output().with_context(|| {
+        format!(
+            "falha ao executar `{}` para mixar as faixas de áudio",
+            ffmpeg_bin()
+        )
+    })?;
+
+    if !result.status.success() {
+        let _ = std::fs::remove_file(output);
+        bail!(
+            "ffmpeg falhou ao mixar as faixas de áudio: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        );
+    }
+
+    Ok(())
+}
+
+/// Junta `audios` em `video` substituindo o arquivo original, preservando os `.m4a`.
+fn mux_single_video_keep_audios(
+    video: &Path,
+    audios: &[PathBuf],
+    container: Container,
+) -> Result<u64> {
     let stem = video
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_string())
@@ -390,11 +428,82 @@ pub fn mux_into_video(video: &Path, audios: &[PathBuf], container: Container) ->
 
     std::fs::rename(&temp, video)
         .with_context(|| format!("não foi possível substituir {}", video.display()))?;
+
+    Ok(std::fs::metadata(video).map(|meta| meta.len()).unwrap_or(0))
+}
+
+/// Junta áudio e vídeo num único arquivo, substituindo o vídeo original.
+///
+/// Com uma faixa usa `-c copy` (sem recompressão). Com duas, mixa as faixas
+/// com `amix` e reencoda apenas o áudio, porque dois streams de áudio num só
+/// contêiner costumam resultar em só o primeiro sendo ouvido. Os `.m4a` são
+/// removidos ao final; em caso de falha eles são preservados.
+pub fn mux_into_video(video: &Path, audios: &[PathBuf], container: Container) -> Result<u64> {
+    if audios.is_empty() {
+        bail!("nenhuma faixa de áudio para juntar");
+    }
+
+    let bytes = mux_single_video_keep_audios(video, audios, container)?;
     for audio in audios {
         let _ = std::fs::remove_file(audio);
     }
 
-    Ok(std::fs::metadata(video).map(|meta| meta.len()).unwrap_or(0))
+    Ok(bytes)
+}
+
+/// Junta o mesmo conjunto de faixas de áudio em um ou mais vídeos (usado na
+/// gravação simultânea horizontal + vertical).
+///
+/// Quando há múltiplos vídeos e mais de uma faixa de áudio (`mic` + `sys`),
+/// executa o `amix` uma única vez em um `.m4a` temporário e aplica `-c copy`
+/// em cada vídeo, economizando CPU e tempo. Os `.m4a` originais só são
+/// removidos se **todos** os vídeos forem atualizados com sucesso.
+pub fn mux_into_videos(videos: &[&Path], audios: &[PathBuf], container: Container) -> Result<()> {
+    if videos.is_empty() {
+        bail!("nenhum vídeo informado para juntar o áudio");
+    }
+    if audios.is_empty() {
+        bail!("nenhuma faixa de áudio para juntar");
+    }
+
+    if videos.len() == 1 {
+        let _ = mux_into_video(videos[0], audios, container)?;
+        return Ok(());
+    }
+
+    let mixed_temp = if audios.len() > 1 {
+        let stem = videos[0]
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .unwrap_or_else(|| "deskrec".to_string());
+        let mixed = videos[0].with_file_name(format!("{stem}.mixed.m4a"));
+        mix_audio_tracks(audios, &mixed)?;
+        Some(mixed)
+    } else {
+        None
+    };
+
+    let result = (|| -> Result<()> {
+        let effective: &[PathBuf] = match mixed_temp.as_ref() {
+            Some(path) => std::slice::from_ref(path),
+            None => audios,
+        };
+        for video in videos {
+            let _ = mux_single_video_keep_audios(video, effective, container)?;
+        }
+        Ok(())
+    })();
+
+    if let Some(mixed) = mixed_temp {
+        let _ = std::fs::remove_file(mixed);
+    }
+
+    result?;
+
+    for audio in audios {
+        let _ = std::fs::remove_file(audio);
+    }
+    Ok(())
 }
 
 /// Espera um processo terminar, matando-o se estourar o prazo.
