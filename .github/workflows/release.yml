@@ -263,7 +263,6 @@ jobs:
           $msiDest = Join-Path $stageDir $msiName
           $exePath = Join-Path $workspace (Join-Path 'target' (Join-Path $env:TARGET 'release\deskrec.exe'))
           $sbomName = "DeskRec-$($env:VERSION)-sbom.cdx.json"
-          $sbomTemp = Join-Path $workspace 'deskrec-sbom.json'
           $sbomDest = Join-Path $stageDir $sbomName
 
           Copy-Item -LiteralPath $msiSource -Destination $msiDest
@@ -271,15 +270,15 @@ jobs:
           Copy-Item -LiteralPath (Join-Path $workspace 'LICENSE') -Destination (Join-Path $stageDir 'LICENSE')
           Copy-Item -LiteralPath (Join-Path $workspace 'models\README.md') -Destination (Join-Path $stageDir 'MODELS-README.md')
 
-          if (Test-Path -LiteralPath $sbomTemp) {
-            Remove-Item -LiteralPath $sbomTemp -Force
-          }
-          cargo cyclonedx --format json --spec-version 1.5 --target $env:TARGET --describe crate --override-filename deskrec-sbom
+          $beforeSbom = @(Get-ChildItem -LiteralPath $workspace -File | Where-Object { $_.Name -like '*.cdx.json' -or $_.Name -in @('bom.json', 'deskrec.json') } | Select-Object -ExpandProperty FullName)
+          cargo cyclonedx --format json --spec-version 1.5 --target $env:TARGET --describe crate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path -LiteralPath $sbomTemp -PathType Leaf)) {
-            throw "SBOM CycloneDX esperado não encontrado: $sbomTemp"
+          $sbomCandidates = @(Get-ChildItem -LiteralPath $workspace -File | Where-Object { ($_.Name -like '*.cdx.json' -or $_.Name -in @('bom.json', 'deskrec.json')) -and ($_.FullName -notin $beforeSbom) })
+          if ($sbomCandidates.Count -ne 1) {
+            $names = ($sbomCandidates | Select-Object -ExpandProperty Name) -join ', '
+            throw "Esperado exatamente 1 arquivo SBOM gerado em $workspace; encontrados: $names"
           }
-          Move-Item -LiteralPath $sbomTemp -Destination $sbomDest
+          Move-Item -LiteralPath $sbomCandidates[0].FullName -Destination $sbomDest
 
           $msiHash = (Get-FileHash -LiteralPath $msiDest -Algorithm SHA256).Hash.ToLowerInvariant()
           $exeHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
