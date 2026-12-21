@@ -3,15 +3,17 @@
 //! Mantém a textura capturada pelo WGC residente na VRAM e executa composição
 //! horizontal (com PiP arredondado), composição vertical 9:16 (crop seguindo o
 //! cursor, PiP flutuante ou modo dividido com câmera/imagem estática), conversão
-//! BT.601 para `NV12` e downscale de preview diretamente em Compute Shaders.
+//! BT.709 para `NV12` e downscale de preview diretamente em Compute Shaders.
 //!
 //! Tipos Win32/D3D11/COM permanecem estritamente confinados a este módulo e a
 //! `src/capture/windows.rs`.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
+use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, ID3DBlob,
@@ -19,16 +21,18 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS,
     D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SAMPLER_DESC,
-    D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Buffer, ID3D11ComputeShader,
-    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource, ID3D11SamplerState,
-    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext,
+    ID3D11Multithread, ID3D11Resource, ID3D11SamplerState, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11UnorderedAccessView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM,
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 use windows::core::{Interface, s};
 
 use super::Frame;
@@ -109,14 +113,14 @@ float3 sample_horizontal(uint px, uint py) {
 
 float rgb_to_y(float3 rgb) {
     float3 c = saturate(rgb) * 255.0;
-    float y = 16.0 + (66.0 * c.r + 129.0 * c.g + 25.0 * c.b + 128.0) / 256.0;
+    float y = 16.0 + (47.0 * c.r + 157.0 * c.g + 16.0 * c.b + 128.0) / 256.0;
     return saturate(y / 255.0);
 }
 
 float2 rgb_to_uv(float3 avg_rgb) {
     float3 c = saturate(avg_rgb) * 255.0;
-    float u = 128.0 + (-38.0 * c.r - 74.0 * c.g + 112.0 * c.b + 128.0) / 256.0;
-    float v = 128.0 + (112.0 * c.r - 94.0 * c.g - 18.0 * c.b + 128.0) / 256.0;
+    float u = 128.0 + (-26.0 * c.r - 86.0 * c.g + 112.0 * c.b + 128.0) / 256.0;
+    float v = 128.0 + (112.0 * c.r - 102.0 * c.g - 10.0 * c.b + 128.0) / 256.0;
     return float2(saturate(u / 255.0), saturate(v / 255.0));
 }
 
@@ -299,14 +303,14 @@ float3 sample_vertical(uint px, uint py) {
 
 float rgb_to_y(float3 rgb) {
     float3 c = saturate(rgb) * 255.0;
-    float y = 16.0 + (66.0 * c.r + 129.0 * c.g + 25.0 * c.b + 128.0) / 256.0;
+    float y = 16.0 + (47.0 * c.r + 157.0 * c.g + 16.0 * c.b + 128.0) / 256.0;
     return saturate(y / 255.0);
 }
 
 float2 rgb_to_uv(float3 avg_rgb) {
     float3 c = saturate(avg_rgb) * 255.0;
-    float u = 128.0 + (-38.0 * c.r - 74.0 * c.g + 112.0 * c.b + 128.0) / 256.0;
-    float v = 128.0 + (112.0 * c.r - 94.0 * c.g - 18.0 * c.b + 128.0) / 256.0;
+    float u = 128.0 + (-26.0 * c.r - 86.0 * c.g + 112.0 * c.b + 128.0) / 256.0;
+    float v = 128.0 + (112.0 * c.r - 102.0 * c.g - 10.0 * c.b + 128.0) / 256.0;
     return float2(saturate(u / 255.0), saturate(v / 255.0));
 }
 
@@ -354,9 +358,9 @@ void cs_nv12_to_preview_rgba(uint3 tid : SV_DispatchThreadID) {
     int sy = int((tid.y * src_h) / max(dst_h, 1u));
     float y = in_y.Load(int3(sx, sy, 0)) * 255.0 - 16.0;
     float2 uv = in_uv.Load(int3(sx / 2, sy / 2, 0)) * 255.0 - 128.0;
-    float r = saturate((1.164383 * y + 1.596027 * uv.y) / 255.0);
-    float g = saturate((1.164383 * y - 0.391762 * uv.x - 0.812968 * uv.y) / 255.0);
-    float b = saturate((1.164383 * y + 2.017232 * uv.x) / 255.0);
+    float r = saturate((1.164384 * y + 1.792741 * uv.y) / 255.0);
+    float g = saturate((1.164384 * y - 0.213249 * uv.x - 0.532909 * uv.y) / 255.0);
+    float b = saturate((1.164384 * y + 2.112402 * uv.x) / 255.0);
     out_rgba[tid.xy] = float4(r, g, b, 1.0);
 }
 "#;
@@ -556,13 +560,18 @@ pub(crate) fn probe_hardware_support() -> bool {
     })
 }
 
-/// Cria um frame `NV12` preto (BT.601 limited range: `Y = 16`, `UV = 128`).
+/// Cria um frame `NV12` preto (BT.709 limited range: `Y = 16`, `UV = 128`).
 pub(crate) fn make_black_nv12(width: u32, height: u32) -> Arc<Vec<u8>> {
     let y_len = width as usize * height as usize;
     let total = nv12_frame_bytes(width, height);
     let mut data = vec![128u8; total];
     data[..y_len].fill(16);
     Arc::new(data)
+}
+
+enum MapOutcome<'a> {
+    Ready(MappedRead<'a>),
+    StillDrawing,
 }
 
 struct MappedRead<'a> {
@@ -586,6 +595,48 @@ impl<'a> MappedRead<'a> {
             resource,
             mapped,
         })
+    }
+
+    fn try_map_nonblocking<T: Interface>(
+        context: &'a ID3D11DeviceContext,
+        texture: &T,
+    ) -> Result<MapOutcome<'a>> {
+        let resource: ID3D11Resource = texture.cast().context("cast para ID3D11Resource")?;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: `resource` é uma textura `D3D11_USAGE_STAGING` válida com `CPU_ACCESS_READ`;
+        // `D3D11_MAP_FLAG_DO_NOT_WAIT` evita bloquear a CPU caso a GPU ainda esteja gravando.
+        let res = unsafe {
+            context.Map(
+                &resource,
+                0,
+                D3D11_MAP_READ,
+                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                Some(&mut mapped),
+            )
+        };
+        match res {
+            Ok(()) => Ok(MapOutcome::Ready(Self {
+                context,
+                resource,
+                mapped,
+            })),
+            Err(err) if err.code() == DXGI_ERROR_WAS_STILL_DRAWING => Ok(MapOutcome::StillDrawing),
+            Err(err) if err.code() == E_INVALIDARG => {
+                // Fallback seguro caso o driver não suporte `DO_NOT_WAIT` em staging.
+                // SAFETY: mesmos invariantes de `map()`.
+                unsafe {
+                    context
+                        .Map(&resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        .context("ID3D11DeviceContext::Map (fallback)")?;
+                }
+                Ok(MapOutcome::Ready(Self {
+                    context,
+                    resource,
+                    mapped,
+                }))
+            }
+            Err(err) => Err(err).context("ID3D11DeviceContext::Map (DO_NOT_WAIT)"),
+        }
     }
 
     fn copy_rows_into(&self, row_bytes: usize, rows: usize, dst: &mut [u8]) -> Result<()> {
@@ -722,17 +773,212 @@ struct VerticalRenderKey {
     pip_radius_bits: u32,
 }
 
+const STAGING_RING_LEN: usize = 3;
+const PREVIEW_RING_LEN: usize = 2;
+
+#[derive(Clone)]
+struct Nv12StagingSlot {
+    y_staging: ID3D11Texture2D,
+    uv_staging: ID3D11Texture2D,
+}
+
+struct PendingNv12Slot {
+    slot_idx: usize,
+    gen_id: u64,
+    slot: Nv12StagingSlot,
+}
+
+pub(crate) struct CheckedOutNv12 {
+    width: u32,
+    height: u32,
+    must_wait: bool,
+    candidates: Vec<PendingNv12Slot>,
+    buf: Option<Vec<u8>>,
+    fallback: Option<(u64, Arc<Vec<u8>>)>,
+}
+
+impl CheckedOutNv12 {
+    fn harvest(self, context: &ID3D11DeviceContext) -> HarvestedNv12 {
+        let width = self.width;
+        let height = self.height;
+        if self.candidates.is_empty() {
+            return HarvestedNv12 {
+                width,
+                height,
+                frame: self.fallback,
+                fresh_frame: None,
+                freed_slots: Vec::new(),
+                still_drawing: Vec::new(),
+                unused_buf: self.buf,
+            };
+        }
+
+        let y_len = width as usize * height as usize;
+        let uv_w = width as usize / 2;
+        let uv_h = height as usize / 2;
+        let uv_row_bytes = uv_w * 2;
+        let total = nv12_frame_bytes(width, height);
+        let mut buf = self.buf.unwrap_or_else(|| vec![0u8; total]);
+        buf.resize(total, 0);
+
+        if self.must_wait {
+            let mut freed_slots: Vec<usize> = self.candidates.iter().map(|c| c.slot_idx).collect();
+            let Some(newest) = self.candidates.last() else {
+                freed_slots.clear();
+                return HarvestedNv12 {
+                    width,
+                    height,
+                    frame: self.fallback,
+                    fresh_frame: None,
+                    freed_slots,
+                    still_drawing: Vec::new(),
+                    unused_buf: Some(buf),
+                };
+            };
+            let copy_res = (|| -> Result<()> {
+                let mapped_y = MappedRead::map(context, &newest.slot.y_staging)?;
+                mapped_y.copy_rows_into(width as usize, height as usize, &mut buf[..y_len])?;
+                drop(mapped_y);
+                let mapped_uv = MappedRead::map(context, &newest.slot.uv_staging)?;
+                mapped_uv.copy_rows_into(uv_row_bytes, uv_h, &mut buf[y_len..total])?;
+                Ok(())
+            })();
+            return match copy_res {
+                Ok(()) => {
+                    let arc = Arc::new(buf);
+                    let pair = (newest.gen_id, arc);
+                    HarvestedNv12 {
+                        width,
+                        height,
+                        frame: Some(pair.clone()),
+                        fresh_frame: Some(pair),
+                        freed_slots,
+                        still_drawing: Vec::new(),
+                        unused_buf: None,
+                    }
+                }
+                Err(err) => {
+                    log::debug!("erro no readback NV12 inicial da GPU: {err:#}");
+                    HarvestedNv12 {
+                        width,
+                        height,
+                        frame: self.fallback,
+                        fresh_frame: None,
+                        freed_slots,
+                        still_drawing: Vec::new(),
+                        unused_buf: Some(buf),
+                    }
+                }
+            };
+        }
+
+        // Busca do mais recente pronto para o mais antigo: como o immediate context
+        // executa em FIFO, se `idx` já terminou, `0..=idx` também terminaram e
+        // evitamos `memcpy` desnecessário de quadros intermediários superados.
+        let mut chosen: Option<(usize, u64)> = None;
+        let mut failed_mask = [false; STAGING_RING_LEN];
+
+        for idx in (0..self.candidates.len()).rev() {
+            let cand = &self.candidates[idx];
+            match (
+                MappedRead::try_map_nonblocking(context, &cand.slot.y_staging),
+                MappedRead::try_map_nonblocking(context, &cand.slot.uv_staging),
+            ) {
+                (Ok(MapOutcome::Ready(mapped_y)), Ok(MapOutcome::Ready(mapped_uv))) => {
+                    let ok_y =
+                        mapped_y.copy_rows_into(width as usize, height as usize, &mut buf[..y_len]);
+                    drop(mapped_y);
+                    let ok_uv =
+                        mapped_uv.copy_rows_into(uv_row_bytes, uv_h, &mut buf[y_len..total]);
+                    drop(mapped_uv);
+                    match (ok_y, ok_uv) {
+                        (Ok(()), Ok(())) => {
+                            chosen = Some((idx, cand.gen_id));
+                            break;
+                        }
+                        (Err(err), _) | (_, Err(err)) => {
+                            log::debug!("falha ao copiar plano NV12 mapeado: {err:#}");
+                            if idx < failed_mask.len() {
+                                failed_mask[idx] = true;
+                            }
+                        }
+                    }
+                }
+                (Ok(MapOutcome::StillDrawing), _) | (_, Ok(MapOutcome::StillDrawing)) => {}
+                (Err(err), _) | (_, Err(err)) => {
+                    log::debug!("erro ao mapear staging NV12 (DO_NOT_WAIT): {err:#}");
+                    if idx < failed_mask.len() {
+                        failed_mask[idx] = true;
+                    }
+                }
+            }
+        }
+
+        let mut freed_slots = Vec::with_capacity(self.candidates.len());
+        let mut still_drawing = Vec::with_capacity(self.candidates.len());
+
+        if let Some((ready_idx, gen_id)) = chosen {
+            for (i, cand) in self.candidates.iter().enumerate() {
+                if i <= ready_idx || (i < failed_mask.len() && failed_mask[i]) {
+                    freed_slots.push(cand.slot_idx);
+                } else {
+                    still_drawing.push((cand.slot_idx, cand.gen_id));
+                }
+            }
+            let arc = Arc::new(buf);
+            let pair = (gen_id, arc);
+            HarvestedNv12 {
+                width,
+                height,
+                frame: Some(pair.clone()),
+                fresh_frame: Some(pair),
+                freed_slots,
+                still_drawing,
+                unused_buf: None,
+            }
+        } else {
+            for (i, cand) in self.candidates.iter().enumerate() {
+                if i < failed_mask.len() && failed_mask[i] {
+                    freed_slots.push(cand.slot_idx);
+                } else {
+                    still_drawing.push((cand.slot_idx, cand.gen_id));
+                }
+            }
+            HarvestedNv12 {
+                width,
+                height,
+                frame: self.fallback,
+                fresh_frame: None,
+                freed_slots,
+                still_drawing,
+                unused_buf: Some(buf),
+            }
+        }
+    }
+}
+
+pub(crate) struct HarvestedNv12 {
+    width: u32,
+    height: u32,
+    pub(crate) frame: Option<(u64, Arc<Vec<u8>>)>,
+    fresh_frame: Option<(u64, Arc<Vec<u8>>)>,
+    freed_slots: Vec<usize>,
+    still_drawing: Vec<(usize, u64)>,
+    unused_buf: Option<Vec<u8>>,
+}
+
 struct Nv12OutputTarget {
     width: u32,
     height: u32,
     y_tex: ID3D11Texture2D,
     y_uav: ID3D11UnorderedAccessView,
     y_srv: ID3D11ShaderResourceView,
-    y_staging: ID3D11Texture2D,
     uv_tex: ID3D11Texture2D,
     uv_uav: ID3D11UnorderedAccessView,
     uv_srv: ID3D11ShaderResourceView,
-    uv_staging: ID3D11Texture2D,
+    staging_ring: [Nv12StagingSlot; STAGING_RING_LEN],
+    free_slots: VecDeque<usize>,
+    pending_slots: VecDeque<(usize, u64)>,
     nv12_ring: Vec<Arc<Vec<u8>>>,
     last_frame: Option<(u64, Arc<Vec<u8>>)>,
 }
@@ -741,21 +987,33 @@ impl Nv12OutputTarget {
     fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
         let uv_w = width / 2;
         let uv_h = height / 2;
-        let (y_tex, y_uav, y_srv, y_staging) =
-            create_uav_srv_staging_pair(device, width, height, DXGI_FORMAT_R8_UNORM)?;
-        let (uv_tex, uv_uav, uv_srv, uv_staging) =
-            create_uav_srv_staging_pair(device, uv_w, uv_h, DXGI_FORMAT_R8G8_UNORM)?;
+        let (y_tex, y_uav, y_srv) =
+            create_uav_srv_pair(device, width, height, DXGI_FORMAT_R8_UNORM)?;
+        let (uv_tex, uv_uav, uv_srv) =
+            create_uav_srv_pair(device, uv_w, uv_h, DXGI_FORMAT_R8G8_UNORM)?;
+        let make_slot = || -> Result<Nv12StagingSlot> {
+            Ok(Nv12StagingSlot {
+                y_staging: create_staging_read(device, width, height, DXGI_FORMAT_R8_UNORM)?,
+                uv_staging: create_staging_read(device, uv_w, uv_h, DXGI_FORMAT_R8G8_UNORM)?,
+            })
+        };
+        let staging_ring = [make_slot()?, make_slot()?, make_slot()?];
+        let mut free_slots = VecDeque::with_capacity(STAGING_RING_LEN);
+        for idx in 0..STAGING_RING_LEN {
+            free_slots.push_back(idx);
+        }
         Ok(Self {
             width,
             height,
             y_tex,
             y_uav,
             y_srv,
-            y_staging,
             uv_tex,
             uv_uav,
             uv_srv,
-            uv_staging,
+            staging_ring,
+            free_slots,
+            pending_slots: VecDeque::with_capacity(STAGING_RING_LEN),
             nv12_ring: Vec::with_capacity(4),
             last_frame: None,
         })
@@ -775,42 +1033,187 @@ impl Nv12OutputTarget {
         vec![0u8; total]
     }
 
-    fn readback_nv12(&mut self, context: &ID3D11DeviceContext) -> Result<(u64, Arc<Vec<u8>>)> {
-        let y_len = self.width as usize * self.height as usize;
-        let uv_w = self.width as usize / 2;
-        let uv_h = self.height as usize / 2;
-        let uv_row_bytes = uv_w * 2;
-        let total = nv12_frame_bytes(self.width, self.height);
+    fn checkout_pending(&mut self) -> Vec<PendingNv12Slot> {
+        let mut out = Vec::with_capacity(self.pending_slots.len());
+        while let Some((slot_idx, gen_id)) = self.pending_slots.pop_front() {
+            out.push(PendingNv12Slot {
+                slot_idx,
+                gen_id,
+                slot: self.staging_ring[slot_idx].clone(),
+            });
+        }
+        out
+    }
 
+    fn enqueue_copy_to_slot(
+        &mut self,
+        context: &ID3D11DeviceContext,
+    ) -> Option<(usize, u64, Nv12StagingSlot)> {
+        let slot_idx = self.free_slots.pop_front()?;
+        let slot = self.staging_ring[slot_idx].clone();
         // SAFETY: texturas compatíveis em formato e dimensão.
         unsafe {
-            context.CopyResource(&self.y_staging, &self.y_tex);
-            context.CopyResource(&self.uv_staging, &self.uv_tex);
-        }
-
-        let mut buf = self.take_nv12_buf();
-        buf.resize(total, 0);
-
-        {
-            let mapped_y = MappedRead::map(context, &self.y_staging)?;
-            mapped_y.copy_rows_into(
-                self.width as usize,
-                self.height as usize,
-                &mut buf[..y_len],
-            )?;
-        }
-        {
-            let mapped_uv = MappedRead::map(context, &self.uv_staging)?;
-            mapped_uv.copy_rows_into(uv_row_bytes, uv_h, &mut buf[y_len..total])?;
-        }
-
-        let arc = Arc::new(buf);
-        if self.nv12_ring.len() < 4 {
-            self.nv12_ring.push(arc.clone());
+            context.CopyResource(&slot.y_staging, &self.y_tex);
+            context.CopyResource(&slot.uv_staging, &self.uv_tex);
         }
         let gen_id = Frame::next_generation();
-        self.last_frame = Some((gen_id, arc.clone()));
-        Ok((gen_id, arc))
+        Some((slot_idx, gen_id, slot))
+    }
+
+    fn commit_harvest(&mut self, harvested: HarvestedNv12) {
+        if self.width != harvested.width || self.height != harvested.height {
+            return;
+        }
+        for slot_idx in harvested.freed_slots {
+            self.free_slots.push_back(slot_idx);
+        }
+        for &(slot_idx, gen_id) in harvested.still_drawing.iter().rev() {
+            self.pending_slots.push_front((slot_idx, gen_id));
+        }
+        if let Some(buf) = harvested.unused_buf
+            && self.nv12_ring.len() < 4
+        {
+            self.nv12_ring.push(Arc::new(buf));
+        }
+        if let Some((gen_id, arc)) = harvested.fresh_frame {
+            if self.nv12_ring.len() < 4 {
+                self.nv12_ring.push(arc.clone());
+            }
+            self.last_frame = Some((gen_id, arc));
+        }
+    }
+
+    #[cfg(test)]
+    fn readback_nv12_sync(&mut self, context: &ID3D11DeviceContext) -> Result<(u64, Arc<Vec<u8>>)> {
+        let mut candidates = self.checkout_pending();
+        let Some((slot_idx, gen_id, slot)) = self.enqueue_copy_to_slot(context) else {
+            bail!("anel de staging NV12 sem slots livres para readback síncrono");
+        };
+        candidates.push(PendingNv12Slot {
+            slot_idx,
+            gen_id,
+            slot,
+        });
+        let checked = CheckedOutNv12 {
+            width: self.width,
+            height: self.height,
+            must_wait: true,
+            buf: Some(self.take_nv12_buf()),
+            candidates,
+            fallback: self.last_frame.clone(),
+        };
+        let harvested = checked.harvest(context);
+        let result = harvested
+            .fresh_frame
+            .clone()
+            .ok_or_else(|| anyhow!("falha ao coletar quadro NV12 síncrono"))?;
+        self.commit_harvest(harvested);
+        Ok(result)
+    }
+}
+
+pub(crate) struct CheckedOutPreview {
+    width: u32,
+    height: u32,
+    candidates: Vec<(usize, ID3D11Texture2D)>,
+    buf: Option<Vec<u8>>,
+}
+
+pub(crate) struct HarvestedPreview {
+    width: u32,
+    height: u32,
+    pub(crate) rgba: Option<(u32, u32, Vec<u8>)>,
+    freed_slots: Vec<usize>,
+    still_drawing: Vec<usize>,
+    unused_buf: Option<Vec<u8>>,
+}
+
+impl CheckedOutPreview {
+    fn harvest(self, context: &ID3D11DeviceContext) -> HarvestedPreview {
+        let width = self.width;
+        let height = self.height;
+        if self.candidates.is_empty() {
+            return HarvestedPreview {
+                width,
+                height,
+                rgba: None,
+                freed_slots: Vec::new(),
+                still_drawing: Vec::new(),
+                unused_buf: self.buf,
+            };
+        }
+
+        let total = width as usize * height as usize * 4;
+        let mut buf = self.buf.unwrap_or_else(|| vec![0u8; total]);
+        buf.resize(total, 0);
+
+        let mut chosen_idx: Option<usize> = None;
+        let mut failed_mask = [false; PREVIEW_RING_LEN];
+        for idx in (0..self.candidates.len()).rev() {
+            let (_, ref staging) = self.candidates[idx];
+            match MappedRead::try_map_nonblocking(context, staging) {
+                Ok(MapOutcome::Ready(mapped)) => {
+                    let ok = mapped.copy_rows_into(width as usize * 4, height as usize, &mut buf);
+                    drop(mapped);
+                    match ok {
+                        Ok(()) => {
+                            chosen_idx = Some(idx);
+                            break;
+                        }
+                        Err(err) => {
+                            log::debug!("erro ao copiar preview RGBA mapeado: {err:#}");
+                            if idx < failed_mask.len() {
+                                failed_mask[idx] = true;
+                            }
+                        }
+                    }
+                }
+                Ok(MapOutcome::StillDrawing) => {}
+                Err(err) => {
+                    log::debug!("erro ao mapear preview staging (DO_NOT_WAIT): {err:#}");
+                    if idx < failed_mask.len() {
+                        failed_mask[idx] = true;
+                    }
+                }
+            }
+        }
+
+        let mut freed_slots = Vec::with_capacity(self.candidates.len());
+        let mut still_drawing = Vec::with_capacity(self.candidates.len());
+
+        if let Some(ready_idx) = chosen_idx {
+            for (i, &(slot_idx, _)) in self.candidates.iter().enumerate() {
+                if i <= ready_idx || (i < failed_mask.len() && failed_mask[i]) {
+                    freed_slots.push(slot_idx);
+                } else {
+                    still_drawing.push(slot_idx);
+                }
+            }
+            HarvestedPreview {
+                width,
+                height,
+                rgba: Some((width, height, buf)),
+                freed_slots,
+                still_drawing,
+                unused_buf: None,
+            }
+        } else {
+            for (i, &(slot_idx, _)) in self.candidates.iter().enumerate() {
+                if i < failed_mask.len() && failed_mask[i] {
+                    freed_slots.push(slot_idx);
+                } else {
+                    still_drawing.push(slot_idx);
+                }
+            }
+            HarvestedPreview {
+                width,
+                height,
+                rgba: None,
+                freed_slots,
+                still_drawing,
+                unused_buf: Some(buf),
+            }
+        }
     }
 }
 
@@ -819,8 +1222,12 @@ struct PreviewTarget {
     height: u32,
     rgba_tex: ID3D11Texture2D,
     rgba_uav: ID3D11UnorderedAccessView,
-    rgba_staging: ID3D11Texture2D,
+    staging_ring: [ID3D11Texture2D; PREVIEW_RING_LEN],
+    free_slots: VecDeque<usize>,
+    pending_slots: VecDeque<usize>,
+    #[cfg(test)]
     rgba_scratch: Vec<u8>,
+    async_buf: Option<Vec<u8>>,
 }
 
 impl PreviewTarget {
@@ -856,15 +1263,50 @@ impl PreviewTarget {
                 .context("CreateUnorderedAccessView (preview)")?;
         }
         let rgba_uav = rgba_uav.ok_or_else(|| anyhow!("UAV preview vazia"))?;
-        let rgba_staging = create_staging_read(device, width, height, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+        let staging_ring = [
+            create_staging_read(device, width, height, DXGI_FORMAT_R8G8B8A8_UNORM)?,
+            create_staging_read(device, width, height, DXGI_FORMAT_R8G8B8A8_UNORM)?,
+        ];
+        let mut free_slots = VecDeque::with_capacity(PREVIEW_RING_LEN);
+        for idx in 0..PREVIEW_RING_LEN {
+            free_slots.push_back(idx);
+        }
+        let byte_len = width as usize * height as usize * 4;
         Ok(Self {
             width,
             height,
             rgba_tex,
             rgba_uav,
-            rgba_staging,
-            rgba_scratch: vec![0u8; width as usize * height as usize * 4],
+            staging_ring,
+            free_slots,
+            pending_slots: VecDeque::with_capacity(PREVIEW_RING_LEN),
+            #[cfg(test)]
+            rgba_scratch: vec![0u8; byte_len],
+            async_buf: Some(vec![0u8; byte_len]),
         })
+    }
+
+    fn checkout_pending(&mut self) -> Vec<(usize, ID3D11Texture2D)> {
+        let mut out = Vec::with_capacity(self.pending_slots.len());
+        while let Some(slot_idx) = self.pending_slots.pop_front() {
+            out.push((slot_idx, self.staging_ring[slot_idx].clone()));
+        }
+        out
+    }
+
+    fn commit_harvest(&mut self, harvested: HarvestedPreview) {
+        if self.width != harvested.width || self.height != harvested.height {
+            return;
+        }
+        for slot_idx in harvested.freed_slots {
+            self.free_slots.push_back(slot_idx);
+        }
+        for &slot_idx in harvested.still_drawing.iter().rev() {
+            self.pending_slots.push_front(slot_idx);
+        }
+        if let Some(buf) = harvested.unused_buf {
+            self.async_buf = Some(buf);
+        }
     }
 }
 
@@ -899,7 +1341,7 @@ fn create_staging_read(
     tex.ok_or_else(|| anyhow!("staging texture retornou None"))
 }
 
-fn create_uav_srv_staging_pair(
+fn create_uav_srv_pair(
     device: &ID3D11Device,
     width: u32,
     height: u32,
@@ -908,7 +1350,6 @@ fn create_uav_srv_staging_pair(
     ID3D11Texture2D,
     ID3D11UnorderedAccessView,
     ID3D11ShaderResourceView,
-    ID3D11Texture2D,
 )> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
@@ -952,8 +1393,7 @@ fn create_uav_srv_staging_pair(
     }
     let srv = srv.ok_or_else(|| anyhow!("SRV de plano NV12 retornou None"))?;
 
-    let staging = create_staging_read(device, width, height, format)?;
-    Ok((tex, uav, srv, staging))
+    Ok((tex, uav, srv))
 }
 
 fn create_constant_buffer<T>(device: &ID3D11Device) -> Result<ID3D11Buffer> {
@@ -1008,6 +1448,55 @@ pub(crate) enum PreviewBranch {
     Vertical,
 }
 
+/// Especificação completa de um tick assíncrono do compositor GPU (submissão sob
+/// lock curto → `harvest` fora do lock → `commit` sob lock curto).
+pub(crate) struct GpuAsyncTickSpec<'a> {
+    pub(crate) horizontal: Option<(u32, u32)>,
+    pub(crate) vertical: Option<(u32, u32, GpuVerticalSpec<'a>)>,
+    pub(crate) overlay: &'a CameraOverlay,
+    pub(crate) camera: Option<&'a CameraFrame>,
+    pub(crate) dispatch_preview: Option<(PreviewBranch, u32, u32)>,
+    pub(crate) harvest_preview: bool,
+}
+
+/// Trabalho pendente destacado do compositor para leitura (`Map` + `memcpy`)
+/// fora do `Mutex` compartilhado com o callback WGC.
+pub(crate) struct GpuAsyncSubmission {
+    context: ID3D11DeviceContext,
+    horizontal: Option<CheckedOutNv12>,
+    vertical: Option<CheckedOutNv12>,
+    preview: Option<CheckedOutPreview>,
+    pub(crate) preview_dispatched: bool,
+}
+
+impl GpuAsyncSubmission {
+    /// Executa `Map(DO_NOT_WAIT)` e cópia para `Vec<u8>` fora do lock da sessão.
+    pub(crate) fn harvest(self) -> GpuAsyncHarvest {
+        let horizontal = self.horizontal.map(|c| c.harvest(&self.context));
+        let vertical = self.vertical.map(|c| c.harvest(&self.context));
+        let preview = self.preview.map(|c| c.harvest(&self.context));
+        GpuAsyncHarvest {
+            horizontal,
+            vertical,
+            preview,
+        }
+    }
+}
+
+/// Resultado coletado fora do lock pronto para devolução dos slots ao anel.
+pub(crate) struct GpuAsyncHarvest {
+    horizontal: Option<HarvestedNv12>,
+    vertical: Option<HarvestedNv12>,
+    preview: Option<HarvestedPreview>,
+}
+
+/// Resultado final de um tick assíncrono após `commit_async_tick`.
+pub(crate) struct GpuAsyncTickOutput {
+    pub(crate) horizontal: Option<(u64, Arc<Vec<u8>>)>,
+    pub(crate) vertical: Option<(u64, Arc<Vec<u8>>)>,
+    pub(crate) preview: Option<(u32, u32, Vec<u8>)>,
+}
+
 /// Compositor D3D11 persistente ligado ao device/context da sessão WGC.
 pub(crate) struct D3D11GpuCompositor {
     device: ID3D11Device,
@@ -1035,12 +1524,14 @@ impl D3D11GpuCompositor {
     pub(crate) fn new(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {
         let bytecode = compiled_shaders().map_err(|msg| anyhow!("{msg}"))?;
 
-        if let Ok(mt) = context.cast::<ID3D11Multithread>() {
-            // SAFETY: habilita proteção multithread nativa no immediate context
-            // compartilhado entre WGC e thread pacer.
-            unsafe {
-                let _ = mt.SetMultithreadProtected(true);
-            }
+        let mt = context
+            .cast::<ID3D11Multithread>()
+            .or_else(|_| device.cast::<ID3D11Multithread>())
+            .context("ID3D11Multithread indisponível no device/context D3D11")?;
+        // SAFETY: habilita proteção multithread nativa no immediate context
+        // compartilhado entre callback WGC (`CopyResource`) e thread pacer (`Map`/`Unmap`).
+        unsafe {
+            let _ = mt.SetMultithreadProtected(true);
         }
 
         let mut cs_horizontal = None;
@@ -1300,18 +1791,47 @@ impl D3D11GpuCompositor {
         Ok(())
     }
 
-    /// Renderiza o quadro horizontal em `NV12` diretamente na GPU.
-    /// Retorna `(generation, arc_nv12, re_rendered)`.
-    pub(crate) fn render_horizontal_nv12(
+    fn ensure_h_target(&mut self, out_w: u32, out_h: u32) -> Result<()> {
+        if out_w < 2 || out_h < 2 || !out_w.is_multiple_of(2) || !out_h.is_multiple_of(2) {
+            bail!("saída horizontal GPU requer dimensões pares: {out_w}x{out_h}");
+        }
+        let needs_target = self
+            .h_target
+            .as_ref()
+            .is_none_or(|t| t.width != out_w || t.height != out_h);
+        if needs_target {
+            self.h_target = Some(Nv12OutputTarget::new(&self.device, out_w, out_h)?);
+            self.h_last_key = None;
+        }
+        Ok(())
+    }
+
+    fn ensure_v_target(&mut self, out_w: u32, out_h: u32) -> Result<()> {
+        if out_w < 2 || out_h < 2 || !out_w.is_multiple_of(2) || !out_h.is_multiple_of(2) {
+            bail!("saída vertical GPU requer dimensões pares: {out_w}x{out_h}");
+        }
+        let needs_target = self
+            .v_target
+            .as_ref()
+            .is_none_or(|t| t.width != out_w || t.height != out_h);
+        if needs_target {
+            self.v_target = Some(Nv12OutputTarget::new(&self.device, out_w, out_h)?);
+            self.v_last_key = None;
+        }
+        Ok(())
+    }
+
+    /// Despacha o shader horizontal caso a chave tenha mudado e haja slot livre
+    /// no anel de staging. Retorna `Ok(true)` quando um novo quadro foi gerado
+    /// em `h_target.{y_tex, uv_tex}`.
+    fn dispatch_horizontal_if_needed(
         &mut self,
         out_w: u32,
         out_h: u32,
         overlay: &CameraOverlay,
         camera: Option<&CameraFrame>,
-    ) -> Result<(u64, Arc<Vec<u8>>, bool)> {
-        if out_w < 2 || out_h < 2 || !out_w.is_multiple_of(2) || !out_h.is_multiple_of(2) {
-            bail!("saída horizontal GPU requer dimensões pares: {out_w}x{out_h}");
-        }
+    ) -> Result<bool> {
+        self.ensure_h_target(out_w, out_h)?;
         let (src_w, src_h) = self
             .source_size()
             .ok_or_else(|| anyhow!("sem textura de origem carregada na GPU"))?;
@@ -1346,24 +1866,16 @@ impl D3D11GpuCompositor {
             pip_radius_bits: pip_radius.to_bits(),
         };
 
-        if self.h_last_key == Some(key)
-            && let Some(target) = &self.h_target
-            && target.width == out_w
-            && target.height == out_h
-            && let Some((gen_id, arc)) = &target.last_frame
-        {
-            return Ok((*gen_id, arc.clone(), false));
+        let has_free_slot = self
+            .h_target
+            .as_ref()
+            .is_some_and(|t| !t.free_slots.is_empty());
+        if self.h_last_key == Some(key) || !has_free_slot {
+            return Ok(false);
         }
 
         if pip_rect.is_some() {
             self.ensure_camera_texture(camera)?;
-        }
-        let needs_target = self
-            .h_target
-            .as_ref()
-            .is_none_or(|t| t.width != out_w || t.height != out_h);
-        if needs_target {
-            self.h_target = Some(Nv12OutputTarget::new(&self.device, out_w, out_h)?);
         }
 
         let params = HorizontalParams {
@@ -1421,23 +1933,44 @@ impl D3D11GpuCompositor {
             self.context.Dispatch(gx, gy, 1);
         }
         unbind_cs_views(&self.context);
-
-        let (gen_id, arc) = target.readback_nv12(&self.context)?;
         self.h_last_key = Some(key);
-        Ok((gen_id, arc, true))
+        Ok(true)
     }
 
-    /// Renderiza o quadro vertical (9:16) em `NV12` diretamente na GPU.
+    /// Renderiza o quadro horizontal em `NV12` diretamente na GPU (modo síncrono).
     /// Retorna `(generation, arc_nv12, re_rendered)`.
-    pub(crate) fn render_vertical_nv12(
+    #[cfg(test)]
+    pub(crate) fn render_horizontal_nv12(
+        &mut self,
+        out_w: u32,
+        out_h: u32,
+        overlay: &CameraOverlay,
+        camera: Option<&CameraFrame>,
+    ) -> Result<(u64, Arc<Vec<u8>>, bool)> {
+        let dispatched = self.dispatch_horizontal_if_needed(out_w, out_h, overlay, camera)?;
+        let target = self
+            .h_target
+            .as_mut()
+            .ok_or_else(|| anyhow!("alvo horizontal GPU ausente"))?;
+        if !dispatched
+            && target.pending_slots.is_empty()
+            && let Some((gen_id, arc)) = &target.last_frame
+        {
+            return Ok((*gen_id, arc.clone(), false));
+        }
+        let (gen_id, arc) = target.readback_nv12_sync(&self.context)?;
+        Ok((gen_id, arc, dispatched))
+    }
+
+    /// Despacha o shader vertical (9:16) caso a chave tenha mudado e haja slot
+    /// livre no anel de staging.
+    fn dispatch_vertical_if_needed(
         &mut self,
         out_w: u32,
         out_h: u32,
         spec: GpuVerticalSpec<'_>,
-    ) -> Result<(u64, Arc<Vec<u8>>, bool)> {
-        if out_w < 2 || out_h < 2 || !out_w.is_multiple_of(2) || !out_h.is_multiple_of(2) {
-            bail!("saída vertical GPU requer dimensões pares: {out_w}x{out_h}");
-        }
+    ) -> Result<bool> {
+        self.ensure_v_target(out_w, out_h)?;
         let (src_w, src_h) = self
             .source_size()
             .ok_or_else(|| anyhow!("sem textura de origem carregada na GPU"))?;
@@ -1589,13 +2122,12 @@ impl D3D11GpuCompositor {
             pip_radius_bits: pip_radius.to_bits(),
         };
 
-        if self.v_last_key == Some(key)
-            && let Some(target) = &self.v_target
-            && target.width == out_w
-            && target.height == out_h
-            && let Some((gen_id, arc)) = &target.last_frame
-        {
-            return Ok((*gen_id, arc.clone(), false));
+        let has_free_slot = self
+            .v_target
+            .as_ref()
+            .is_some_and(|t| !t.free_slots.is_empty());
+        if self.v_last_key == Some(key) || !has_free_slot {
+            return Ok(false);
         }
 
         if panel_kind == 1 || pip_rect.is_some() {
@@ -1603,14 +2135,6 @@ impl D3D11GpuCompositor {
         }
         if panel_kind == 2 {
             self.ensure_image_texture(spec.split_image)?;
-        }
-
-        let needs_target = self
-            .v_target
-            .as_ref()
-            .is_none_or(|t| t.width != out_w || t.height != out_h);
-        if needs_target {
-            self.v_target = Some(Nv12OutputTarget::new(&self.device, out_w, out_h)?);
         }
 
         let params = VerticalParams {
@@ -1703,19 +2227,40 @@ impl D3D11GpuCompositor {
             self.context.Dispatch(gx, gy, 1);
         }
         unbind_cs_views(&self.context);
-
-        let (gen_id, arc) = target.readback_nv12(&self.context)?;
         self.v_last_key = Some(key);
-        Ok((gen_id, arc, true))
+        Ok(true)
     }
 
-    /// Converte o último alvo NV12 da GPU diretamente para RGBA reduzido para a UI.
-    pub(crate) fn render_preview_rgba(
+    /// Renderiza o quadro vertical (9:16) em `NV12` diretamente na GPU (modo síncrono).
+    /// Retorna `(generation, arc_nv12, re_rendered)`.
+    #[cfg(test)]
+    pub(crate) fn render_vertical_nv12(
+        &mut self,
+        out_w: u32,
+        out_h: u32,
+        spec: GpuVerticalSpec<'_>,
+    ) -> Result<(u64, Arc<Vec<u8>>, bool)> {
+        let dispatched = self.dispatch_vertical_if_needed(out_w, out_h, spec)?;
+        let target = self
+            .v_target
+            .as_mut()
+            .ok_or_else(|| anyhow!("alvo vertical GPU ausente"))?;
+        if !dispatched
+            && target.pending_slots.is_empty()
+            && let Some((gen_id, arc)) = &target.last_frame
+        {
+            return Ok((*gen_id, arc.clone(), false));
+        }
+        let (gen_id, arc) = target.readback_nv12_sync(&self.context)?;
+        Ok((gen_id, arc, dispatched))
+    }
+
+    fn dispatch_preview_pass(
         &mut self,
         branch: PreviewBranch,
         dst_w: u32,
         dst_h: u32,
-    ) -> Result<&[u8]> {
+    ) -> Result<()> {
         if dst_w == 0 || dst_h == 0 {
             bail!("dimensão de preview inválida: {dst_w}x{dst_h}");
         }
@@ -1782,19 +2327,263 @@ impl D3D11GpuCompositor {
             self.context.Dispatch(gx, gy, 1);
         }
         unbind_cs_views(&self.context);
+        Ok(())
+    }
 
-        // SAFETY: `rgba_staging` tem mesmo formato e dimensão que `rgba_tex`.
-        unsafe {
-            self.context
-                .CopyResource(&ptarget.rgba_staging, &ptarget.rgba_tex);
+    /// Converte o último alvo NV12 da GPU diretamente para RGBA reduzido para a UI (modo síncrono).
+    #[cfg(test)]
+    pub(crate) fn render_preview_rgba(
+        &mut self,
+        branch: PreviewBranch,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<&[u8]> {
+        self.dispatch_preview_pass(branch, dst_w, dst_h)?;
+        let ptarget = self
+            .preview_target
+            .as_mut()
+            .ok_or_else(|| anyhow!("alvo preview GPU ausente"))?;
+        ptarget.pending_slots.clear();
+        ptarget.free_slots.clear();
+        for idx in 0..PREVIEW_RING_LEN {
+            ptarget.free_slots.push_back(idx);
         }
-        let mapped = MappedRead::map(&self.context, &ptarget.rgba_staging)?;
+        let staging = ptarget.staging_ring[0].clone();
+        // SAFETY: `staging` tem mesmo formato e dimensão que `rgba_tex`.
+        unsafe {
+            self.context.CopyResource(&staging, &ptarget.rgba_tex);
+        }
+        let mapped = MappedRead::map(&self.context, &staging)?;
         mapped.copy_rows_into(
             dst_w as usize * 4,
             dst_h as usize,
             &mut ptarget.rgba_scratch,
         )?;
         Ok(&ptarget.rgba_scratch)
+    }
+
+    /// Fase 1 (sob lock curto): destaca slots de staging pendentes de ticks
+    /// anteriores, despacha os shaders H/V/Preview em lote para slots livres do
+    /// anel e chama `Flush()` uma única vez antes da liberação do lock.
+    pub(crate) fn begin_async_tick(&mut self, spec: GpuAsyncTickSpec<'_>) -> GpuAsyncSubmission {
+        let mut gpu_enqueued = false;
+
+        let horizontal = spec.horizontal.and_then(|(hw, hh)| {
+            if let Err(err) = self.ensure_h_target(hw, hh) {
+                log::debug!("erro ao preparar alvo horizontal GPU: {err:#}");
+                return None;
+            }
+            let mut candidates = self
+                .h_target
+                .as_mut()
+                .map_or_else(Vec::new, Nv12OutputTarget::checkout_pending);
+
+            let dispatched =
+                match self.dispatch_horizontal_if_needed(hw, hh, spec.overlay, spec.camera) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        log::debug!("erro no dispatch GPU horizontal: {err:#}");
+                        false
+                    }
+                };
+
+            let target = self.h_target.as_mut()?;
+            let mut must_wait = false;
+            if dispatched
+                && let Some((slot_idx, gen_id, slot)) = target.enqueue_copy_to_slot(&self.context)
+            {
+                gpu_enqueued = true;
+                if target.last_frame.is_none() && candidates.is_empty() {
+                    candidates.push(PendingNv12Slot {
+                        slot_idx,
+                        gen_id,
+                        slot,
+                    });
+                    must_wait = true;
+                } else {
+                    target.pending_slots.push_back((slot_idx, gen_id));
+                }
+            }
+            let buf = (!candidates.is_empty()).then(|| target.take_nv12_buf());
+            Some(CheckedOutNv12 {
+                width: hw,
+                height: hh,
+                must_wait,
+                candidates,
+                buf,
+                fallback: target.last_frame.clone(),
+            })
+        });
+
+        let vertical = spec.vertical.and_then(|(vw, vh, vspec)| {
+            if let Err(err) = self.ensure_v_target(vw, vh) {
+                log::debug!("erro ao preparar alvo vertical GPU: {err:#}");
+                return None;
+            }
+            let mut candidates = self
+                .v_target
+                .as_mut()
+                .map_or_else(Vec::new, Nv12OutputTarget::checkout_pending);
+
+            let dispatched = match self.dispatch_vertical_if_needed(vw, vh, vspec) {
+                Ok(d) => d,
+                Err(err) => {
+                    log::debug!("erro no dispatch GPU vertical: {err:#}");
+                    false
+                }
+            };
+
+            let target = self.v_target.as_mut()?;
+            let mut must_wait = false;
+            if dispatched
+                && let Some((slot_idx, gen_id, slot)) = target.enqueue_copy_to_slot(&self.context)
+            {
+                gpu_enqueued = true;
+                if target.last_frame.is_none() && candidates.is_empty() {
+                    candidates.push(PendingNv12Slot {
+                        slot_idx,
+                        gen_id,
+                        slot,
+                    });
+                    must_wait = true;
+                } else {
+                    target.pending_slots.push_back((slot_idx, gen_id));
+                }
+            }
+            let buf = (!candidates.is_empty()).then(|| target.take_nv12_buf());
+            Some(CheckedOutNv12 {
+                width: vw,
+                height: vh,
+                must_wait,
+                candidates,
+                buf,
+                fallback: target.last_frame.clone(),
+            })
+        });
+
+        let mut preview_dispatched = false;
+        if let Some((_, pw, ph)) = spec.dispatch_preview
+            && pw > 0
+            && ph > 0
+        {
+            let needs_preview = self
+                .preview_target
+                .as_ref()
+                .is_none_or(|t| t.width != pw || t.height != ph);
+            if needs_preview {
+                match PreviewTarget::new(&self.device, pw, ph) {
+                    Ok(pt) => self.preview_target = Some(pt),
+                    Err(err) => log::debug!("erro ao criar alvo preview GPU: {err:#}"),
+                }
+            }
+        }
+
+        let preview_candidates = if spec.harvest_preview || spec.dispatch_preview.is_some() {
+            self.preview_target
+                .as_mut()
+                .map_or_else(Vec::new, PreviewTarget::checkout_pending)
+        } else {
+            Vec::new()
+        };
+
+        if let Some((branch, pw, ph)) = spec.dispatch_preview
+            && pw > 0
+            && ph > 0
+            && self
+                .preview_target
+                .as_ref()
+                .is_some_and(|pt| !pt.free_slots.is_empty())
+        {
+            match self.dispatch_preview_pass(branch, pw, ph) {
+                Ok(()) => {
+                    if let Some(ptarget) = self.preview_target.as_mut()
+                        && let Some(slot_idx) = ptarget.free_slots.pop_front()
+                    {
+                        let staging = &ptarget.staging_ring[slot_idx];
+                        // SAFETY: `staging` tem mesmo formato e dimensão que `rgba_tex`.
+                        unsafe {
+                            self.context.CopyResource(staging, &ptarget.rgba_tex);
+                        }
+                        ptarget.pending_slots.push_back(slot_idx);
+                        preview_dispatched = true;
+                        gpu_enqueued = true;
+                    }
+                }
+                Err(err) => log::debug!("erro no dispatch de preview GPU: {err:#}"),
+            }
+        }
+
+        let preview = if !preview_candidates.is_empty()
+            && let Some(ptarget) = self.preview_target.as_mut()
+        {
+            Some(CheckedOutPreview {
+                width: ptarget.width,
+                height: ptarget.height,
+                candidates: preview_candidates,
+                buf: ptarget.async_buf.take(),
+            })
+        } else {
+            None
+        };
+
+        if gpu_enqueued {
+            // SAFETY: força submissão imediata do command buffer ao escalonador
+            // da GPU para que as cópias DMA rodem enquanto o lock está solto.
+            unsafe {
+                self.context.Flush();
+            }
+        }
+
+        GpuAsyncSubmission {
+            context: self.context.clone(),
+            horizontal,
+            vertical,
+            preview,
+            preview_dispatched,
+        }
+    }
+
+    /// Fase 3 (sob lock curto): devolve os slots lidos ao anel de staging e
+    /// atualiza `last_frame`.
+    pub(crate) fn commit_async_tick(&mut self, harvest: GpuAsyncHarvest) -> GpuAsyncTickOutput {
+        let horizontal = harvest.horizontal.and_then(|h| {
+            let frame = h.frame.clone();
+            if let Some(target) = self.h_target.as_mut() {
+                target.commit_harvest(h);
+                debug_assert_eq!(
+                    target.free_slots.len() + target.pending_slots.len(),
+                    STAGING_RING_LEN
+                );
+            }
+            frame
+        });
+        let vertical = harvest.vertical.and_then(|v| {
+            let frame = v.frame.clone();
+            if let Some(target) = self.v_target.as_mut() {
+                target.commit_harvest(v);
+                debug_assert_eq!(
+                    target.free_slots.len() + target.pending_slots.len(),
+                    STAGING_RING_LEN
+                );
+            }
+            frame
+        });
+        let preview = harvest.preview.and_then(|mut p| {
+            let rgba = p.rgba.take();
+            if let Some(ptarget) = self.preview_target.as_mut() {
+                ptarget.commit_harvest(p);
+                debug_assert_eq!(
+                    ptarget.free_slots.len() + ptarget.pending_slots.len(),
+                    PREVIEW_RING_LEN
+                );
+            }
+            rgba
+        });
+        GpuAsyncTickOutput {
+            horizontal,
+            vertical,
+            preview,
+        }
     }
 }
 
@@ -1880,7 +2669,7 @@ mod tests {
             data: [255u8, 255, 255, 255].repeat(16 * 16),
         };
 
-        // 1. Horizontal sem PiP: compara Y/U/V contra conversão CPU BT.601 (±2).
+        // 1. Horizontal sem PiP: compara Y/U/V contra conversão CPU BT.709 (±2).
         let disabled_overlay = CameraOverlay {
             enabled: false,
             ..CameraOverlay::default()
@@ -1998,5 +2787,109 @@ mod tests {
         assert!(!r2, "segunda chamada idêntica deve reusar cache GPU");
         assert_eq!(g1, g2);
         assert!(Arc::ptr_eq(&a1, &a2));
+    }
+
+    #[test]
+    fn d3d11_async_staging_ring_pipelines_and_converges_on_latest_frame() {
+        let (device, context) = create_test_device();
+        let mut comp = D3D11GpuCompositor::new(device, context).expect("compositor");
+        let (w, h) = (32u32, 18u32);
+        let overlay = CameraOverlay {
+            enabled: false,
+            ..CameraOverlay::default()
+        };
+        let v_settings = VerticalSettings::default();
+        let v_crop = CropRectF {
+            x: 0.0,
+            y: 0.0,
+            width: w as f32,
+            height: h as f32,
+        };
+
+        let run_tick = |comp: &mut D3D11GpuCompositor, dispatch_prev: bool| {
+            let sub = comp.begin_async_tick(GpuAsyncTickSpec {
+                horizontal: Some((w, h)),
+                vertical: Some((
+                    18,
+                    32,
+                    GpuVerticalSpec {
+                        crop: v_crop,
+                        settings: &v_settings,
+                        overlay: &overlay,
+                        camera: None,
+                        split_image: None,
+                    },
+                )),
+                overlay: &overlay,
+                camera: None,
+                dispatch_preview: dispatch_prev.then_some((PreviewBranch::Horizontal, 16, 9)),
+                harvest_preview: true,
+            });
+            // Simula execução de `harvest()` fora do lock do compositor.
+            let harvest = sub.harvest();
+            comp.commit_async_tick(harvest)
+        };
+
+        // Tick 0 (cold start): azul puro BGRA [255, 0, 0, 255] → BT.709 Y=32, U=240, V=118.
+        let blue = [255u8, 0, 0, 255].repeat((w * h) as usize);
+        comp.upload_src_bgra(w, h, &blue).expect("upload blue");
+        let out0 = run_tick(&mut comp, true);
+        let (_, h0) = out0.horizontal.expect("tick 0 horizontal");
+        let (_, v0) = out0.vertical.expect("tick 0 vertical");
+        assert!(
+            h0[0].abs_diff(32) <= 2,
+            "Y azul esperado ~32, obtido {}",
+            h0[0]
+        );
+        assert!(
+            v0[0].abs_diff(32) <= 2,
+            "Y vertical azul esperado ~32, obtido {}",
+            v0[0]
+        );
+
+        // Tick 1: vermelho puro BGRA [0, 0, 255, 255] → enfileira no anel sem bloquear.
+        let red = [0u8, 0, 255, 255].repeat((w * h) as usize);
+        comp.upload_src_bgra(w, h, &red).expect("upload red");
+        let _out1 = run_tick(&mut comp, false);
+
+        // Tick 2: verde puro BGRA [0, 255, 0, 255] → coleta vermelho (ou verde) e enfileira verde.
+        let green = [0u8, 255, 0, 255].repeat((w * h) as usize);
+        comp.upload_src_bgra(w, h, &green).expect("upload green");
+        let _out2 = run_tick(&mut comp, true);
+
+        // Aguarda brevemente conclusão assíncrona na GPU para garantir coleta `DO_NOT_WAIT`.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+
+        // Tick 3 (tela parada em verde): não redespacha, mas drena o último slot pendente (verde: Y≈172).
+        let out3 = run_tick(&mut comp, false);
+        let (g3, h3) = out3.horizontal.expect("tick 3 horizontal");
+        let (_, v3) = out3.vertical.expect("tick 3 vertical");
+        assert!(
+            h3[0].abs_diff(172) <= 2,
+            "após estabilizar em verde, Y horizontal deveria ser ~172, obtido {}",
+            h3[0]
+        );
+        assert!(
+            v3[0].abs_diff(172) <= 2,
+            "após estabilizar em verde, Y vertical deveria ser ~172, obtido {}",
+            v3[0]
+        );
+        if let Some((_, _, rgba)) = out3.preview {
+            assert!(
+                rgba[1] > 220 && rgba[0] < 35 && rgba[2] < 35,
+                "preview assíncrono deveria refletir verde, obtido {:?}",
+                &rgba[..4]
+            );
+        }
+
+        // Tick 4 (continua parado): zero slots pendentes e reuso exato do mesmo `Arc`.
+        let out4 = run_tick(&mut comp, false);
+        let (g4, h4) = out4.horizontal.expect("tick 4 horizontal");
+        assert_eq!(g3, g4);
+        assert!(Arc::ptr_eq(&h3, &h4));
+
+        let h_target = comp.h_target.as_ref().expect("h_target");
+        assert_eq!(h_target.free_slots.len(), STAGING_RING_LEN);
+        assert!(h_target.pending_slots.is_empty());
     }
 }

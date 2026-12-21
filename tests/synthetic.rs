@@ -106,7 +106,7 @@ fn ffprobe_video(path: &std::path::Path) -> String {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=codec_name,width,height,nb_read_frames",
+            "stream=codec_name,width,height,color_range,color_space,color_transfer,color_primaries,nb_read_frames",
             "-of",
             "default=nw=1",
         ])
@@ -197,7 +197,15 @@ fn synthetic_frames_produce_valid_mkv() {
     assert_eq!(summary.encoder.output, output);
 
     let probe = ffprobe_video(&output);
-    for expected in ["codec_name=h264", "width=320", "height=240"] {
+    for expected in [
+        "codec_name=h264",
+        "width=320",
+        "height=240",
+        "color_range=tv",
+        "color_space=bt709",
+        "color_transfer=bt709",
+        "color_primaries=bt709",
+    ] {
         assert!(
             probe.contains(expected),
             "esperado `{expected}` em:\n{probe}"

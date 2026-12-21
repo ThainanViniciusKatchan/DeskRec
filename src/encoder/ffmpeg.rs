@@ -235,6 +235,30 @@ pub fn ffmpeg_bin() -> String {
     std::env::var("DESKREC_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string())
 }
 
+#[cfg(windows)]
+fn ffmpeg_creation_flags(low_priority: bool) -> u32 {
+    use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
+
+    if low_priority {
+        CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+    } else {
+        CREATE_NO_WINDOW
+    }
+}
+
+fn ffmpeg_command_with_priority(low_priority: bool) -> Command {
+    let mut cmd = Command::new(ffmpeg_bin());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        cmd.creation_flags(ffmpeg_creation_flags(low_priority));
+    }
+    #[cfg(not(windows))]
+    let _ = low_priority;
+    cmd
+}
+
 /// Cria um [`Command`] para o `ffmpeg` configurado para não abrir janela de
 /// terminal no Windows.
 ///
@@ -242,15 +266,7 @@ pub fn ffmpeg_bin() -> String {
 /// de console filhos abrem uma janela própria de terminal caso
 /// `CREATE_NO_WINDOW` não seja informado.
 pub fn ffmpeg_command() -> Command {
-    let mut cmd = Command::new(ffmpeg_bin());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd
+    ffmpeg_command_with_priority(false)
 }
 
 pub struct FfmpegWriter {
@@ -290,18 +306,52 @@ impl FfmpegWriter {
 
         // Keyframe a cada 2 s garante limpeza do GOP e gravação rápida em MP4
         // fragmentado (+frag_keyframe) mesmo quando a fonte entrega frames irregulares.
+        // Em software (`libx264`/`libx265`), inicia o processo com prioridade abaixo
+        // do normal para não disputar CPU com jogos/aplicativos gravados.
         let gop_size = spec.fps.saturating_mul(2).max(1).to_string();
-        let mut cmd = ffmpeg_command();
+        let mut cmd = ffmpeg_command_with_priority(backend == HardwareEncoder::Software);
         cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
-            .args(["-f", "rawvideo", "-pixel_format", spec.format.ffmpeg_name()])
-            .args(["-video_size", &format!("{}x{}", spec.width, spec.height)])
+            .args(["-f", "rawvideo", "-pixel_format", spec.format.ffmpeg_name()]);
+
+        if spec.format == super::PixelFormat::Nv12 {
+            // O buffer NV12 já chega convertido em BT.709 limited range (GPU ou CPU);
+            // sinalizar a entrada impede reconversão 601→709 pelo swscale (yuv420p).
+            cmd.args([
+                "-color_range",
+                "tv",
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+            ]);
+        }
+
+        cmd.args(["-video_size", &format!("{}x{}", spec.width, spec.height)])
             .args(["-framerate", &spec.fps.to_string()])
             .args(["-i", "-", "-an"])
             .args(&enc_args)
+            .args([
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-color_range",
+                "tv",
+            ])
             .args(["-g", &gop_size]);
 
-        // yuv420p exige dimensões pares; só aplica o ajuste quando necessário.
-        if !spec.width.is_multiple_of(2) || !spec.height.is_multiple_of(2) {
+        // Fallback RGB (dimensões ímpares ou BGRA/RGBA direto) força dimensões pares
+        // e matriz BT.709 limited range para paridade com o caminho NV12.
+        if spec.format != super::PixelFormat::Nv12 {
+            cmd.args([
+                "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv",
+            ]);
+        } else if !spec.width.is_multiple_of(2) || !spec.height.is_multiple_of(2) {
             cmd.args(["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]);
         }
 
@@ -498,11 +548,30 @@ mod tests {
 
     #[test]
     fn ffmpeg_command_runs_without_console() {
-        match ffmpeg_command().arg("-version").output() {
-            Ok(output) => assert!(output.status.success()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => panic!("falha inesperada ao executar ffmpeg: {err}"),
+        for low_priority in [false, true] {
+            match ffmpeg_command_with_priority(low_priority)
+                .arg("-version")
+                .output()
+            {
+                Ok(output) => assert!(output.status.success()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => panic!("falha inesperada ao executar ffmpeg: {err}"),
+            }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn software_encoder_uses_below_normal_priority_flag_only_on_software() {
+        use windows_sys::Win32::System::Threading::{
+            BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW,
+        };
+
+        assert_eq!(ffmpeg_creation_flags(false), CREATE_NO_WINDOW);
+        assert_eq!(
+            ffmpeg_creation_flags(true),
+            CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+        );
     }
 
     #[test]

@@ -100,7 +100,7 @@ fn short_capture_produces_valid_mkv() {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=codec_name,width,height",
+            "stream=codec_name,width,height,color_range,color_space,color_transfer,color_primaries",
             "-of",
             "default=nw=1",
         ])
@@ -129,6 +129,17 @@ fn short_capture_produces_valid_mkv() {
         text.contains(&format!("height={}", target.height)),
         "altura inesperada:\n{text}"
     );
+    for tag in [
+        "color_range=tv",
+        "color_space=bt709",
+        "color_transfer=bt709",
+        "color_primaries=bt709",
+    ] {
+        assert!(
+            text.contains(tag),
+            "metadado de cor `{tag}` ausente:\n{text}"
+        );
+    }
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -234,7 +245,7 @@ fn gpu_direct_dual_capture_produces_synced_h_and_v_videos() {
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=width,height:format=duration",
+                "stream=width,height,color_range,color_space,color_transfer,color_primaries:format=duration",
                 "-of",
                 "default=nw=1",
             ])
@@ -243,6 +254,18 @@ fn gpu_direct_dual_capture_produces_synced_h_and_v_videos() {
             .expect("ffprobe");
         assert!(out.status.success());
         let text = String::from_utf8_lossy(&out.stdout);
+        for tag in [
+            "color_range=tv",
+            "color_space=bt709",
+            "color_transfer=bt709",
+            "color_primaries=bt709",
+        ] {
+            assert!(
+                text.contains(tag),
+                "metadado BT.709 `{tag}` ausente em {}:\n{text}",
+                path.display()
+            );
+        }
         let mut w = 0u32;
         let mut h = 0u32;
         let mut d = 0.0f64;

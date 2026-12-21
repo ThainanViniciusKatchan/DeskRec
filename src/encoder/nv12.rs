@@ -1,4 +1,4 @@
-//! Conversão `BGRA8 → NV12` (BT.601 limited range) compatível com `swscale`.
+//! Conversão `BGRA8 → NV12` (BT.709 limited range) compatível com `swscale`.
 //!
 //! Reduz o tráfego no pipe do FFmpeg em 62,5% (`7,91 MiB → 2,97 MiB` em 1080p)
 //! e elimina a conversão `BGRA → YUV420p/NV12` duplicada em CPU nos processos
@@ -12,7 +12,7 @@ pub const fn nv12_frame_bytes(width: u32, height: u32) -> usize {
 }
 
 /// Converte um frame `BGRA` empacotado (`width × height`, dimensões pares) em
-/// `NV12` (plano `Y` seguido por plano `UV` intercalado, BT.601 limited range).
+/// `NV12` (plano `Y` seguido por plano `UV` intercalado, BT.709 limited range).
 ///
 /// Retorna `false` se as dimensões forem inválidas/ímpares ou os buffers curtos.
 pub fn bgra_to_nv12(width: u32, height: u32, src_bgra: &[u8], dst_nv12: &mut [u8]) -> bool {
@@ -45,13 +45,13 @@ pub fn bgra_to_nv12(width: u32, height: u32, src_bgra: &[u8], dst_nv12: &mut [u8
 
 #[inline(always)]
 fn rgb_to_y(b: i32, g: i32, r: i32) -> u8 {
-    (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8
+    (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(0, 255) as u8
 }
 
 #[inline(always)]
 fn rgb_to_uv(b: i32, g: i32, r: i32) -> (u8, u8) {
-    let u = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-    let v = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+    let u = (((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+    let v = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
     (u, v)
 }
 
@@ -115,19 +115,19 @@ unsafe fn bgra_to_nv12_avx2(w: usize, h: usize, src: &[u8], dst: &mut [u8]) {
     let simd_w = w & !7;
 
     let mask_b = _mm256_set1_epi32(0xFF);
-    let c_y_b = _mm256_set1_epi32(25);
-    let c_y_g = _mm256_set1_epi32(129);
-    let c_y_r = _mm256_set1_epi32(66);
+    let c_y_b = _mm256_set1_epi32(16);
+    let c_y_g = _mm256_set1_epi32(157);
+    let c_y_r = _mm256_set1_epi32(47);
     let c_128 = _mm256_set1_epi32(128);
     let c_16 = _mm256_set1_epi32(16);
 
-    // Pesos BT.601 para U e V (em 128-bit: 4 blocos 2×2 por iteração).
-    let c_u_r = _mm_set1_epi32(-38);
-    let c_u_g = _mm_set1_epi32(-74);
+    // Pesos BT.709 para U e V (em 128-bit: 4 blocos 2×2 por iteração).
+    let c_u_r = _mm_set1_epi32(-26);
+    let c_u_g = _mm_set1_epi32(-86);
     let c_u_b = _mm_set1_epi32(112);
     let c_v_r = _mm_set1_epi32(112);
-    let c_v_g = _mm_set1_epi32(-94);
-    let c_v_b = _mm_set1_epi32(-18);
+    let c_v_g = _mm_set1_epi32(-102);
+    let c_v_b = _mm_set1_epi32(-10);
     let c_128_128 = _mm_set1_epi32(128);
     let c_2_128 = _mm_set1_epi32(2);
     let mask_ff_128 = _mm_set1_epi32(0xFF);
@@ -277,10 +277,11 @@ mod tests {
     }
 
     #[test]
-    fn bgra_to_nv12_maps_known_colors_in_bt601_limited_range() {
+    fn bgra_to_nv12_maps_known_colors_in_bt709_limited_range() {
+        let mut dst = vec![0u8; nv12_frame_bytes(2, 2)];
+
         // 2x2 preto: Y=16, U=128, V=128.
         let black = [0u8, 0, 0, 255].repeat(4);
-        let mut dst = vec![0u8; nv12_frame_bytes(2, 2)];
         assert!(bgra_to_nv12(2, 2, &black, &mut dst));
         assert_eq!(&dst[..4], &[16, 16, 16, 16]);
         assert_eq!(&dst[4..6], &[128, 128]);
@@ -290,6 +291,29 @@ mod tests {
         assert!(bgra_to_nv12(2, 2, &white, &mut dst));
         assert_eq!(&dst[..4], &[235, 235, 235, 235]);
         assert_eq!(&dst[4..6], &[128, 128]);
+
+        // 2x2 cinza neutro: croma exato em 128 sem desvio de matiz.
+        let gray = [128u8, 128, 128, 255].repeat(4);
+        assert!(bgra_to_nv12(2, 2, &gray, &mut dst));
+        assert_eq!(&dst[4..6], &[128, 128]);
+
+        // 2x2 vermelho puro BGRA [0, 0, 255, 255] em BT.709 limited: Y=63, U=102, V=240.
+        let red = [0u8, 0, 255, 255].repeat(4);
+        assert!(bgra_to_nv12(2, 2, &red, &mut dst));
+        assert_eq!(&dst[..4], &[63, 63, 63, 63]);
+        assert_eq!(&dst[4..6], &[102, 240]);
+
+        // 2x2 verde puro BGRA [0, 255, 0, 255] em BT.709 limited: Y=172, U=42, V=26.
+        let green = [0u8, 255, 0, 255].repeat(4);
+        assert!(bgra_to_nv12(2, 2, &green, &mut dst));
+        assert_eq!(&dst[..4], &[172, 172, 172, 172]);
+        assert_eq!(&dst[4..6], &[42, 26]);
+
+        // 2x2 azul puro BGRA [255, 0, 0, 255] em BT.709 limited: Y=32, U=240, V=118.
+        let blue = [255u8, 0, 0, 255].repeat(4);
+        assert!(bgra_to_nv12(2, 2, &blue, &mut dst));
+        assert_eq!(&dst[..4], &[32, 32, 32, 32]);
+        assert_eq!(&dst[4..6], &[240, 118]);
     }
 
     #[test]

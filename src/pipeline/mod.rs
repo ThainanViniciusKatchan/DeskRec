@@ -177,6 +177,13 @@ impl SessionClock {
         state.started
     }
 
+    fn reset_unanchored(&self, at: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.anchored {
+            state.started = at;
+        }
+    }
+
     fn started(&self) -> Instant {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).started
     }
@@ -526,7 +533,12 @@ impl Drop for RecordingHandle {
 
 /// Inicia a sessão: processo ffmpeg + thread de escrita + fila limitada.
 pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
-    start_with_clock(config, RecordingClock::new())
+    let clock = RecordingClock::new();
+    let handle = start_with_clock(config, clock.clone())?;
+    // Desconsidera a latência de criação do processo `ffmpeg` antes de a
+    // sessão retornar ao chamador, mantendo `anchored = false` para a UI.
+    clock.inner.reset_unanchored(Instant::now());
+    Ok(handle)
 }
 
 /// Inicia a sessão usando um [`RecordingClock`] compartilhado (permite manter

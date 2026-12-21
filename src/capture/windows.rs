@@ -35,8 +35,8 @@ use windows_capture::settings::{
 use windows_capture::window::Window;
 
 use super::d3d11_gpu::{
-    D3D11GpuCompositor, GpuVerticalSpec, PreviewBranch, make_black_nv12, probe_hardware_support,
-    shaders_available,
+    D3D11GpuCompositor, GpuAsyncTickSpec, GpuVerticalSpec, PreviewBranch, make_black_nv12,
+    probe_hardware_support, shaders_available,
 };
 use super::{
     CaptureTarget, DisplayId, DisplayInfo, Frame, FrameSink, GpuRecordingPlan, PixelFormat,
@@ -139,8 +139,9 @@ mod win32 {
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, GetCurrentProcessId, INFINITE, SetWaitableTimer,
-        TIMER_ALL_ACCESS, WaitForSingleObject,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, GetCurrentProcessId, GetCurrentThread, INFINITE,
+        SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_ABOVE_NORMAL, TIMER_ALL_ACCESS,
+        WaitForSingleObject,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetCursorPos, GetWindowLongW, GetWindowPlacement, GetWindowRect,
@@ -218,6 +219,22 @@ mod win32 {
                 self.handle = std::ptr::null_mut();
             }
         }
+    }
+
+    /// Eleva a prioridade da thread de cadência (`Pacer`) para reduzir jitter
+    /// de despertar (~16,6 ms em 60 fps) sob carga alta de CPU/jogos.
+    pub fn boost_pacer_thread_priority() {
+        // SAFETY: `GetCurrentThread()` retorna o pseudo-handle válido da thread atual.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn current_thread_priority() -> i32 {
+        use windows_sys::Win32::System::Threading::GetThreadPriority;
+        // SAFETY: `GetCurrentThread()` retorna o pseudo-handle válido da thread atual.
+        unsafe { GetThreadPriority(GetCurrentThread()) }
     }
 
     use super::{WindowState, classify_window_state};
@@ -741,6 +758,7 @@ impl Pacer {
         let thread = std::thread::Builder::new()
             .name("deskrec-pacer".into())
             .spawn(move || {
+                win32::boost_pacer_thread_priority();
                 let timer = win32::HighResTimer::new();
                 let mut next_tick = Instant::now() + interval;
                 while !flag.load(Ordering::Relaxed) {
@@ -1122,6 +1140,7 @@ fn run_window_pacer(
     let hwnd = hwnd_raw as *mut c_void;
     let mut generation: u64 = 1;
     let mut last_wgc_retry: Option<Instant> = None;
+    win32::boost_pacer_thread_priority();
     let timer = win32::HighResTimer::new();
     let mut next_tick = Instant::now() + interval;
     let sink = shared.lock().ok().map(|g| g.sink.clone());
@@ -1448,96 +1467,102 @@ fn render_gpu_tick(shared: &Arc<Mutex<GpuRuntimeState>>) -> Option<GpuRenderedTi
     let cursor_pos = cursor.as_ref().and_then(|loc| loc.locate());
     let has_unread_preview = preview_buf.has_unread();
 
-    let mut guard = shared.lock().ok()?;
-    let pts = guard.interval.mul_f64(guard.emitted as f64);
-    let now = Instant::now();
-    let preview_due = !has_unread_preview
-        && guard
-            .last_preview_at
-            .is_none_or(|prev| now.duration_since(prev) >= preview_interval);
-
-    let (src_w, src_h) = guard.compositor.as_ref()?.source_size()?;
-    let v_crop = v_meta.as_ref().map(|(vw, vh, _)| {
-        let split_mode = if use_split_image {
-            split_image.is_some()
-        } else {
-            is_split_style && overlay.enabled
-        };
-        let screen_h = if split_mode {
-            split_heights(*vh, vertical.split_camera_percent).0
-        } else {
-            *vh
-        };
-        guard
-            .follow_camera
-            .step(src_w, src_h, *vw, screen_h, cursor_pos, &vertical)
-    });
-
     let mut h_frame = None;
     let mut v_frame = None;
     let mut preview = None;
 
-    if let Some(comp) = guard.compositor.as_mut() {
-        if let Some((hw, hh, _)) = &h_meta {
-            match comp.render_horizontal_nv12(*hw, *hh, &overlay, camera.as_deref()) {
-                Ok((gen_id, arc, _)) => h_frame = Some((gen_id, arc)),
-                Err(err) => log::debug!("erro no render GPU horizontal: {err:#}"),
-            }
-        }
-        if let (Some((vw, vh, _)), Some(crop)) = (&v_meta, v_crop) {
-            let split_ref = split_image.as_ref().map(|(ig, arc)| (*ig, arc.as_ref()));
-            match comp.render_vertical_nv12(
-                *vw,
-                *vh,
-                GpuVerticalSpec {
-                    crop,
-                    settings: &vertical,
-                    overlay: &overlay,
-                    camera: camera.as_deref(),
-                    split_image: split_ref,
-                },
-            ) {
-                Ok((gen_id, arc, _)) => v_frame = Some((gen_id, arc)),
-                Err(err) => log::debug!("erro no render GPU vertical: {err:#}"),
-            }
-        }
-        if preview_due {
-            let want_h = h_meta
-                .as_ref()
-                .is_some_and(|(_, _, en)| en.load(Ordering::Relaxed))
-                && h_frame.is_some();
-            let want_v = v_meta
-                .as_ref()
-                .is_some_and(|(_, _, en)| en.load(Ordering::Relaxed))
-                && v_frame.is_some();
-            let branch = if want_v {
-                Some((
-                    PreviewBranch::Vertical,
-                    v_meta.as_ref().map(|v| (v.0, v.1))?,
-                ))
-            } else if want_h {
-                Some((
-                    PreviewBranch::Horizontal,
-                    h_meta.as_ref().map(|h| (h.0, h.1))?,
-                ))
+    let (pts, submission) = {
+        let mut guard = shared.lock().ok()?;
+        let pts = guard.interval.mul_f64(guard.emitted as f64);
+        let now = Instant::now();
+        let preview_dispatch_due = !has_unread_preview
+            && guard
+                .last_preview_at
+                .is_none_or(|prev| now.duration_since(prev) >= preview_interval);
+
+        let (src_w, src_h) = guard.compositor.as_ref()?.source_size()?;
+        let v_crop = v_meta.as_ref().map(|(vw, vh, _)| {
+            let split_mode = if use_split_image {
+                split_image.is_some()
             } else {
-                None
+                is_split_style && overlay.enabled
             };
-            if let Some((which, (sw, sh))) = branch {
+            let screen_h = if split_mode {
+                split_heights(*vh, vertical.split_camera_percent).0
+            } else {
+                *vh
+            };
+            guard
+                .follow_camera
+                .step(src_w, src_h, *vw, screen_h, cursor_pos, &vertical)
+        });
+
+        let want_h_preview = h_meta
+            .as_ref()
+            .is_some_and(|(_, _, en)| en.load(Ordering::Relaxed));
+        let want_v_preview = v_meta
+            .as_ref()
+            .is_some_and(|(_, _, en)| en.load(Ordering::Relaxed));
+        let preview_branch = if want_v_preview {
+            v_meta
+                .as_ref()
+                .map(|(vw, vh, _)| (PreviewBranch::Vertical, *vw, *vh))
+        } else if want_h_preview {
+            h_meta
+                .as_ref()
+                .map(|(hw, hh, _)| (PreviewBranch::Horizontal, *hw, *hh))
+        } else {
+            None
+        };
+        let dispatch_preview = if preview_dispatch_due {
+            preview_branch.and_then(|(which, sw, sh)| {
                 let (pw, ph) = crate::preview::fit(sw, sh);
-                if pw > 0 && ph > 0 {
-                    match comp.render_preview_rgba(which, pw, ph) {
-                        Ok(rgba) => preview = Some((pw, ph, rgba.to_vec())),
-                        Err(err) => log::debug!("erro no preview GPU: {err:#}"),
-                    }
-                }
-            }
+                (pw > 0 && ph > 0).then_some((which, pw, ph))
+            })
+        } else {
+            None
+        };
+
+        let split_ref = split_image.as_ref().map(|(ig, arc)| (*ig, arc.as_ref()));
+        let comp = guard.compositor.as_mut()?;
+        let submission = comp.begin_async_tick(GpuAsyncTickSpec {
+            horizontal: h_meta.as_ref().map(|(hw, hh, _)| (*hw, *hh)),
+            vertical: v_meta.as_ref().zip(v_crop).map(|((vw, vh, _), crop)| {
+                (
+                    *vw,
+                    *vh,
+                    GpuVerticalSpec {
+                        crop,
+                        settings: &vertical,
+                        overlay: &overlay,
+                        camera: camera.as_deref(),
+                        split_image: split_ref,
+                    },
+                )
+            }),
+            overlay: &overlay,
+            camera: camera.as_deref(),
+            dispatch_preview,
+            harvest_preview: preview_branch.is_some(),
+        });
+        if submission.preview_dispatched {
+            guard.last_preview_at = Some(now);
         }
+        (pts, submission)
+    };
+
+    // Readback (`Map(DO_NOT_WAIT)` + `memcpy`) totalmente fora do `Mutex`
+    // compartilhado com `on_frame_arrived`, evitando travar o callback WGC.
+    let harvest = submission.harvest();
+
+    let mut guard = shared.lock().ok()?;
+    if let Some(comp) = guard.compositor.as_mut() {
+        let out = comp.commit_async_tick(harvest);
+        h_frame = out.horizontal;
+        v_frame = out.vertical;
+        preview = out.preview;
     }
 
-    if preview.is_some() {
-        guard.last_preview_at = Some(now);
-    }
     if h_frame.is_some() {
         guard.last_h_nv12 = h_frame.clone();
     }
@@ -1584,6 +1609,8 @@ struct GpuSinks {
     h_out: Option<(u32, u32, Arc<dyn FrameSink>)>,
     v_out: Option<(u32, u32, Arc<dyn FrameSink>)>,
     preview_buf: Arc<crate::preview::PreviewBuffer>,
+    /// Serializa `render_gpu_tick` sem bloquear `on_frame_arrived` (`ingest_wgc_texture`).
+    render_lock: Mutex<()>,
 }
 
 fn split_gpu_sinks(plan: &mut GpuRecordingPlan) -> GpuSinks {
@@ -1619,6 +1646,7 @@ fn split_gpu_sinks(plan: &mut GpuRecordingPlan) -> GpuSinks {
         h_out,
         v_out,
         preview_buf: plan.preview_buffer.clone(),
+        render_lock: Mutex::new(()),
     }
 }
 
@@ -1690,7 +1718,10 @@ impl GraphicsCaptureApiHandler for GpuDisplayHandler {
             }
             guard.emitted == 0
         };
-        if needs_first_emit && let Some(tick) = render_gpu_tick(&self.shared) {
+        if needs_first_emit
+            && let Ok(_render_guard) = self.sinks.render_lock.try_lock()
+            && let Some(tick) = render_gpu_tick(&self.shared)
+        {
             emit_gpu_tick_with_sinks(
                 self.sinks.h_out.as_ref(),
                 self.sinks.v_out.as_ref(),
@@ -1705,7 +1736,13 @@ impl GraphicsCaptureApiHandler for GpuDisplayHandler {
 fn spawn_gpu_pacer(shared: Arc<Mutex<GpuRuntimeState>>, sinks: Arc<GpuSinks>, fps: u32) -> Pacer {
     Pacer::spawn(
         move || {
-            if let Some(tick) = render_gpu_tick(&shared) {
+            let tick = {
+                let Ok(_render_guard) = sinks.render_lock.lock() else {
+                    return;
+                };
+                render_gpu_tick(&shared)
+            };
+            if let Some(tick) = tick {
                 emit_gpu_tick_with_sinks(
                     sinks.h_out.as_ref(),
                     sinks.v_out.as_ref(),
@@ -1791,7 +1828,10 @@ impl GraphicsCaptureApiHandler for GpuWindowWgcHandler {
             }
             guard.emitted == 0
         };
-        if needs_first_emit && let Some(tick) = render_gpu_tick(&self.shared) {
+        if needs_first_emit
+            && let Ok(_render_guard) = self.sinks.render_lock.try_lock()
+            && let Some(tick) = render_gpu_tick(&self.shared)
+        {
             emit_gpu_tick_with_sinks(
                 self.sinks.h_out.as_ref(),
                 self.sinks.v_out.as_ref(),
@@ -1935,6 +1975,7 @@ fn run_gpu_window_pacer(
     let mut wgc_control = Some(initial_control);
     let mut generation: u64 = 1;
     let mut last_wgc_retry: Option<Instant> = None;
+    win32::boost_pacer_thread_priority();
     let timer = win32::HighResTimer::new();
     let mut next_tick = Instant::now() + interval;
 
@@ -2006,11 +2047,14 @@ fn run_gpu_window_pacer(
                     }
                     if win32::window_state(hwnd) == WindowState::Visible {
                         generation = generation.wrapping_add(1);
-                        if let Ok(mut guard) = shared.lock() {
-                            guard.active_generation = generation;
-                            guard.suppress_frames = false;
-                            guard.compositor = None;
-                            guard.init_failed = false;
+                        {
+                            let _render_guard = sinks.render_lock.lock().ok();
+                            if let Ok(mut guard) = shared.lock() {
+                                guard.active_generation = generation;
+                                guard.suppress_frames = false;
+                                guard.compositor = None;
+                                guard.init_failed = false;
+                            }
                         }
                         match start_gpu_window_wgc(
                             hwnd,
@@ -2031,7 +2075,11 @@ fn run_gpu_window_pacer(
                     }
                 }
                 status.store(status_to_u8(WindowCaptureStatus::Live), Ordering::Release);
-                if let Some(tick) = render_gpu_tick(&shared) {
+                let tick = {
+                    let _render_guard = sinks.render_lock.lock().ok();
+                    render_gpu_tick(&shared)
+                };
+                if let Some(tick) = tick {
                     emit_gpu_tick_with_sinks(
                         sinks.h_out.as_ref(),
                         sinks.v_out.as_ref(),
@@ -2044,13 +2092,16 @@ fn run_gpu_window_pacer(
             }
             WindowState::Minimized => {
                 if last_state == WindowState::Visible || wgc_control.is_some() {
-                    let snapshot = shared.lock().ok().and_then(|mut guard| {
-                        guard.suppress_frames = true;
-                        guard
-                            .compositor
-                            .as_ref()
-                            .and_then(D3D11GpuCompositor::snapshot_src_bgra)
-                    });
+                    let snapshot = {
+                        let _render_guard = sinks.render_lock.lock().ok();
+                        shared.lock().ok().and_then(|mut guard| {
+                            guard.suppress_frames = true;
+                            guard
+                                .compositor
+                                .as_ref()
+                                .and_then(D3D11GpuCompositor::snapshot_src_bgra)
+                        })
+                    };
                     if let Some((w, h, data)) = snapshot {
                         cache_store(target, pid, w, h, &data);
                     }
@@ -2127,13 +2178,16 @@ fn run_gpu_window_pacer(
     }
 
     let final_state = win32::window_state(hwnd);
-    let snapshot = shared.lock().ok().and_then(|mut guard| {
-        guard.suppress_frames = true;
-        guard
-            .compositor
-            .as_ref()
-            .and_then(D3D11GpuCompositor::snapshot_src_bgra)
-    });
+    let snapshot = {
+        let _render_guard = sinks.render_lock.lock().ok();
+        shared.lock().ok().and_then(|mut guard| {
+            guard.suppress_frames = true;
+            guard
+                .compositor
+                .as_ref()
+                .and_then(D3D11GpuCompositor::snapshot_src_bgra)
+        })
+    };
     if matches!(final_state, WindowState::Visible | WindowState::Minimized) {
         if let Some((w, h, data)) = snapshot {
             cache_store(target, pid, w, h, &data);
@@ -2550,6 +2604,20 @@ impl Drop for WindowsCapturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pacer_thread_boost_raises_win32_thread_priority() {
+        use windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL;
+
+        let priority = std::thread::spawn(|| {
+            win32::boost_pacer_thread_priority();
+            win32::current_thread_priority()
+        })
+        .join()
+        .expect("join thread de teste de prioridade");
+
+        assert_eq!(priority, THREAD_PRIORITY_ABOVE_NORMAL);
+    }
 
     #[test]
     fn classify_window_state_distinguishes_visible_minimized_hidden_and_closed() {
