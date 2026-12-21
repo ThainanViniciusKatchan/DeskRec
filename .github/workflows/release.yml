@@ -1,0 +1,601 @@
+name: Release Windows (MSI + Autenticidade)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  TARGET: x86_64-pc-windows-msvc
+  CARGO_WIX_VERSION: "0.3.9"
+  CARGO_CYCLONEDX_VERSION: "0.5.10"
+  WIX_VERSION: "3.14.1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows:
+    name: Compilar release, empacotar MSI e publicar
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v7
+
+      - name: Ler versão de Cargo.toml e verificar tag imutável
+        id: meta
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          $lines = Get-Content -LiteralPath 'Cargo.toml' -Encoding UTF8
+          $inPackage = $false
+          $version = $null
+          foreach ($line in $lines) {
+            $trimmed = $line.Trim()
+            if ($trimmed -match '^\[(.+)\]$') {
+              $inPackage = ($Matches[1] -eq 'package')
+              continue
+            }
+            if ($inPackage -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
+              $version = $Matches[1]
+              break
+            }
+          }
+
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw 'Não foi possível ler [package].version em Cargo.toml.'
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+([+-][0-9A-Za-z.-]+)?$') {
+            throw "Versão inválida em Cargo.toml: $version"
+          }
+
+          $tag = "v$version"
+          $existingTag = git ls-remote --tags origin "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $tagExists = -not [string]::IsNullOrWhiteSpace(($existingTag -join '').Trim())
+          $shouldPublish = (-not $tagExists)
+          $shouldBuild = $shouldPublish -or ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')
+
+          $outputs = @(
+            "version=$version"
+            "tag=$tag"
+            "should_publish=$($shouldPublish.ToString().ToLowerInvariant())"
+            "should_build=$($shouldBuild.ToString().ToLowerInvariant())"
+          ) -join "`n"
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "$outputs`n", $utf8NoBom)
+
+          Write-Host "Versão: $version | Tag: $tag | Tag existente: $tagExists | Build: $shouldBuild | Publicar: $shouldPublish"
+
+          if ($tagExists) {
+            Write-Host "::notice title=Release já existente::A tag $tag já existe em origin. Conforme Opção A, a tag e a release existentes não serão alteradas."
+            $summary = @(
+              "## Release $tag não publicada (tag imutável já existente)"
+              ""
+              "A tag ``$tag`` já existe no repositório. Para publicar uma nova release, atualize ``version`` em ``Cargo.toml`` (e sincronize ``Cargo.lock``) na branch ``main``."
+            ) -join "`n"
+            [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, "$summary`n", $utf8NoBom)
+          }
+
+      - name: Configurar toolchain Rust
+        if: steps.meta.outputs.should_build == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache de dependências Rust
+        if: steps.meta.outputs.should_build == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release-msi
+
+      - name: Validar Cargo.lock e integridade SHA-256 dos modelos ONNX
+        if: steps.meta.outputs.should_build == 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          if (-not (Test-Path -LiteralPath 'Cargo.lock' -PathType Leaf)) {
+            throw 'Cargo.lock não encontrado no repositório. Ele é obrigatório para builds reproduzíveis (--locked).'
+          }
+
+          $readme = Get-Content -LiteralPath 'models/README.md' -Raw -Encoding UTF8
+          $modelFiles = @(
+            'selfie_segmenter_square.onnx'
+            'selfie_segmenter_landscape.onnx'
+          )
+
+          foreach ($model in $modelFiles) {
+            $modelPath = Join-Path 'models' $model
+            if (-not (Test-Path -LiteralPath $modelPath -PathType Leaf)) {
+              throw "Modelo ONNX ausente: $modelPath"
+            }
+
+            $escapedModel = [regex]::Escape($model)
+            $pattern = '\|\s*`' + $escapedModel + '`\s*\|[^\r\n]*\|\s*`([0-9a-fA-F]{64})`\s*\|'
+            $match = [regex]::Match($readme, $pattern)
+            if (-not $match.Success) {
+              throw "SHA-256 esperado para $model não encontrado em models/README.md."
+            }
+
+            $expected = $match.Groups[1].Value.ToLowerInvariant()
+            $actual = (Get-FileHash -LiteralPath $modelPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) {
+              throw "Divergência de SHA-256 em $modelPath. Esperado: $expected | Atual: $actual"
+            }
+            Write-Host "OK: $model ($actual)"
+          }
+
+      - name: Verificar ou instalar WiX Toolset v3.14
+        if: steps.meta.outputs.should_build == 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          function Find-WixBin([string[]]$Paths) {
+            foreach ($dir in $Paths) {
+              if ([string]::IsNullOrWhiteSpace($dir)) { continue }
+              if ((Test-Path -LiteralPath (Join-Path $dir 'candle.exe') -PathType Leaf) -and
+                  (Test-Path -LiteralPath (Join-Path $dir 'light.exe') -PathType Leaf)) {
+                return $dir
+              }
+            }
+            return $null
+          }
+
+          $candidates = @()
+          $candleCmd = Get-Command candle.exe -ErrorAction SilentlyContinue
+          if ($candleCmd) {
+            $candidates += (Split-Path -Parent $candleCmd.Source)
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:WIX)) {
+            $candidates += (Join-Path $env:WIX 'bin')
+          }
+          $candidates += @(
+            'C:\wix314\bin'
+            'C:\Program Files (x86)\WiX Toolset v3.14\bin'
+            'C:\Program Files\WiX Toolset v3.14\bin'
+          )
+
+          $wixBin = Find-WixBin $candidates
+
+          if (-not $wixBin) {
+            Write-Host "WiX v3.14 não encontrado. Instalando via Chocolatey..."
+            choco install wixtoolset --version $env:WIX_VERSION --allow-downgrade -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $machineWix = [Environment]::GetEnvironmentVariable('WIX', 'Machine')
+            $postCandidates = @()
+            if (-not [string]::IsNullOrWhiteSpace($machineWix)) {
+              $postCandidates += (Join-Path $machineWix 'bin')
+            }
+            $postCandidates += @(
+              'C:\Program Files (x86)\WiX Toolset v3.14\bin'
+              'C:\Program Files\WiX Toolset v3.14\bin'
+            )
+            $wixBin = Find-WixBin $postCandidates
+          }
+
+          if (-not $wixBin) {
+            throw 'Não foi possível localizar candle.exe e light.exe do WiX Toolset v3.14.'
+          }
+
+          $wixRoot = Split-Path -Parent $wixBin
+          $candleBanner = (& (Join-Path $wixBin 'candle.exe') -? 2>&1 | Select-Object -First 1)
+          $global:LASTEXITCODE = 0
+          if ([string]::IsNullOrWhiteSpace($candleBanner)) {
+            $candleBanner = "WiX v$($env:WIX_VERSION)"
+          }
+
+          Write-Host "WiX bin: $wixBin ($candleBanner)"
+          [System.IO.File]::AppendAllText($env:GITHUB_PATH, "$wixBin`n", $utf8NoBom)
+          [System.IO.File]::AppendAllText(
+            $env:GITHUB_ENV,
+            "WIX=$wixRoot`nWIX_BIN=$wixBin`nWIX_VERSION_INFO=$candleBanner`n",
+            $utf8NoBom
+          )
+
+      - name: Instalar cargo-wix e cargo-cyclonedx (versões fixadas)
+        if: steps.meta.outputs.should_build == 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo install --locked cargo-wix --version $env:CARGO_WIX_VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo install --locked cargo-cyclonedx --version $env:CARGO_CYCLONEDX_VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Compilar DeskRec em release e gerar instalador MSI
+        if: steps.meta.outputs.should_build == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $targetBinDir = Join-Path 'target' (Join-Path $env:TARGET 'release')
+          $exePath = Join-Path $targetBinDir 'deskrec.exe'
+          if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            throw "Executável não encontrado após o build: $exePath"
+          }
+
+          cargo wix --no-build --nocapture --bin-path $env:WIX_BIN --target $env:TARGET --target-bin-dir $targetBinDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $msiName = "DeskRec-$($env:VERSION)-x86_64.msi"
+          $msiPath = Join-Path 'target\wix' $msiName
+          if (-not (Test-Path -LiteralPath $msiPath -PathType Leaf)) {
+            $found = Get-ChildItem -Path 'target\wix' -Filter '*.msi' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+            throw "MSI esperado não encontrado ($msiPath). Encontrados: $($found -join ', ')"
+          }
+          Write-Host "MSI gerado com sucesso: $msiPath"
+
+      - name: Preparar SBOM CycloneDX e arquivos de autenticidade
+        if: steps.meta.outputs.should_build == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $workspace = (Get-Location).Path
+          $stageDir = Join-Path $workspace 'release-assets'
+
+          if (Test-Path -LiteralPath $stageDir) {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $stageDir | Out-Null
+
+          $msiName = "DeskRec-$($env:VERSION)-x86_64.msi"
+          $msiSource = Join-Path $workspace (Join-Path 'target\wix' $msiName)
+          $msiDest = Join-Path $stageDir $msiName
+          $exePath = Join-Path $workspace (Join-Path 'target' (Join-Path $env:TARGET 'release\deskrec.exe'))
+          $sbomName = "DeskRec-$($env:VERSION)-sbom.cdx.json"
+          $sbomTemp = Join-Path $workspace 'deskrec-sbom.json'
+          $sbomDest = Join-Path $stageDir $sbomName
+
+          Copy-Item -LiteralPath $msiSource -Destination $msiDest
+          Copy-Item -LiteralPath (Join-Path $workspace 'Cargo.lock') -Destination (Join-Path $stageDir 'Cargo.lock')
+          Copy-Item -LiteralPath (Join-Path $workspace 'LICENSE') -Destination (Join-Path $stageDir 'LICENSE')
+          Copy-Item -LiteralPath (Join-Path $workspace 'models\README.md') -Destination (Join-Path $stageDir 'MODELS-README.md')
+
+          if (Test-Path -LiteralPath $sbomTemp) {
+            Remove-Item -LiteralPath $sbomTemp -Force
+          }
+          cargo cyclonedx --format json --spec-version 1.5 --target $env:TARGET --describe crate --override-filename deskrec-sbom
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath $sbomTemp -PathType Leaf)) {
+            throw "SBOM CycloneDX esperado não encontrado: $sbomTemp"
+          }
+          Move-Item -LiteralPath $sbomTemp -Destination $sbomDest
+
+          $msiHash = (Get-FileHash -LiteralPath $msiDest -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $lockHash = (Get-FileHash -LiteralPath (Join-Path $stageDir 'Cargo.lock') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $squareHash = (Get-FileHash -LiteralPath (Join-Path $workspace 'models\selfie_segmenter_square.onnx') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $landscapeHash = (Get-FileHash -LiteralPath (Join-Path $workspace 'models\selfie_segmenter_landscape.onnx') -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          [System.IO.File]::WriteAllText((Join-Path $stageDir "$msiName.sha256"), "$msiHash  $msiName`n", $utf8NoBom)
+
+          $rustcVer = (rustc --version).Trim()
+          $cargoVer = (cargo --version).Trim()
+          $cargoWixVer = (cargo wix --version).Trim()
+          $cyclonedxVer = (cargo cyclonedx --version).Trim()
+          $osVer = [System.Environment]::OSVersion.VersionString
+          $buildUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+          $repoUrl = "https://github.com/$($env:GITHUB_REPOSITORY)"
+          $runUrl = "$repoUrl/actions/runs/$($env:GITHUB_RUN_ID)"
+
+          $buildInfo = @(
+            "Projeto: DeskRec"
+            "Versao: $($env:VERSION)"
+            "Tag: $($env:TAG)"
+            "Branch: main"
+            "Commit SHA: $($env:GITHUB_SHA)"
+            "Repositorio GitHub: $repoUrl"
+            "Execucao do Workflow: $runUrl"
+            "Data/Hora do Build (UTC): $buildUtc"
+            "Target: $($env:TARGET)"
+            "Sistema do Runner: $osVer"
+            "rustc: $rustcVer"
+            "cargo: $cargoVer"
+            "cargo-wix: $cargoWixVer"
+            "cargo-cyclonedx: $cyclonedxVer"
+            "WiX: $($env:WIX_VERSION_INFO)"
+            ""
+            "Hashes SHA-256:"
+            "  $msiName = $msiHash"
+            "  deskrec.exe (embutido no MSI) = $exeHash"
+            "  Cargo.lock = $lockHash"
+            "  models/selfie_segmenter_square.onnx = $squareHash"
+            "  models/selfie_segmenter_landscape.onnx = $landscapeHash"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText((Join-Path $stageDir 'BUILD-INFO.txt'), "$buildInfo`n", $utf8NoBom)
+
+          $verifyMd = @(
+            "# Guia de Verificação de Autenticidade — DeskRec $($env:TAG)"
+            ""
+            "Este documento explica como conferir a integridade, a origem e as dependências do instalador ``$msiName``."
+            ""
+            "## 1. Conferir SHA-256"
+            ""
+            "### Windows (PowerShell)"
+            '```powershell'
+            "Get-FileHash .\$msiName -Algorithm SHA256"
+            "Get-Content .\$msiName.sha256"
+            '```'
+            ""
+            "### Linux / macOS"
+            '```bash'
+            "sha256sum -c SHA256SUMS.txt"
+            '```'
+            ""
+            "*(Se ``SHA256SUMS.txt.asc`` estiver presente na release, valide a assinatura GPG opcional com ``gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt``.)*"
+            ""
+            "## 2. Verificar proveniência de build (SLSA / Sigstore via GitHub CLI)"
+            ""
+            "### Online"
+            '```bash'
+            "gh attestation verify $msiName --repo $($env:GITHUB_REPOSITORY)"
+            '```'
+            ""
+            "### Offline"
+            '```bash'
+            "gh attestation verify $msiName --repo $($env:GITHUB_REPOSITORY) --bundle $msiName.provenance.sigstore.json --custom-trusted-root trusted_root.jsonl"
+            '```'
+            ""
+            "## 3. Verificar atestação do SBOM (CycloneDX)"
+            ""
+            "### Online"
+            '```bash'
+            "gh attestation verify $msiName --repo $($env:GITHUB_REPOSITORY) --predicate-type https://cyclonedx.org/bom"
+            '```'
+            ""
+            "### Offline"
+            '```bash'
+            "gh attestation verify $msiName --repo $($env:GITHUB_REPOSITORY) --predicate-type https://cyclonedx.org/bom --bundle $msiName.sbom.sigstore.json --custom-trusted-root trusted_root.jsonl"
+            '```'
+            ""
+            "## 4. Auditar código-fonte, dependências e modelos embarcados"
+            ""
+            "- ``BUILD-INFO.txt``: commit SHA, execução do GitHub Actions, versões das ferramentas e hashes de ``deskrec.exe`` e dos modelos ONNX."
+            "- ``$sbomName``: lista completa de crates, versões e licenças em formato CycloneDX 1.5."
+            "- ``Cargo.lock``: árvore exata de dependências usada na compilação com ``--locked``."
+            "- ``MODELS-README.md``: origem, licença Apache 2.0 e SHA-256 dos modelos MediaPipe Selfie Segmentation embutidos."
+            "- ``LICENSE``: texto integral da licença AGPL-3.0-only."
+            "- ``Source code (zip)`` / ``Source code (tar.gz)``: snapshot automático do código-fonte da tag ``$($env:TAG)``."
+          ) -join "`n"
+          [System.IO.File]::WriteAllText((Join-Path $stageDir 'VERIFY.md'), "$verifyMd`n", $utf8NoBom)
+
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "msi_sha256=$msiHash`nmsi_name=$msiName`nsbom_name=$sbomName`n", $utf8NoBom)
+
+      # Nota: GitHub Artifact Attestations (actions/attest@v4) são gratuitas em repositórios públicos;
+      # em repositórios privados exigem plano GitHub Team/Enterprise.
+      - name: Gerar atestação SLSA Build Provenance (Sigstore)
+        id: attest_provenance
+        if: steps.meta.outputs.should_publish == 'true'
+        uses: actions/attest@v4
+        with:
+          subject-path: release-assets/DeskRec-${{ steps.meta.outputs.version }}-x86_64.msi
+
+      - name: Gerar atestação do SBOM CycloneDX (Sigstore)
+        id: attest_sbom
+        if: steps.meta.outputs.should_publish == 'true'
+        uses: actions/attest@v4
+        with:
+          subject-path: release-assets/DeskRec-${{ steps.meta.outputs.version }}-x86_64.msi
+          sbom-path: release-assets/DeskRec-${{ steps.meta.outputs.version }}-sbom.cdx.json
+
+      - name: Exportar bundles Sigstore offline e trusted_root.jsonl
+        if: steps.meta.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MSI_NAME: DeskRec-${{ steps.meta.outputs.version }}-x86_64.msi
+          PROVENANCE_BUNDLE: ${{ steps.attest_provenance.outputs.bundle-path }}
+          SBOM_BUNDLE: ${{ steps.attest_sbom.outputs.bundle-path }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $workspace = (Get-Location).Path
+          $stageDir = Join-Path $workspace 'release-assets'
+
+          if ([string]::IsNullOrWhiteSpace($env:PROVENANCE_BUNDLE) -or -not (Test-Path -LiteralPath $env:PROVENANCE_BUNDLE -PathType Leaf)) {
+            throw "Bundle de proveniência não encontrado: $($env:PROVENANCE_BUNDLE)"
+          }
+          if ([string]::IsNullOrWhiteSpace($env:SBOM_BUNDLE) -or -not (Test-Path -LiteralPath $env:SBOM_BUNDLE -PathType Leaf)) {
+            throw "Bundle de SBOM não encontrado: $($env:SBOM_BUNDLE)"
+          }
+
+          Copy-Item -LiteralPath $env:PROVENANCE_BUNDLE -Destination (Join-Path $stageDir "$($env:MSI_NAME).provenance.sigstore.json")
+          Copy-Item -LiteralPath $env:SBOM_BUNDLE -Destination (Join-Path $stageDir "$($env:MSI_NAME).sbom.sigstore.json")
+
+          $trustedRoot = gh attestation trusted-root
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $trustedRootContent = ($trustedRoot -join "`n") + "`n"
+          [System.IO.File]::WriteAllText((Join-Path $stageDir 'trusted_root.jsonl'), $trustedRootContent, $utf8NoBom)
+
+      - name: Gerar SHA256SUMS.txt
+        if: steps.meta.outputs.should_build == 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $workspace = (Get-Location).Path
+          $stageDir = Join-Path $workspace 'release-assets'
+
+          $assets = Get-ChildItem -LiteralPath $stageDir -File |
+            Where-Object { $_.Name -notin @('SHA256SUMS.txt', 'SHA256SUMS.txt.asc') } |
+            Sort-Object Name
+
+          $sumLines = foreach ($file in $assets) {
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
+          }
+
+          $content = ($sumLines -join "`n") + "`n"
+          [System.IO.File]::WriteAllText((Join-Path $stageDir 'SHA256SUMS.txt'), $content, $utf8NoBom)
+          Write-Host "SHA256SUMS.txt gerado com $($assets.Count) arquivos."
+
+      - name: Assinar SHA256SUMS.txt com GPG (opcional, via secrets)
+        if: steps.meta.outputs.should_publish == 'true'
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:GPG_PRIVATE_KEY)) {
+            Write-Host 'Secret GPG_PRIVATE_KEY não configurado; pulando assinatura GPG opcional de SHA256SUMS.txt.'
+            exit 0
+          }
+
+          $gpgCmd = Get-Command gpg.exe -ErrorAction SilentlyContinue
+          if ($gpgCmd) {
+            $gpg = $gpgCmd.Source
+          } elseif (Test-Path -LiteralPath 'C:\Program Files\Git\usr\bin\gpg.exe' -PathType Leaf) {
+            $gpg = 'C:\Program Files\Git\usr\bin\gpg.exe'
+          } else {
+            throw 'gpg.exe não encontrado no runner para assinar SHA256SUMS.txt.'
+          }
+
+          $workspace = (Get-Location).Path
+          $stageDir = Join-Path $workspace 'release-assets'
+          $gpgHome = Join-Path $env:RUNNER_TEMP 'deskrec-gnupg'
+          $keyFile = Join-Path $gpgHome 'private.key'
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          if (Test-Path -LiteralPath $gpgHome) {
+            Remove-Item -LiteralPath $gpgHome -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $gpgHome | Out-Null
+
+          try {
+            $env:GNUPGHOME = $gpgHome
+            [System.IO.File]::WriteAllText($keyFile, $env:GPG_PRIVATE_KEY, $utf8NoBom)
+
+            & $gpg --batch --yes --import $keyFile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $sumsPath = Join-Path $stageDir 'SHA256SUMS.txt'
+            $ascPath = Join-Path $stageDir 'SHA256SUMS.txt.asc'
+            $signArgs = @('--batch', '--yes', '--armor', '--detach-sign', '--output', $ascPath)
+            if (-not [string]::IsNullOrEmpty($env:GPG_PASSPHRASE)) {
+              $signArgs += @('--pinentry-mode', 'loopback', '--passphrase', $env:GPG_PASSPHRASE)
+            }
+            $signArgs += $sumsPath
+
+            & $gpg @signArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $fprLines = & $gpg --batch --list-secret-keys --with-colons | Where-Object { $_ -like 'fpr:*' }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $fprText = ($fprLines | ForEach-Object { ($_ -split ':')[9] }) -join "`n"
+            if (-not [string]::IsNullOrWhiteSpace($fprText)) {
+              [System.IO.File]::WriteAllText((Join-Path $stageDir 'GPG-FINGERPRINT.txt'), "$fprText`n", $utf8NoBom)
+            }
+            Write-Host 'SHA256SUMS.txt.asc gerado com sucesso.'
+          } finally {
+            Remove-Item -LiteralPath $gpgHome -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Criar tag imutável e publicar GitHub Release
+        if: steps.meta.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          MSI_NAME: DeskRec-${{ steps.meta.outputs.version }}-x86_64.msi
+          SBOM_NAME: DeskRec-${{ steps.meta.outputs.version }}-sbom.cdx.json
+          MSI_SHA256: ${{ steps.meta.outputs.msi_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $workspace = (Get-Location).Path
+          $stageDir = Join-Path $workspace 'release-assets'
+
+          $raceCheck = git ls-remote --tags origin "refs/tags/$($env:TAG)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not [string]::IsNullOrWhiteSpace(($raceCheck -join '').Trim())) {
+            throw "A tag $($env:TAG) foi criada concorrentemente. Abortando para preservar imutabilidade."
+          }
+
+          git config user.name 'github-actions[bot]'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          git tag -a "$($env:TAG)" "$($env:GITHUB_SHA)" -m "DeskRec $($env:TAG)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git push origin "refs/tags/$($env:TAG)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $hasGpg = Test-Path -LiteralPath (Join-Path $stageDir 'SHA256SUMS.txt.asc') -PathType Leaf
+          $gpgLine = if ($hasGpg) {
+            "- ``SHA256SUMS.txt.asc`` / ``GPG-FINGERPRINT.txt``: assinatura GPG destacada de ``SHA256SUMS.txt``"
+          } else {
+            "- *(Assinatura GPG opcional não configurada nesta execução)*"
+          }
+
+          $notes = @(
+            "## DeskRec $($env:TAG) (Windows x86_64)"
+            ""
+            "Instalador compilado em modo ``release`` a partir da branch ``main`` (commit ``$($env:GITHUB_SHA)``)."
+            ""
+            "**SHA-256 do instalador (``$($env:MSI_NAME)``):**"
+            "``$($env:MSI_SHA256)``"
+            ""
+            "### Arquivos de autenticidade incluídos"
+            "- ``$($env:MSI_NAME)`` e ``$($env:MSI_NAME).sha256``"
+            "- ``SHA256SUMS.txt`` (hash SHA-256 de todos os arquivos desta release)"
+            $gpgLine
+            "- ``$($env:MSI_NAME).provenance.sigstore.json`` (SLSA Build Provenance offline)"
+            "- ``$($env:MSI_NAME).sbom.sigstore.json`` (atestação Sigstore do SBOM offline)"
+            "- ``trusted_root.jsonl`` (raízes confiáveis Sigstore para verificação offline)"
+            "- ``$($env:SBOM_NAME)`` (SBOM CycloneDX 1.5)"
+            "- ``Cargo.lock`` (snapshot exato das dependências)"
+            "- ``BUILD-INFO.txt``, ``MODELS-README.md``, ``LICENSE`` (AGPL-3.0-only) e ``VERIFY.md``"
+            ""
+            "### Verificação rápida"
+            '```bash'
+            "gh attestation verify $($env:MSI_NAME) --repo $($env:GITHUB_REPOSITORY)"
+            "sha256sum -c SHA256SUMS.txt"
+            '```'
+            ""
+            "Consulte ``VERIFY.md`` para instruções completas no Windows e Linux (incluindo verificação offline)."
+          ) -join "`n"
+
+          $notesPath = Join-Path $workspace 'release-notes.md'
+          [System.IO.File]::WriteAllText($notesPath, "$notes`n", $utf8NoBom)
+
+          $assetFiles = Get-ChildItem -LiteralPath $stageDir -File | Sort-Object Name | ForEach-Object { $_.FullName }
+          gh release create "$($env:TAG)" @assetFiles --verify-tag --latest --title "DeskRec $($env:TAG)" --notes-file $notesPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $summary = @(
+            "## Release $($env:TAG) publicada"
+            ""
+            "- Commit: ``$($env:GITHUB_SHA)``"
+            "- Instalador: ``$($env:MSI_NAME)``"
+            "- SHA-256: ``$($env:MSI_SHA256)``"
+            "- Arquivos enviados: $($assetFiles.Count)"
+          ) -join "`n"
+          [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, "$summary`n", $utf8NoBom)
+
+      - name: Salvar artefato do run (workflow_dispatch em tag já existente)
+        if: steps.meta.outputs.should_build == 'true' && steps.meta.outputs.should_publish == 'false'
+        uses: actions/upload-artifact@v6
+        with:
+          name: deskrec-${{ steps.meta.outputs.version }}-dry-run
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
