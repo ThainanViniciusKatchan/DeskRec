@@ -16,7 +16,7 @@
 //! transições entre visível, minimizada, bandeja do sistema (systray) e fechada.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -35,14 +35,15 @@ use windows_capture::settings::{
 use windows_capture::window::Window;
 
 use super::d3d11_gpu::{
-    D3D11GpuCompositor, GpuAsyncTickSpec, GpuVerticalSpec, PreviewBranch, make_black_nv12,
-    probe_hardware_support, shaders_available,
+    D3D11GpuCompositor, GpuAsyncTickSpec, GpuSourceIngestor, GpuVerticalSpec, STAGING_RING_LEN,
+    make_black_nv12, probe_hardware_support, shaders_available,
 };
 use super::{
     CaptureTarget, DisplayId, DisplayInfo, Frame, FrameSink, GpuRecordingPlan, PixelFormat,
     ScreenCapturer, SharedFrame, WindowCaptureStatus, WindowId, WindowInfo,
     normalize_point_in_rect, resample_bgra,
 };
+use crate::metrics::{Branch, MetricStage, SessionMetrics};
 use crate::overlay::CameraFrame;
 use crate::settings::{CameraOverlay, VerticalPipStyle, VerticalSettings, VerticalSplitSource};
 use crate::vertical::{FollowCamera, StaticImage, split_heights};
@@ -750,7 +751,15 @@ struct Pacer {
 
 impl Pacer {
     /// `tick` roda em deadline cumulativo com timer de alta resolução (~1 ms).
-    fn spawn(mut tick: impl FnMut() + Send + 'static, fps: u32) -> Self {
+    fn spawn(tick: impl FnMut() + Send + 'static, fps: u32) -> Self {
+        Self::spawn_with_shutdown(tick, || {}, fps)
+    }
+
+    fn spawn_with_shutdown(
+        mut tick: impl FnMut() + Send + 'static,
+        mut on_exit: impl FnMut() + Send + 'static,
+        fps: u32,
+    ) -> Self {
         let halt = Arc::new(AtomicBool::new(false));
         let flag = halt.clone();
         let interval = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
@@ -777,6 +786,7 @@ impl Pacer {
                         next_tick = after + interval;
                     }
                 }
+                on_exit();
             })
             .ok();
 
@@ -1334,7 +1344,7 @@ struct GpuRuntimeState {
     interval: Duration,
     emitted: u64,
     last_preview_at: Option<Instant>,
-    has_source: bool,
+    last_preview_gen: u64,
     last_h_nv12: Option<(u64, Arc<Vec<u8>>)>,
     last_v_nv12: Option<(u64, Arc<Vec<u8>>)>,
     black_h_nv12: Option<Arc<Vec<u8>>>,
@@ -1361,7 +1371,7 @@ impl GpuRuntimeState {
             interval: Duration::from_secs_f64(1.0 / fps.max(1) as f64),
             emitted: 0,
             last_preview_at: None,
-            has_source: false,
+            last_preview_gen: 0,
             last_h_nv12: None,
             last_v_nv12: None,
             black_h_nv12,
@@ -1373,11 +1383,23 @@ impl GpuRuntimeState {
     }
 }
 
+struct GpuBranchFrame {
+    gen_id: u64,
+    data: Arc<Vec<u8>>,
+    captured_at: Option<Instant>,
+}
+
 struct GpuRenderedTick {
     pts: Duration,
-    h_frame: Option<(u64, Arc<Vec<u8>>)>,
-    v_frame: Option<(u64, Arc<Vec<u8>>)>,
-    preview: Option<(u32, u32, Vec<u8>)>,
+    h_frame: Option<GpuBranchFrame>,
+    v_frame: Option<GpuBranchFrame>,
+    preview_nv12: Option<(u32, u32, Arc<Vec<u8>>)>,
+}
+
+enum GpuTickResult {
+    Ready(GpuRenderedTick),
+    NotReady,
+    NoSource,
 }
 
 fn gpu_plan_supports_nv12(plan: &GpuRecordingPlan) -> bool {
@@ -1393,7 +1415,11 @@ fn gpu_plan_supports_nv12(plan: &GpuRecordingPlan) -> bool {
     (plan.horizontal.is_some() || plan.vertical.is_some()) && h_ok && v_ok
 }
 
-fn render_gpu_tick(shared: &Arc<Mutex<GpuRuntimeState>>) -> Option<GpuRenderedTick> {
+fn render_gpu_tick(shared: &Arc<Mutex<GpuRuntimeState>>, sinks: &GpuSinks) -> GpuTickResult {
+    if !sinks.ingestor.has_source() {
+        return GpuTickResult::NoSource;
+    }
+
     let (
         overlay_cfg,
         vertical_cfg,
@@ -1405,9 +1431,15 @@ fn render_gpu_tick(shared: &Arc<Mutex<GpuRuntimeState>>) -> Option<GpuRenderedTi
         h_meta,
         v_meta,
     ) = {
-        let guard = shared.lock().ok()?;
-        if !guard.has_source || guard.compositor.is_none() {
-            return None;
+        let lock_t0 = Instant::now();
+        let Ok(guard) = shared.lock() else {
+            return GpuTickResult::NoSource;
+        };
+        if let Some(m) = &sinks.metrics {
+            m.record_since(MetricStage::PacerLockWait, lock_t0);
+        }
+        if guard.compositor.is_none() || !sinks.ingestor.has_source() {
+            return GpuTickResult::NoSource;
         }
         let h_meta = guard
             .plan
@@ -1465,22 +1497,23 @@ fn render_gpu_tick(shared: &Arc<Mutex<GpuRuntimeState>>) -> Option<GpuRenderedTi
         None
     };
     let cursor_pos = cursor.as_ref().and_then(|loc| loc.locate());
-    let has_unread_preview = preview_buf.has_unread();
-
-    let mut h_frame = None;
-    let mut v_frame = None;
-    let mut preview = None;
 
     let (pts, submission) = {
-        let mut guard = shared.lock().ok()?;
+        let lock_t0 = Instant::now();
+        let Ok(mut guard) = shared.lock() else {
+            return GpuTickResult::NoSource;
+        };
+        if let Some(m) = &sinks.metrics {
+            m.record_since(MetricStage::PacerLockWait, lock_t0);
+        }
+        let Some((src_w, src_h)) = guard
+            .compositor
+            .as_ref()
+            .and_then(D3D11GpuCompositor::source_size)
+        else {
+            return GpuTickResult::NoSource;
+        };
         let pts = guard.interval.mul_f64(guard.emitted as f64);
-        let now = Instant::now();
-        let preview_dispatch_due = !has_unread_preview
-            && guard
-                .last_preview_at
-                .is_none_or(|prev| now.duration_since(prev) >= preview_interval);
-
-        let (src_w, src_h) = guard.compositor.as_ref()?.source_size()?;
         let v_crop = v_meta.as_ref().map(|(vw, vh, _)| {
             let split_mode = if use_split_image {
                 split_image.is_some()
@@ -1497,34 +1530,10 @@ fn render_gpu_tick(shared: &Arc<Mutex<GpuRuntimeState>>) -> Option<GpuRenderedTi
                 .step(src_w, src_h, *vw, screen_h, cursor_pos, &vertical)
         });
 
-        let want_h_preview = h_meta
-            .as_ref()
-            .is_some_and(|(_, _, en)| en.load(Ordering::Relaxed));
-        let want_v_preview = v_meta
-            .as_ref()
-            .is_some_and(|(_, _, en)| en.load(Ordering::Relaxed));
-        let preview_branch = if want_v_preview {
-            v_meta
-                .as_ref()
-                .map(|(vw, vh, _)| (PreviewBranch::Vertical, *vw, *vh))
-        } else if want_h_preview {
-            h_meta
-                .as_ref()
-                .map(|(hw, hh, _)| (PreviewBranch::Horizontal, *hw, *hh))
-        } else {
-            None
-        };
-        let dispatch_preview = if preview_dispatch_due {
-            preview_branch.and_then(|(which, sw, sh)| {
-                let (pw, ph) = crate::preview::fit(sw, sh);
-                (pw > 0 && ph > 0).then_some((which, pw, ph))
-            })
-        } else {
-            None
-        };
-
         let split_ref = split_image.as_ref().map(|(ig, arc)| (*ig, arc.as_ref()));
-        let comp = guard.compositor.as_mut()?;
+        let Some(comp) = guard.compositor.as_mut() else {
+            return GpuTickResult::NoSource;
+        };
         let submission = comp.begin_async_tick(GpuAsyncTickSpec {
             horizontal: h_meta.as_ref().map(|(hw, hh, _)| (*hw, *hh)),
             vertical: v_meta.as_ref().zip(v_crop).map(|((vw, vh, _), crop)| {
@@ -1542,12 +1551,9 @@ fn render_gpu_tick(shared: &Arc<Mutex<GpuRuntimeState>>) -> Option<GpuRenderedTi
             }),
             overlay: &overlay,
             camera: camera.as_deref(),
-            dispatch_preview,
-            harvest_preview: preview_branch.is_some(),
+            dispatch_preview: None,
+            harvest_preview: false,
         });
-        if submission.preview_dispatched {
-            guard.last_preview_at = Some(now);
-        }
         (pts, submission)
     };
 
@@ -1555,53 +1561,272 @@ fn render_gpu_tick(shared: &Arc<Mutex<GpuRuntimeState>>) -> Option<GpuRenderedTi
     // compartilhado com `on_frame_arrived`, evitando travar o callback WGC.
     let harvest = submission.harvest();
 
-    let mut guard = shared.lock().ok()?;
-    if let Some(comp) = guard.compositor.as_mut() {
-        let out = comp.commit_async_tick(harvest);
-        h_frame = out.horizontal;
-        v_frame = out.vertical;
-        preview = out.preview;
+    let lock_t0 = Instant::now();
+    let Ok(mut guard) = shared.lock() else {
+        return GpuTickResult::NotReady;
+    };
+    if let Some(m) = &sinks.metrics {
+        m.record_since(MetricStage::PacerLockWait, lock_t0);
+    }
+    let Some(comp) = guard.compositor.as_mut() else {
+        return GpuTickResult::NoSource;
+    };
+    let out = comp.commit_async_tick(harvest);
+
+    if let Some(m) = &sinks.metrics {
+        if h_meta.is_some() {
+            m.record_staging_occupied(Branch::Horizontal, out.h_occupied);
+            if out.h_still_drawing {
+                m.inc_do_not_wait_not_ready(Branch::Horizontal);
+            }
+            if out.h_overflowed {
+                m.inc_staging_overflow(Branch::Horizontal);
+            }
+            if out.h_superseded > 0 {
+                m.add_staging_superseded(Branch::Horizontal, out.h_superseded);
+            }
+            if let Some(d) = out.gpu_compose_h_dur {
+                m.record_duration(MetricStage::GpuComposeH, d);
+            }
+            if let Some(d) = out.staging_copy_h_dur {
+                m.record_duration(MetricStage::StagingCopyH, d);
+            }
+            if let Some(d) = out.readback_wait_h_dur {
+                m.record_duration(MetricStage::GpuReadbackWaitH, d);
+            }
+        }
+        if v_meta.is_some() {
+            m.record_staging_occupied(Branch::Vertical, out.v_occupied);
+            if out.v_still_drawing {
+                m.inc_do_not_wait_not_ready(Branch::Vertical);
+            }
+            if out.v_overflowed {
+                m.inc_staging_overflow(Branch::Vertical);
+            }
+            if out.v_superseded > 0 {
+                m.add_staging_superseded(Branch::Vertical, out.v_superseded);
+            }
+            if let Some(d) = out.gpu_compose_v_dur {
+                m.record_duration(MetricStage::GpuComposeV, d);
+            }
+            if let Some(d) = out.staging_copy_v_dur {
+                m.record_duration(MetricStage::StagingCopyV, d);
+            }
+            if let Some(d) = out.readback_wait_v_dur {
+                m.record_duration(MetricStage::GpuReadbackWaitV, d);
+            }
+        }
+        if out.do_not_wait_unsupported {
+            m.inc_do_not_wait_unsupported();
+        }
+        if out.buffer_allocs > 0 {
+            m.add_buffer_allocs(out.buffer_allocs);
+        }
+        m.maybe_emit_periodic_report();
     }
 
-    if h_frame.is_some() {
-        guard.last_h_nv12 = h_frame.clone();
+    if out.do_not_wait_unsupported && !sinks.do_not_wait_warned.swap(true, Ordering::Relaxed) {
+        log::warn!(
+            "driver D3D11 reportou suporte indisponível para DO_NOT_WAIT/query durante readback assíncrono"
+        );
     }
-    if v_frame.is_some() {
-        guard.last_v_nv12 = v_frame.clone();
-    }
-    if h_frame.is_some() || v_frame.is_some() {
-        guard.emitted += 1;
-        Some(GpuRenderedTick {
-            pts,
-            h_frame,
-            v_frame,
-            preview,
-        })
+
+    let h_out_frame = if h_meta.is_some() {
+        if let Some(fresh) = out.h_fresh_frame.as_ref() {
+            guard.last_h_nv12 = Some((fresh.gen_id, fresh.data.clone()));
+            Some(GpuBranchFrame {
+                gen_id: fresh.gen_id,
+                data: fresh.data.clone(),
+                captured_at: Some(fresh.captured_at),
+            })
+        } else if !out.h_still_drawing && out.h_pending_count == 0 {
+            out.h_frame.as_ref().map(|last| GpuBranchFrame {
+                gen_id: last.gen_id,
+                data: last.data.clone(),
+                captured_at: None,
+            })
+        } else {
+            None
+        }
     } else {
         None
+    };
+
+    let v_out_frame = if v_meta.is_some() {
+        if let Some(fresh) = out.v_fresh_frame.as_ref() {
+            guard.last_v_nv12 = Some((fresh.gen_id, fresh.data.clone()));
+            Some(GpuBranchFrame {
+                gen_id: fresh.gen_id,
+                data: fresh.data.clone(),
+                captured_at: Some(fresh.captured_at),
+            })
+        } else if !out.v_still_drawing && out.v_pending_count == 0 {
+            out.v_frame.as_ref().map(|last| GpuBranchFrame {
+                gen_id: last.gen_id,
+                data: last.data.clone(),
+                captured_at: None,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // N4: preview gerado em CPU diretamente do frame NV12 já colhido (sem readback GPU extra)
+    // e com prioridade absoluta aos anéis de gravação.
+    let want_h_preview = h_meta
+        .as_ref()
+        .is_some_and(|(_, _, en)| en.load(Ordering::Relaxed));
+    let want_v_preview = v_meta
+        .as_ref()
+        .is_some_and(|(_, _, en)| en.load(Ordering::Relaxed));
+    let preview_candidate = if want_v_preview {
+        v_meta
+            .as_ref()
+            .and_then(|(vw, vh, _)| out.v_frame.as_ref().map(|f| (*vw, *vh, f)))
+    } else if want_h_preview {
+        h_meta
+            .as_ref()
+            .and_then(|(hw, hh, _)| out.h_frame.as_ref().map(|f| (*hw, *hh, f)))
+    } else {
+        None
+    };
+
+    let mut preview_nv12 = None;
+    if want_v_preview || want_h_preview {
+        let now = Instant::now();
+        let preview_due = guard
+            .last_preview_at
+            .is_none_or(|prev| now.duration_since(prev) >= preview_interval);
+        if preview_due {
+            let under_pressure = out.h_still_drawing
+                || out.v_still_drawing
+                || out.h_occupied >= STAGING_RING_LEN - 1
+                || out.v_occupied >= STAGING_RING_LEN - 1;
+            if preview_buf.has_unread() {
+                if let Some(m) = &sinks.metrics {
+                    m.inc_preview_skipped_unread();
+                }
+            } else if let Some((pw, ph, frame)) = preview_candidate {
+                if guard.last_preview_gen != 0 && frame.gen_id == guard.last_preview_gen {
+                    if let Some(m) = &sinks.metrics {
+                        m.inc_preview_skipped_unchanged();
+                    }
+                } else if under_pressure {
+                    if let Some(m) = &sinks.metrics {
+                        m.inc_preview_skipped_pressure();
+                    }
+                } else {
+                    guard.last_preview_at = Some(now);
+                    guard.last_preview_gen = frame.gen_id;
+                    preview_nv12 = Some((pw, ph, frame.data.clone()));
+                }
+            } else if under_pressure && let Some(m) = &sinks.metrics {
+                m.inc_preview_skipped_pressure();
+            }
+        }
+    }
+
+    if h_out_frame.is_some() || v_out_frame.is_some() {
+        guard.emitted += 1;
+        GpuTickResult::Ready(GpuRenderedTick {
+            pts,
+            h_frame: h_out_frame,
+            v_frame: v_out_frame,
+            preview_nv12,
+        })
+    } else if preview_nv12.is_some() {
+        GpuTickResult::Ready(GpuRenderedTick {
+            pts,
+            h_frame: None,
+            v_frame: None,
+            preview_nv12,
+        })
+    } else {
+        GpuTickResult::NotReady
     }
 }
 
-fn emit_gpu_tick_with_sinks(
-    h_out: Option<&(u32, u32, Arc<dyn FrameSink>)>,
-    v_out: Option<&(u32, u32, Arc<dyn FrameSink>)>,
-    preview_buf: &Arc<crate::preview::PreviewBuffer>,
-    tick: GpuRenderedTick,
-) {
-    if let Some((pw, ph, rgba)) = tick.preview {
-        preview_buf.update_rgba_direct(pw, ph, &rgba);
+fn emit_gpu_tick_with_sinks(sinks: &GpuSinks, tick: GpuRenderedTick) {
+    if let Some((pw, ph, nv12)) = tick.preview_nv12 {
+        let prev_t0 = Instant::now();
+        let updated = sinks.preview_buf.update_from_nv12_with_metrics(
+            pw,
+            ph,
+            &nv12,
+            sinks.metrics.as_deref(),
+        );
+        if let Some(m) = &sinks.metrics {
+            m.record_since(MetricStage::PreviewUpdate, prev_t0);
+            if updated {
+                m.inc_preview_updated();
+            }
+        }
     }
-    if let (Some((hw, hh, h_sink)), Some((gen_id, data))) = (h_out, tick.h_frame) {
-        let sf = SharedFrame::new(*hw, *hh, tick.pts, data)
+    if let (Some((hw, hh, h_sink)), Some(frame)) = (&sinks.h_out, tick.h_frame) {
+        let latency = frame.captured_at.map_or(Duration::ZERO, |t| {
+            Instant::now().saturating_duration_since(t)
+        });
+        let sf = SharedFrame::new(*hw, *hh, tick.pts, frame.data)
             .with_format(PixelFormat::Nv12)
-            .with_generation(gen_id);
+            .with_latency(latency)
+            .with_generation(frame.gen_id);
         h_sink.push_shared(sf);
     }
-    if let (Some((vw, vh, v_sink)), Some((gen_id, data))) = (v_out, tick.v_frame) {
-        let sf = SharedFrame::new(*vw, *vh, tick.pts, data)
+    if let (Some((vw, vh, v_sink)), Some(frame)) = (&sinks.v_out, tick.v_frame) {
+        let latency = frame.captured_at.map_or(Duration::ZERO, |t| {
+            Instant::now().saturating_duration_since(t)
+        });
+        let sf = SharedFrame::new(*vw, *vh, tick.pts, frame.data)
             .with_format(PixelFormat::Nv12)
-            .with_generation(gen_id);
+            .with_latency(latency)
+            .with_generation(frame.gen_id);
         v_sink.push_shared(sf);
+    }
+}
+
+fn drain_gpu_session(shared: &Arc<Mutex<GpuRuntimeState>>, sinks: &GpuSinks) {
+    let _render_guard = sinks.render_lock.lock().ok();
+    let drain_res = shared.lock().ok().and_then(|mut guard| {
+        guard
+            .compositor
+            .as_mut()
+            .map(|comp| comp.drain_pending(Duration::from_millis(150)))
+    });
+    if let Some(drain) = drain_res {
+        let now = Instant::now();
+        if let Some((hw, hh, h_sink)) = sinks.h_out.as_ref() {
+            for frame in drain.h_frames {
+                let latency = now.saturating_duration_since(frame.captured_at);
+                let sf = SharedFrame::new(*hw, *hh, Duration::ZERO, frame.data)
+                    .with_format(PixelFormat::Nv12)
+                    .with_latency(latency)
+                    .with_generation(frame.gen_id);
+                h_sink.push_shared(sf);
+            }
+        }
+        if let Some((vw, vh, v_sink)) = sinks.v_out.as_ref() {
+            for frame in drain.v_frames {
+                let latency = now.saturating_duration_since(frame.captured_at);
+                let sf = SharedFrame::new(*vw, *vh, Duration::ZERO, frame.data)
+                    .with_format(PixelFormat::Nv12)
+                    .with_latency(latency)
+                    .with_generation(frame.gen_id);
+                v_sink.push_shared(sf);
+            }
+        }
+        if let Some(m) = &sinks.metrics {
+            if drain.undrained_h > 0 {
+                m.add_undrained_on_stop(Branch::Horizontal, drain.undrained_h as u64);
+            }
+            if drain.undrained_v > 0 {
+                m.add_undrained_on_stop(Branch::Vertical, drain.undrained_v as u64);
+            }
+        }
+    }
+    if let Some(m) = &sinks.metrics {
+        m.emit_final_report();
     }
 }
 
@@ -1609,11 +1834,17 @@ struct GpuSinks {
     h_out: Option<(u32, u32, Arc<dyn FrameSink>)>,
     v_out: Option<(u32, u32, Arc<dyn FrameSink>)>,
     preview_buf: Arc<crate::preview::PreviewBuffer>,
+    ingestor: Arc<GpuSourceIngestor>,
+    metrics: Option<Arc<SessionMetrics>>,
+    suppress_frames: AtomicBool,
+    active_generation: AtomicU64,
+    init_failed: AtomicBool,
+    do_not_wait_warned: AtomicBool,
     /// Serializa `render_gpu_tick` sem bloquear `on_frame_arrived` (`ingest_wgc_texture`).
     render_lock: Mutex<()>,
 }
 
-fn split_gpu_sinks(plan: &mut GpuRecordingPlan) -> GpuSinks {
+fn split_gpu_sinks(plan: &mut GpuRecordingPlan, metrics: Option<Arc<SessionMetrics>>) -> GpuSinks {
     struct ArcSinkProxy(Arc<dyn FrameSink>);
     impl FrameSink for ArcSinkProxy {
         fn acquire(&self) -> Vec<u8> {
@@ -1627,6 +1858,7 @@ fn split_gpu_sinks(plan: &mut GpuRecordingPlan) -> GpuSinks {
         }
     }
 
+    plan.preview_buffer.set_metrics(metrics.clone());
     let h_out = plan.horizontal.as_mut().map(|h| {
         let prev = std::mem::replace(&mut h.sink, Box::new(ArcSinkProxy(Arc::new(NoopSink))));
         let arc: Arc<dyn FrameSink> = Arc::from(prev);
@@ -1646,6 +1878,12 @@ fn split_gpu_sinks(plan: &mut GpuRecordingPlan) -> GpuSinks {
         h_out,
         v_out,
         preview_buf: plan.preview_buffer.clone(),
+        ingestor: Arc::new(GpuSourceIngestor::new(1)),
+        metrics,
+        suppress_frames: AtomicBool::new(false),
+        active_generation: AtomicU64::new(1),
+        init_failed: AtomicBool::new(false),
+        do_not_wait_warned: AtomicBool::new(false),
         render_lock: Mutex::new(()),
     }
 }
@@ -1666,8 +1904,10 @@ struct GpuDisplayFlags {
 }
 
 struct GpuDisplayHandler {
+    generation: u64,
     shared: Arc<Mutex<GpuRuntimeState>>,
     sinks: Arc<GpuSinks>,
+    compositor_ready: bool,
 }
 
 impl GraphicsCaptureApiHandler for GpuDisplayHandler {
@@ -1676,8 +1916,10 @@ impl GraphicsCaptureApiHandler for GpuDisplayHandler {
 
     fn new(ctx: CaptureContext<Self::Flags>) -> Result<Self, Self::Error> {
         Ok(Self {
+            generation: 1,
             shared: ctx.flags.shared,
             sinks: ctx.flags.sinks,
+            compositor_ready: false,
         })
     }
 
@@ -1686,70 +1928,84 @@ impl GraphicsCaptureApiHandler for GpuDisplayHandler {
         frame: &mut WgcFrame<'_>,
         _control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
+        let cb_t0 = Instant::now();
         let (src_w, src_h) = (frame.width(), frame.height());
         if src_w == 0 || src_h == 0 {
             return Ok(());
         }
-        let needs_first_emit = {
+        if self.sinks.init_failed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if !self.compositor_ready {
+            let lock_t0 = Instant::now();
             let Ok(mut guard) = self.shared.lock() else {
                 return Ok(());
             };
+            if let Some(m) = &self.sinks.metrics {
+                m.record_since(MetricStage::WgcLockWait, lock_t0);
+            }
             if guard.init_failed {
                 return Ok(());
             }
             if guard.compositor.is_none() {
-                match D3D11GpuCompositor::new(
+                match D3D11GpuCompositor::new_with_ingestor(
                     frame.device().clone(),
                     frame.device_context().clone(),
+                    self.sinks.ingestor.clone(),
                 ) {
                     Ok(comp) => guard.compositor = Some(comp),
                     Err(err) => {
                         log::warn!("compositor GPU D3D11 indisponível na captura: {err:#}");
                         guard.init_failed = true;
+                        self.sinks.init_failed.store(true, Ordering::Release);
                         return Err(WindowsCaptureError::Frame(err.to_string()));
                     }
                 }
             }
-            if let Some(comp) = guard.compositor.as_mut() {
-                if let Err(err) = comp.ingest_wgc_texture(frame.as_raw_texture(), src_w, src_h) {
-                    return Err(WindowsCaptureError::Frame(err.to_string()));
-                }
-                guard.has_source = true;
-            }
-            guard.emitted == 0
-        };
-        if needs_first_emit
-            && let Ok(_render_guard) = self.sinks.render_lock.try_lock()
-            && let Some(tick) = render_gpu_tick(&self.shared)
-        {
-            emit_gpu_tick_with_sinks(
-                self.sinks.h_out.as_ref(),
-                self.sinks.v_out.as_ref(),
-                &self.sinks.preview_buf,
-                tick,
-            );
+            self.compositor_ready = true;
+        }
+
+        let captured_at = Instant::now();
+        let lock_t0 = Instant::now();
+        let ingest_res = self.sinks.ingestor.ingest_wgc_texture(
+            frame.device(),
+            frame.device_context(),
+            frame.as_raw_texture(),
+            src_w,
+            src_h,
+            captured_at,
+            self.generation,
+        );
+        if let Some(m) = &self.sinks.metrics {
+            m.record_since(MetricStage::WgcLockWait, lock_t0);
+        }
+        if let Err(err) = ingest_res {
+            return Err(WindowsCaptureError::Frame(err.to_string()));
+        }
+        if let Some(m) = &self.sinks.metrics {
+            m.record_since(MetricStage::WgcCallback, cb_t0);
         }
         Ok(())
     }
 }
 
 fn spawn_gpu_pacer(shared: Arc<Mutex<GpuRuntimeState>>, sinks: Arc<GpuSinks>, fps: u32) -> Pacer {
-    Pacer::spawn(
+    let tick_shared = shared.clone();
+    let tick_sinks = sinks.clone();
+    Pacer::spawn_with_shutdown(
         move || {
-            let tick = {
-                let Ok(_render_guard) = sinks.render_lock.lock() else {
+            let tick_res = {
+                let Ok(_render_guard) = tick_sinks.render_lock.lock() else {
                     return;
                 };
-                render_gpu_tick(&shared)
+                render_gpu_tick(&tick_shared, &tick_sinks)
             };
-            if let Some(tick) = tick {
-                emit_gpu_tick_with_sinks(
-                    sinks.h_out.as_ref(),
-                    sinks.v_out.as_ref(),
-                    &sinks.preview_buf,
-                    tick,
-                );
+            if let GpuTickResult::Ready(tick) = tick_res {
+                emit_gpu_tick_with_sinks(&tick_sinks, tick);
             }
+        },
+        move || {
+            drain_gpu_session(&shared, &sinks);
         },
         fps,
     )
@@ -1767,6 +2023,7 @@ struct GpuWindowWgcHandler {
     generation: u64,
     shared: Arc<Mutex<GpuRuntimeState>>,
     sinks: Arc<GpuSinks>,
+    compositor_ready: bool,
 }
 
 impl GraphicsCaptureApiHandler for GpuWindowWgcHandler {
@@ -1779,6 +2036,7 @@ impl GraphicsCaptureApiHandler for GpuWindowWgcHandler {
             generation: ctx.flags.generation,
             shared: ctx.flags.shared,
             sinks: ctx.flags.sinks,
+            compositor_ready: false,
         })
     }
 
@@ -1787,6 +2045,7 @@ impl GraphicsCaptureApiHandler for GpuWindowWgcHandler {
         frame: &mut WgcFrame<'_>,
         _control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
+        let cb_t0 = Instant::now();
         let (src_w, src_h) = (frame.width(), frame.height());
         if src_w == 0 || src_h == 0 {
             return Ok(());
@@ -1795,11 +2054,21 @@ impl GraphicsCaptureApiHandler for GpuWindowWgcHandler {
         if win32::window_state(hwnd) != WindowState::Visible {
             return Ok(());
         }
+        if self.sinks.init_failed.load(Ordering::Acquire)
+            || self.sinks.active_generation.load(Ordering::Acquire) != self.generation
+            || self.sinks.suppress_frames.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
 
-        let needs_first_emit = {
+        if !self.compositor_ready {
+            let lock_t0 = Instant::now();
             let Ok(mut guard) = self.shared.lock() else {
                 return Ok(());
             };
+            if let Some(m) = &self.sinks.metrics {
+                m.record_since(MetricStage::WgcLockWait, lock_t0);
+            }
             if guard.init_failed
                 || guard.active_generation != self.generation
                 || guard.suppress_frames
@@ -1807,37 +2076,43 @@ impl GraphicsCaptureApiHandler for GpuWindowWgcHandler {
                 return Ok(());
             }
             if guard.compositor.is_none() {
-                match D3D11GpuCompositor::new(
+                match D3D11GpuCompositor::new_with_ingestor(
                     frame.device().clone(),
                     frame.device_context().clone(),
+                    self.sinks.ingestor.clone(),
                 ) {
                     Ok(comp) => guard.compositor = Some(comp),
                     Err(err) => {
                         log::warn!("compositor GPU D3D11 falhou na janela: {err:#}");
                         guard.init_failed = true;
+                        self.sinks.init_failed.store(true, Ordering::Release);
                         return Err(WindowsCaptureError::Frame(err.to_string()));
                     }
                 }
             }
-            if let Some(comp) = guard.compositor.as_mut() {
-                if let Err(err) = comp.ingest_wgc_texture(frame.as_raw_texture(), src_w, src_h) {
-                    log::debug!("falha ao ingerir textura WGC GPU da janela: {err:#}");
-                    return Ok(());
-                }
-                guard.has_source = true;
-            }
-            guard.emitted == 0
-        };
-        if needs_first_emit
-            && let Ok(_render_guard) = self.sinks.render_lock.try_lock()
-            && let Some(tick) = render_gpu_tick(&self.shared)
-        {
-            emit_gpu_tick_with_sinks(
-                self.sinks.h_out.as_ref(),
-                self.sinks.v_out.as_ref(),
-                &self.sinks.preview_buf,
-                tick,
-            );
+            self.compositor_ready = true;
+        }
+
+        let captured_at = Instant::now();
+        let lock_t0 = Instant::now();
+        let ingest_res = self.sinks.ingestor.ingest_wgc_texture(
+            frame.device(),
+            frame.device_context(),
+            frame.as_raw_texture(),
+            src_w,
+            src_h,
+            captured_at,
+            self.generation,
+        );
+        if let Some(m) = &self.sinks.metrics {
+            m.record_since(MetricStage::WgcLockWait, lock_t0);
+        }
+        if let Err(err) = ingest_res {
+            log::debug!("falha ao ingerir textura WGC GPU da janela: {err:#}");
+            return Ok(());
+        }
+        if let Some(m) = &self.sinks.metrics {
+            m.record_since(MetricStage::WgcCallback, cb_t0);
         }
         Ok(())
     }
@@ -1883,6 +2158,7 @@ impl GpuWindowSession {
         fps: u32,
         mut plan: GpuRecordingPlan,
         blank_when_hidden: bool,
+        metrics: Option<Arc<SessionMetrics>>,
     ) -> Result<Self> {
         let hwnd = target.0 as usize as *mut c_void;
         let initial_state = win32::window_state(hwnd);
@@ -1896,7 +2172,7 @@ impl GpuWindowSession {
             .unwrap_or_else(|_| "janela".to_string());
         let label = format!("janela \"{title}\"");
 
-        let sinks = Arc::new(split_gpu_sinks(&mut plan));
+        let sinks = Arc::new(split_gpu_sinks(&mut plan, metrics));
         let interval = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
         let shared = Arc::new(Mutex::new(GpuRuntimeState::new(plan, fps)));
         let control = start_gpu_window_wgc(hwnd, fps, 1, shared.clone(), sinks.clone())
@@ -1983,14 +2259,30 @@ fn run_gpu_window_pacer(
         let tick = shared.lock().ok().and_then(|mut guard| {
             let pts = guard.interval.mul_f64(guard.emitted as f64);
             let h_frame = if use_frozen {
-                guard.last_h_nv12.clone()
+                guard.last_h_nv12.as_ref().map(|(g, d)| GpuBranchFrame {
+                    gen_id: *g,
+                    data: d.clone(),
+                    captured_at: None,
+                })
             } else {
-                guard.black_h_nv12.clone().map(|d| (0, d))
+                guard.black_h_nv12.as_ref().map(|d| GpuBranchFrame {
+                    gen_id: 0,
+                    data: d.clone(),
+                    captured_at: None,
+                })
             };
             let v_frame = if use_frozen {
-                guard.last_v_nv12.clone()
+                guard.last_v_nv12.as_ref().map(|(g, d)| GpuBranchFrame {
+                    gen_id: *g,
+                    data: d.clone(),
+                    captured_at: None,
+                })
             } else {
-                guard.black_v_nv12.clone().map(|d| (0, d))
+                guard.black_v_nv12.as_ref().map(|d| GpuBranchFrame {
+                    gen_id: 0,
+                    data: d.clone(),
+                    captured_at: None,
+                })
             };
             if h_frame.is_some() || v_frame.is_some() {
                 guard.emitted += 1;
@@ -1998,19 +2290,14 @@ fn run_gpu_window_pacer(
                     pts,
                     h_frame,
                     v_frame,
-                    preview: None,
+                    preview_nv12: None,
                 })
             } else {
                 None
             }
         });
         if let Some(tick) = tick {
-            emit_gpu_tick_with_sinks(
-                sinks.h_out.as_ref(),
-                sinks.v_out.as_ref(),
-                &sinks.preview_buf,
-                tick,
-            );
+            emit_gpu_tick_with_sinks(&sinks, tick);
         }
     };
 
@@ -2039,6 +2326,7 @@ fn run_gpu_window_pacer(
                 if needs_wgc
                     && last_wgc_retry.is_none_or(|prev| prev.elapsed() >= WGC_RETRY_BACKOFF)
                 {
+                    sinks.suppress_frames.store(true, Ordering::Release);
                     if let Ok(mut guard) = shared.lock() {
                         guard.suppress_frames = true;
                     }
@@ -2055,6 +2343,10 @@ fn run_gpu_window_pacer(
                                 guard.compositor = None;
                                 guard.init_failed = false;
                             }
+                            sinks.active_generation.store(generation, Ordering::Release);
+                            sinks.suppress_frames.store(false, Ordering::Release);
+                            sinks.init_failed.store(false, Ordering::Release);
+                            sinks.ingestor.reset(generation);
                         }
                         match start_gpu_window_wgc(
                             hwnd,
@@ -2075,23 +2367,25 @@ fn run_gpu_window_pacer(
                     }
                 }
                 status.store(status_to_u8(WindowCaptureStatus::Live), Ordering::Release);
-                let tick = {
+                let tick_res = {
                     let _render_guard = sinks.render_lock.lock().ok();
-                    render_gpu_tick(&shared)
+                    render_gpu_tick(&shared, &sinks)
                 };
-                if let Some(tick) = tick {
-                    emit_gpu_tick_with_sinks(
-                        sinks.h_out.as_ref(),
-                        sinks.v_out.as_ref(),
-                        &sinks.preview_buf,
-                        tick,
-                    );
-                } else if blank_when_hidden {
-                    emit_frozen_or_blank(false);
+                match tick_res {
+                    GpuTickResult::Ready(tick) => {
+                        emit_gpu_tick_with_sinks(&sinks, tick);
+                    }
+                    GpuTickResult::NotReady => {}
+                    GpuTickResult::NoSource => {
+                        if blank_when_hidden {
+                            emit_frozen_or_blank(false);
+                        }
+                    }
                 }
             }
             WindowState::Minimized => {
                 if last_state == WindowState::Visible || wgc_control.is_some() {
+                    sinks.suppress_frames.store(true, Ordering::Release);
                     let snapshot = {
                         let _render_guard = sinks.render_lock.lock().ok();
                         shared.lock().ok().and_then(|mut guard| {
@@ -2132,9 +2426,10 @@ fn run_gpu_window_pacer(
             }
             WindowState::Hidden => {
                 if last_state != WindowState::Hidden || wgc_control.is_some() {
+                    sinks.suppress_frames.store(true, Ordering::Release);
+                    sinks.ingestor.reset(generation);
                     if let Ok(mut guard) = shared.lock() {
                         guard.suppress_frames = true;
-                        guard.has_source = false;
                         guard.last_h_nv12 = None;
                         guard.last_v_nv12 = None;
                     }
@@ -2154,9 +2449,10 @@ fn run_gpu_window_pacer(
             }
             WindowState::Closed => {
                 if last_state != WindowState::Closed || wgc_control.is_some() {
+                    sinks.suppress_frames.store(true, Ordering::Release);
+                    sinks.ingestor.reset(generation);
                     if let Ok(mut guard) = shared.lock() {
                         guard.suppress_frames = true;
-                        guard.has_source = false;
                         guard.last_h_nv12 = None;
                         guard.last_v_nv12 = None;
                     }
@@ -2178,6 +2474,7 @@ fn run_gpu_window_pacer(
     }
 
     let final_state = win32::window_state(hwnd);
+    sinks.suppress_frames.store(true, Ordering::Release);
     let snapshot = {
         let _render_guard = sinks.render_lock.lock().ok();
         shared.lock().ok().and_then(|mut guard| {
@@ -2198,6 +2495,7 @@ fn run_gpu_window_pacer(
     if let Some(old) = wgc_control.take() {
         let _ = old.stop();
     }
+    drain_gpu_session(&shared, &sinks);
     finished.store(true, Ordering::Release);
 }
 
@@ -2283,6 +2581,7 @@ impl WindowsCursorTracker {
 pub struct WindowsCapturer {
     session: Option<ActiveSession>,
     blank_when_hidden: bool,
+    metrics: Option<Arc<SessionMetrics>>,
 }
 
 impl WindowsCapturer {
@@ -2292,6 +2591,7 @@ impl WindowsCapturer {
         Ok(Self {
             session: None,
             blank_when_hidden: true,
+            metrics: None,
         })
     }
 
@@ -2485,7 +2785,7 @@ impl ScreenCapturer for WindowsCapturer {
                 let width = monitor.width().context("largura do monitor")?;
                 let height = monitor.height().context("altura do monitor")?;
 
-                let sinks = Arc::new(split_gpu_sinks(&mut plan));
+                let sinks = Arc::new(split_gpu_sinks(&mut plan, self.metrics.clone()));
                 let shared = Arc::new(Mutex::new(GpuRuntimeState::new(plan, fps)));
                 let settings = Settings::new(
                     monitor,
@@ -2517,8 +2817,13 @@ impl ScreenCapturer for WindowsCapturer {
                     // Janela minimizada ao iniciar usa fallback CPU para herdar cache imediato.
                     return Ok(false);
                 }
-                let session =
-                    GpuWindowSession::start(window_id, fps, plan, self.blank_when_hidden)?;
+                let session = GpuWindowSession::start(
+                    window_id,
+                    fps,
+                    plan,
+                    self.blank_when_hidden,
+                    self.metrics.clone(),
+                )?;
                 self.session = Some(ActiveSession::GpuWindow(session));
                 Ok(true)
             }
@@ -2575,6 +2880,10 @@ impl ScreenCapturer for WindowsCapturer {
 
     fn set_blank_when_hidden(&mut self, enabled: bool) {
         self.blank_when_hidden = enabled;
+    }
+
+    fn set_metrics(&mut self, metrics: Option<Arc<SessionMetrics>>) {
+        self.metrics = metrics;
     }
 }
 
@@ -3063,5 +3372,154 @@ mod tests {
             prev2_cap.is_capturing()
         );
         prev2_cap.stop().expect("stop idempotente");
+    }
+
+    #[test]
+    fn gpu_tick_distinguishes_no_source_not_ready_and_updates_nv12_preview_and_metrics() {
+        use std::sync::RwLock;
+        use windows::Win32::Graphics::Direct3D::{
+            D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_11_1,
+        };
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+        };
+
+        let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let mut d3d = None;
+        for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+            let mut device = None;
+            let mut context = None;
+            // SAFETY: tentativa segura de device D3D11 em teste (HW ou WARP).
+            let ok = unsafe {
+                D3D11CreateDevice(
+                    None,
+                    driver,
+                    Default::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .is_ok()
+            };
+            if ok && let (Some(d), Some(c)) = (device, context) {
+                d3d = Some((d, c));
+                break;
+            }
+        }
+        let (device, context) = d3d.expect("device D3D11 disponível");
+
+        struct CaptureSink(Arc<Mutex<Vec<SharedFrame>>>);
+        impl FrameSink for CaptureSink {
+            fn acquire(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn push(&self, _frame: Frame) -> bool {
+                true
+            }
+            fn push_shared(&self, frame: SharedFrame) -> bool {
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.push(frame);
+                }
+                true
+            }
+        }
+
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let preview_buf = crate::preview::PreviewBuffer::new();
+        let preview_enabled = Arc::new(AtomicBool::new(true));
+        let metrics = SessionMetrics::new(Duration::from_secs(2)).with_log_enabled(false);
+        let mut plan = GpuRecordingPlan {
+            horizontal: Some(super::super::GpuBranchOutput {
+                width: 32,
+                height: 18,
+                sink: Box::new(CaptureSink(frames.clone())),
+                preview_enabled: preview_enabled.clone(),
+            }),
+            vertical: None,
+            camera_slot: crate::overlay::CameraSlot::new(),
+            overlay_config: Arc::new(RwLock::new(CameraOverlay {
+                enabled: false,
+                ..CameraOverlay::default()
+            })),
+            preview_buffer: preview_buf.clone(),
+            preview_interval: Duration::ZERO,
+        };
+
+        let sinks = Arc::new(split_gpu_sinks(&mut plan, Some(metrics.clone())));
+        let shared = Arc::new(Mutex::new(GpuRuntimeState::new(plan, 60)));
+
+        // 1. Sem origem ingerida ainda: deve retornar NoSource.
+        assert!(matches!(
+            render_gpu_tick(&shared, &sinks),
+            GpuTickResult::NoSource
+        ));
+
+        // Inicializa compositor e ingere quadro com `captured_at` 12ms no passado.
+        let comp = D3D11GpuCompositor::new_with_ingestor(
+            device.clone(),
+            context.clone(),
+            sinks.ingestor.clone(),
+        )
+        .expect("compositor");
+        shared.lock().expect("shared").compositor = Some(comp);
+
+        let bgra = [0u8, 255, 0, 255].repeat(32 * 18);
+        let captured_at = Instant::now() - Duration::from_millis(12);
+        sinks
+            .ingestor
+            .upload_src_bgra(&device, &context, 32, 18, &bgra, captured_at, 1)
+            .expect("upload");
+
+        // 2. Cold start assíncrono: apenas enfileira slot e retorna NotReady (nunca NoSource/black).
+        assert!(matches!(
+            render_gpu_tick(&shared, &sinks),
+            GpuTickResult::NotReady
+        ));
+        assert!(frames.lock().expect("frames").is_empty());
+
+        // 3. Aguarda readback e colhe frame com `latency >= 12ms` + atualiza preview NV12->RGBA.
+        std::thread::sleep(Duration::from_millis(20));
+        match render_gpu_tick(&shared, &sinks) {
+            GpuTickResult::Ready(tick) => emit_gpu_tick_with_sinks(&sinks, tick),
+            GpuTickResult::NotReady => panic!("esperava Ready após conclusão do readback"),
+            GpuTickResult::NoSource => panic!("não esperava NoSource"),
+        }
+
+        let captured = frames.lock().expect("frames");
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].format, PixelFormat::Nv12);
+        assert!(
+            captured[0].latency >= Duration::from_millis(12),
+            "latência original de captura deve ser preservada, obtido {:?}",
+            captured[0].latency
+        );
+        drop(captured);
+
+        assert_eq!(preview_buf.sequence(), 1);
+        assert!(preview_buf.has_unread());
+
+        // 4. Enquanto UI não leu o preview, próximo tick conta `preview_skipped_unread`.
+        if let GpuTickResult::Ready(tick) = render_gpu_tick(&shared, &sinks) {
+            emit_gpu_tick_with_sinks(&sinks, tick);
+        }
+        assert_eq!(metrics.snapshot().counters.preview_skipped_unread, 1);
+
+        // 5. Após UI ler o preview com mesma geração, próximo tick conta `preview_skipped_unchanged`.
+        let img = preview_buf.snapshot().expect("preview lido");
+        assert!(img.rgba[1] > 220 && img.rgba[0] < 35 && img.rgba[2] < 35);
+        if let GpuTickResult::Ready(tick) = render_gpu_tick(&shared, &sinks) {
+            emit_gpu_tick_with_sinks(&sinks, tick);
+        }
+        let snap = metrics.snapshot();
+        assert_eq!(snap.counters.preview_updated, 1);
+        assert_eq!(snap.counters.preview_skipped_unchanged, 1);
+        assert!(snap.stage(MetricStage::PacerLockWait).count >= 3);
+        assert!(snap.stage(MetricStage::PreviewUpdate).count >= 1);
+
+        drain_gpu_session(&shared, &sinks);
     }
 }

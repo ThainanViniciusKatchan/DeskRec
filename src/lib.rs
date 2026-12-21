@@ -11,6 +11,7 @@ pub mod config;
 pub mod encoder;
 pub mod face_tracker;
 pub mod hotkeys;
+pub mod metrics;
 pub mod overlay;
 pub mod pipeline;
 pub mod preview;

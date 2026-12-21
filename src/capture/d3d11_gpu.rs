@@ -10,7 +10,8 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Foundation::E_INVALIDARG;
@@ -19,14 +20,15 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, ID3DBlob,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS,
-    D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
-    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-    D3D11CreateDevice, ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Multithread, ID3D11Resource, ID3D11SamplerState, ID3D11ShaderResourceView,
-    ID3D11Texture2D, ID3D11UnorderedAccessView,
+    D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_FLAG_DO_NOT_WAIT,
+    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice,
+    ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    ID3D11Query, ID3D11Resource, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11UnorderedAccessView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM,
@@ -44,6 +46,37 @@ use crate::vertical::{
     split_heights,
 };
 
+const HLSL_DOWNSCALE_2X: &str = r#"
+cbuffer Downscale2xParams : register(b0) {
+    uint src_w;
+    uint src_h;
+    uint dst_w;
+    uint dst_h;
+};
+
+Texture2D<float4> src_tex : register(t0);
+SamplerState linear_clamp : register(s0);
+RWTexture2D<unorm float4> out_half : register(u0);
+
+[numthreads(8, 8, 1)]
+void cs_downscale_2x(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= dst_w || tid.y >= dst_h) {
+        return;
+    }
+    float2 inv_dst = 1.0 / float2(max(dst_w, 1u), max(dst_h, 1u));
+    float2 cell = float2(tid.x, tid.y);
+    float2 uv00 = (cell + float2(0.25, 0.25)) * inv_dst;
+    float2 uv10 = (cell + float2(0.75, 0.25)) * inv_dst;
+    float2 uv01 = (cell + float2(0.25, 0.75)) * inv_dst;
+    float2 uv11 = (cell + float2(0.75, 0.75)) * inv_dst;
+    float4 sum = src_tex.SampleLevel(linear_clamp, uv00, 0.0)
+               + src_tex.SampleLevel(linear_clamp, uv10, 0.0)
+               + src_tex.SampleLevel(linear_clamp, uv01, 0.0)
+               + src_tex.SampleLevel(linear_clamp, uv11, 0.0);
+    out_half[tid.xy] = sum * 0.25;
+}
+"#;
+
 const HLSL_HORIZONTAL_NV12: &str = r#"
 cbuffer HorizontalParams : register(b0) {
     uint out_w;
@@ -57,9 +90,10 @@ cbuffer HorizontalParams : register(b0) {
     uint pip_h;
     uint cam_w;
     uint cam_h;
-    uint _pad0;
+    uint filter_taps_x;
     float pip_radius;
-    float3 _pad1;
+    uint filter_taps_y;
+    float2 _pad1;
 };
 
 Texture2D<float4> src_tex : register(t0);
@@ -93,8 +127,27 @@ float corner_coverage(float lx, float ly, float rw, float rh, float radius) {
 }
 
 float3 sample_horizontal(uint px, uint py) {
-    float2 uv = (float2(px, py) + 0.5) / float2(out_w, out_h);
-    float3 col = src_tex.SampleLevel(linear_clamp, uv, 0.0).rgb;
+    float3 col;
+    if (filter_taps_x <= 1u && filter_taps_y <= 1u) {
+        float2 uv = (float2(px, py) + 0.5) / float2(max(out_w, 1u), max(out_h, 1u));
+        col = src_tex.SampleLevel(linear_clamp, uv, 0.0).rgb;
+    } else {
+        uint tx_count = clamp(filter_taps_x, 1u, 4u);
+        uint ty_count = clamp(filter_taps_y, 1u, 4u);
+        float2 inv_out = 1.0 / float2(max(out_w, 1u), max(out_h, 1u));
+        float3 acc = float3(0.0, 0.0, 0.0);
+        [loop]
+        for (uint ty = 0u; ty < ty_count; ++ty) {
+            float oy = (float(ty) + 0.5) / float(ty_count) - 0.5;
+            [loop]
+            for (uint tx = 0u; tx < tx_count; ++tx) {
+                float ox = (float(tx) + 0.5) / float(tx_count) - 0.5;
+                float2 suv = (float2(px, py) + 0.5 + float2(ox, oy)) * inv_out;
+                acc += src_tex.SampleLevel(linear_clamp, suv, 0.0).rgb;
+            }
+        }
+        col = acc / float(tx_count * ty_count);
+    }
     if (pip_enabled != 0 &&
         px >= pip_x && px < pip_x + pip_w &&
         py >= pip_y && py < pip_y + pip_h) {
@@ -189,8 +242,8 @@ cbuffer VerticalParams : register(b0) {
     float div_r;
     float div_g;
     float div_b;
-    uint _pad3;
-    uint _pad4;
+    uint filter_taps_x;
+    uint filter_taps_y;
     uint _pad5;
     uint _pad6;
 };
@@ -236,6 +289,27 @@ float2 crop_uv(float lx, float ly, float dst_w, float dst_h, float cx, float cy,
     return float2(clamp(sx / max(sw, 1.0), min_u, max_u), clamp(sy / max(sh, 1.0), min_v, max_v));
 }
 
+float3 sample_src_area(float lx, float ly, float dst_w, float dst_h) {
+    if (filter_taps_x <= 1u && filter_taps_y <= 1u) {
+        float2 uv = crop_uv(lx, ly, dst_w, dst_h, crop_x, crop_y, crop_w, crop_h, float(src_w), float(src_h));
+        return src_tex.SampleLevel(linear_clamp, uv, 0.0).rgb;
+    }
+    uint tx_count = clamp(filter_taps_x, 1u, 4u);
+    uint ty_count = clamp(filter_taps_y, 1u, 4u);
+    float3 acc = float3(0.0, 0.0, 0.0);
+    [loop]
+    for (uint ty = 0u; ty < ty_count; ++ty) {
+        float oy = (float(ty) + 0.5) / float(ty_count) - 0.5;
+        [loop]
+        for (uint tx = 0u; tx < tx_count; ++tx) {
+            float ox = (float(tx) + 0.5) / float(tx_count) - 0.5;
+            float2 uv = crop_uv(lx + ox, ly + oy, dst_w, dst_h, crop_x, crop_y, crop_w, crop_h, float(src_w), float(src_h));
+            acc += src_tex.SampleLevel(linear_clamp, uv, 0.0).rgb;
+        }
+    }
+    return acc / float(tx_count * ty_count);
+}
+
 float3 sample_vertical(uint px, uint py) {
     float3 empty_bg = float3(empty_r, empty_g, empty_b);
     float3 divider_rgb = float3(div_r, div_g, div_b);
@@ -251,8 +325,7 @@ float3 sample_vertical(uint px, uint py) {
         if (py >= screen_y && py < screen_y + screen_h) {
             float lx = float(px) + 0.5;
             float ly = float(py - screen_y) + 0.5;
-            float2 uv = crop_uv(lx, ly, float(out_w), float(screen_h), crop_x, crop_y, crop_w, crop_h, float(src_w), float(src_h));
-            return src_tex.SampleLevel(linear_clamp, uv, 0.0).rgb;
+            return sample_src_area(lx, ly, float(out_w), float(screen_h));
         }
         if (py >= panel_y && py < panel_y + panel_h) {
             uint ly_u = py - panel_y;
@@ -283,8 +356,7 @@ float3 sample_vertical(uint px, uint py) {
         return empty_bg;
     }
 
-    float2 uv = crop_uv(float(px) + 0.5, float(py) + 0.5, float(out_w), float(out_h), crop_x, crop_y, crop_w, crop_h, float(src_w), float(src_h));
-    float3 col = src_tex.SampleLevel(linear_clamp, uv, 0.0).rgb;
+    float3 col = sample_src_area(float(px) + 0.5, float(py) + 0.5, float(out_w), float(out_h));
     if (pip_enabled != 0 &&
         px >= pip_x && px < pip_x + pip_w &&
         py >= pip_y && py < pip_y + pip_h) {
@@ -367,6 +439,15 @@ void cs_nv12_to_preview_rgba(uint3 tid : SV_DispatchThreadID) {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
+struct Downscale2xParams {
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
 struct HorizontalParams {
     out_w: u32,
     out_h: u32,
@@ -379,9 +460,10 @@ struct HorizontalParams {
     pip_h: u32,
     cam_w: u32,
     cam_h: u32,
-    _pad0: u32,
+    filter_taps_x: u32,
     pip_radius: f32,
-    _pad1: [f32; 3],
+    filter_taps_y: u32,
+    _pad1: [f32; 2],
 }
 
 #[repr(C)]
@@ -427,7 +509,10 @@ struct VerticalParams {
     div_r: f32,
     div_g: f32,
     div_b: f32,
-    _pad3: [u32; 4],
+    filter_taps_x: u32,
+    filter_taps_y: u32,
+    _pad5: u32,
+    _pad6: u32,
 }
 
 #[repr(C)]
@@ -439,11 +524,13 @@ struct PreviewParams {
     dst_h: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<Downscale2xParams>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<HorizontalParams>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<VerticalParams>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<PreviewParams>().is_multiple_of(16));
 
 struct CompiledShaders {
+    downscale_2x: Vec<u8>,
     horizontal: Vec<u8>,
     vertical: Vec<u8>,
     preview: Vec<u8>,
@@ -511,6 +598,7 @@ fn compiled_shaders() -> std::result::Result<&'static CompiledShaders, &'static 
     SHADER_BYTECODE
         .get_or_init(|| {
             Ok(CompiledShaders {
+                downscale_2x: compile_shader(HLSL_DOWNSCALE_2X, s!("cs_downscale_2x"))?,
                 horizontal: compile_shader(HLSL_HORIZONTAL_NV12, s!("cs_horizontal_nv12"))?,
                 vertical: compile_shader(HLSL_VERTICAL_NV12, s!("cs_vertical_nv12"))?,
                 preview: compile_shader(HLSL_NV12_TO_PREVIEW_RGBA, s!("cs_nv12_to_preview_rgba"))?,
@@ -525,8 +613,67 @@ pub(crate) fn shaders_available() -> bool {
     compiled_shaders().is_ok()
 }
 
-/// Pré-valida suporte real de hardware D3D11 + compilação/criação dos shaders
-/// antes de abrir a captura WGC, evitando falhas tardias no 1º quadro.
+fn create_event_query(device: &ID3D11Device) -> Result<ID3D11Query> {
+    let desc = D3D11_QUERY_DESC {
+        Query: D3D11_QUERY_EVENT,
+        MiscFlags: 0,
+    };
+    let mut query = None;
+    // SAFETY: `desc` é válido para `D3D11_QUERY_EVENT` sem flags extras.
+    unsafe {
+        device
+            .CreateQuery(&desc, Some(&mut query))
+            .context("CreateQuery (D3D11_QUERY_EVENT)")?;
+    }
+    query.ok_or_else(|| anyhow!("CreateQuery retornou None"))
+}
+
+/// Valida em uma textura staging 2×2 se o driver suporta `D3D11_MAP_FLAG_DO_NOT_WAIT`
+/// ou o fallback não-bloqueante via `D3D11_QUERY_EVENT` (`DONOTFLUSH`).
+fn probe_do_not_wait_support(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<()> {
+    let probe_tex = create_staging_read(device, 2, 2, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+    let resource: ID3D11Resource = probe_tex.cast().context("cast probe staging")?;
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    // SAFETY: `probe_tex` é `D3D11_USAGE_STAGING` 2×2 com `CPU_ACCESS_READ`.
+    let res = unsafe {
+        context.Map(
+            &resource,
+            0,
+            D3D11_MAP_READ,
+            D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+            Some(&mut mapped),
+        )
+    };
+    match res {
+        Ok(()) => {
+            // SAFETY: desfaz o `Map` bem-sucedido do probe.
+            unsafe {
+                context.Unmap(&resource, 0);
+            }
+            Ok(())
+        }
+        Err(err) if err.code() == DXGI_ERROR_WAS_STILL_DRAWING => Ok(()),
+        Err(err) if err.code() == E_INVALIDARG => {
+            let query = create_event_query(device)?;
+            let mut signaled: u32 = 0;
+            // SAFETY: `query` é `D3D11_QUERY_EVENT` (`sizeof(BOOL) == 4`); `DONOTFLUSH` não bloqueia.
+            let res = unsafe {
+                context.End(&query);
+                context.GetData(
+                    &query,
+                    Some((&mut signaled as *mut u32).cast::<c_void>()),
+                    std::mem::size_of::<u32>() as u32,
+                    D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+                )
+            };
+            res.context("driver D3D11 sem suporte a DO_NOT_WAIT nem D3D11_QUERY_EVENT")
+        }
+        Err(err) => Err(err).context("probe DO_NOT_WAIT em staging 2x2"),
+    }
+}
+
+/// Pré-valida suporte real de hardware D3D11 + compilação/criação dos shaders +
+/// readback assíncrono `DO_NOT_WAIT` antes de abrir a captura WGC.
 pub(crate) fn probe_hardware_support() -> bool {
     *HW_SUPPORT_CACHE.get_or_init(|| {
         if compiled_shaders().is_err() {
@@ -572,6 +719,7 @@ pub(crate) fn make_black_nv12(width: u32, height: u32) -> Arc<Vec<u8>> {
 enum MapOutcome<'a> {
     Ready(MappedRead<'a>),
     StillDrawing,
+    Unsupported,
 }
 
 struct MappedRead<'a> {
@@ -600,6 +748,7 @@ impl<'a> MappedRead<'a> {
     fn try_map_nonblocking<T: Interface>(
         context: &'a ID3D11DeviceContext,
         texture: &T,
+        event_query: Option<&ID3D11Query>,
     ) -> Result<MapOutcome<'a>> {
         let resource: ID3D11Resource = texture.cast().context("cast para ID3D11Resource")?;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -622,18 +771,39 @@ impl<'a> MappedRead<'a> {
             })),
             Err(err) if err.code() == DXGI_ERROR_WAS_STILL_DRAWING => Ok(MapOutcome::StillDrawing),
             Err(err) if err.code() == E_INVALIDARG => {
-                // Fallback seguro caso o driver não suporte `DO_NOT_WAIT` em staging.
-                // SAFETY: mesmos invariantes de `map()`.
-                unsafe {
-                    context
-                        .Map(&resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                        .context("ID3D11DeviceContext::Map (fallback)")?;
+                // Nunca faz fallback silencioso para `Map(..., 0)` bloqueante: só mapeia
+                // quando `D3D11_QUERY_EVENT` (`DONOTFLUSH`) já confirmou conclusão na GPU.
+                let Some(query) = event_query else {
+                    return Ok(MapOutcome::Unsupported);
+                };
+                let mut signaled: u32 = 0;
+                // SAFETY: `query` é `D3D11_QUERY_EVENT` (`sizeof(BOOL) == 4`) encerrada
+                // logo após o `CopyResource` deste slot; `DONOTFLUSH` nunca bloqueia.
+                let res = unsafe {
+                    context.GetData(
+                        query,
+                        Some((&mut signaled as *mut u32).cast::<c_void>()),
+                        std::mem::size_of::<u32>() as u32,
+                        D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+                    )
+                };
+                match res {
+                    Ok(()) if signaled != 0 => {
+                        // SAFETY: a query sinalizada garante que o recurso não está em uso pela GPU.
+                        unsafe {
+                            context
+                                .Map(&resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                                .context("ID3D11DeviceContext::Map (query ready)")?;
+                        }
+                        Ok(MapOutcome::Ready(Self {
+                            context,
+                            resource,
+                            mapped,
+                        }))
+                    }
+                    Ok(()) => Ok(MapOutcome::StillDrawing),
+                    Err(_) => Ok(MapOutcome::Unsupported),
                 }
-                Ok(MapOutcome::Ready(Self {
-                    context,
-                    resource,
-                    mapped,
-                }))
             }
             Err(err) => Err(err).context("ID3D11DeviceContext::Map (DO_NOT_WAIT)"),
         }
@@ -739,11 +909,492 @@ impl GpuTexture2dSrv {
     }
 }
 
+/// Estratégia de filtragem no downscale na GPU (N5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub(crate) enum DownscaleFilterMode {
+    #[default]
+    Auto,
+    Bilinear,
+    BoxArea,
+    TwoPass,
+}
+
+impl DownscaleFilterMode {
+    pub(crate) fn from_env() -> Self {
+        let Ok(raw) = std::env::var("DESKREC_GPU_FILTER") else {
+            return Self::Auto;
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bilinear" => Self::Bilinear,
+            "box" | "boxarea" | "box_area" | "box-area" => Self::BoxArea,
+            "twopass" | "two_pass" | "two-pass" => Self::TwoPass,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DownscalePlan {
+    use_two_pass: bool,
+    taps_x: u32,
+    taps_y: u32,
+}
+
+fn resolve_downscale_plan(
+    mode: DownscaleFilterMode,
+    src_w: u32,
+    src_h: u32,
+    region_w: f32,
+    region_h: f32,
+    dst_w: u32,
+    dst_h: u32,
+) -> DownscalePlan {
+    let dst_wf = dst_w.max(1) as f32;
+    let dst_hf = dst_h.max(1) as f32;
+    let ratio_x = region_w / dst_wf;
+    let ratio_y = region_h / dst_hf;
+    let max_ratio = ratio_x.max(ratio_y);
+    let can_two_pass = src_w >= 2 && src_h >= 2;
+
+    match mode {
+        DownscaleFilterMode::Bilinear => DownscalePlan {
+            use_two_pass: false,
+            taps_x: 1,
+            taps_y: 1,
+        },
+        DownscaleFilterMode::BoxArea => DownscalePlan {
+            use_two_pass: false,
+            taps_x: ratio_x.ceil().clamp(2.0, 4.0) as u32,
+            taps_y: ratio_y.ceil().clamp(2.0, 4.0) as u32,
+        },
+        DownscaleFilterMode::TwoPass => {
+            if !can_two_pass {
+                return DownscalePlan {
+                    use_two_pass: false,
+                    taps_x: 1,
+                    taps_y: 1,
+                };
+            }
+            let half_w = (src_w / 2).max(1);
+            let half_h = (src_h / 2).max(1);
+            let eff_rx = (region_w * (half_w as f32 / src_w as f32)) / dst_wf;
+            let eff_ry = (region_h * (half_h as f32 / src_h as f32)) / dst_hf;
+            DownscalePlan {
+                use_two_pass: true,
+                taps_x: if eff_rx > 1.5 {
+                    eff_rx.ceil().clamp(2.0, 4.0) as u32
+                } else {
+                    1
+                },
+                taps_y: if eff_ry > 1.5 {
+                    eff_ry.ceil().clamp(2.0, 4.0) as u32
+                } else {
+                    1
+                },
+            }
+        }
+        DownscaleFilterMode::Auto => {
+            if max_ratio > 3.0 && can_two_pass {
+                let half_w = (src_w / 2).max(1);
+                let half_h = (src_h / 2).max(1);
+                let eff_rx = (region_w * (half_w as f32 / src_w as f32)) / dst_wf;
+                let eff_ry = (region_h * (half_h as f32 / src_h as f32)) / dst_hf;
+                DownscalePlan {
+                    use_two_pass: true,
+                    taps_x: if eff_rx > 1.5 {
+                        eff_rx.ceil().clamp(2.0, 4.0) as u32
+                    } else {
+                        1
+                    },
+                    taps_y: if eff_ry > 1.5 {
+                        eff_ry.ceil().clamp(2.0, 4.0) as u32
+                    } else {
+                        1
+                    },
+                }
+            } else if max_ratio > 1.5 {
+                DownscalePlan {
+                    use_two_pass: false,
+                    taps_x: if ratio_x > 1.5 {
+                        ratio_x.ceil().clamp(2.0, 4.0) as u32
+                    } else {
+                        1
+                    },
+                    taps_y: if ratio_y > 1.5 {
+                        ratio_y.ceil().clamp(2.0, 4.0) as u32
+                    } else {
+                        1
+                    },
+                }
+            } else {
+                DownscalePlan {
+                    use_two_pass: false,
+                    taps_x: 1,
+                    taps_y: 1,
+                }
+            }
+        }
+    }
+}
+
+struct GpuTexture2dUavSrv {
+    width: u32,
+    height: u32,
+    _tex: ID3D11Texture2D,
+    uav: ID3D11UnorderedAccessView,
+    srv: ID3D11ShaderResourceView,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PinnedSourceFrame {
+    pub(crate) slot_idx: usize,
+    pub(crate) src_gen: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) captured_at: Instant,
+    pub(crate) srv: ID3D11ShaderResourceView,
+}
+
+struct SourceIngestorState {
+    slots: [Option<GpuTexture2dSrv>; 3],
+    latest_idx: Option<usize>,
+    pacer_pinned_idx: Option<usize>,
+    ingesting_idx: Option<usize>,
+    free_idx: usize,
+    src_gen: u64,
+    captured_at: Option<Instant>,
+    session_gen: u64,
+    width: u32,
+    height: u32,
+}
+
+/// Anel de ingestão GPU de 3 slots desacoplado entre o callback WGC e o Pacer (N1).
+///
+/// Garante que o callback WGC (`ingest_wgc_texture`) nunca espera pelo dispatch
+/// de shaders nem pelo readback, e nunca sobrescreve o slot atualmente pinado
+/// pelo pacer (`pacer_pinned_idx`).
+pub(crate) struct GpuSourceIngestor {
+    inner: Mutex<SourceIngestorState>,
+}
+
+impl GpuSourceIngestor {
+    pub(crate) fn new(session_gen: u64) -> Self {
+        Self {
+            inner: Mutex::new(SourceIngestorState {
+                slots: [None, None, None],
+                latest_idx: None,
+                pacer_pinned_idx: None,
+                ingesting_idx: None,
+                free_idx: 0,
+                src_gen: 0,
+                captured_at: None,
+                session_gen,
+                width: 0,
+                height: 0,
+            }),
+        }
+    }
+
+    #[allow(dead_code)] // Consumido por windows.rs no M5.
+    pub(crate) fn reset(&self, new_session_gen: u64) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        inner.slots = [None, None, None];
+        inner.latest_idx = None;
+        inner.pacer_pinned_idx = None;
+        inner.ingesting_idx = None;
+        inner.free_idx = 0;
+        inner.src_gen = 0;
+        inner.captured_at = None;
+        inner.session_gen = new_session_gen;
+        inner.width = 0;
+        inner.height = 0;
+    }
+
+    #[allow(dead_code)] // Consumido por windows.rs no M5.
+    pub(crate) fn has_source(&self) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|inner| inner.latest_idx.is_some())
+    }
+
+    pub(crate) fn source_size(&self) -> Option<(u32, u32)> {
+        let inner = self.inner.lock().ok()?;
+        let idx = inner.latest_idx?;
+        let slot = inner.slots[idx].as_ref()?;
+        Some((slot.width, slot.height))
+    }
+
+    pub(crate) fn pin_latest(&self) -> Option<PinnedSourceFrame> {
+        let mut inner = self.inner.lock().ok()?;
+        let idx = inner.latest_idx?;
+        let slot = inner.slots[idx].as_ref()?;
+        let pinned = PinnedSourceFrame {
+            slot_idx: idx,
+            src_gen: inner.src_gen,
+            width: slot.width,
+            height: slot.height,
+            captured_at: inner.captured_at.unwrap_or_else(Instant::now),
+            srv: slot.srv.clone(),
+        };
+        inner.pacer_pinned_idx = Some(idx);
+        Some(pinned)
+    }
+
+    pub(crate) fn unpin(&self, expected_slot_idx: Option<usize>) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        let Some(pinned) = inner.pacer_pinned_idx else {
+            return;
+        };
+        if expected_slot_idx.is_some_and(|exp| exp != pinned) {
+            return;
+        }
+        inner.pacer_pinned_idx = None;
+        if Some(pinned) != inner.latest_idx && Some(pinned) != inner.ingesting_idx {
+            inner.free_idx = pinned;
+        }
+    }
+
+    /// Seleciona um slot livre `!= pacer_pinned_idx` e `!= latest_idx`, garante
+    /// dimensões e copia a textura WGC em VRAM fora do lock sem bloquear em readback.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ingest_wgc_texture(
+        &self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        tex: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+        captured_at: Instant,
+        session_gen: u64,
+    ) -> Result<bool> {
+        if width == 0 || height == 0 {
+            bail!("dimensão de textura WGC inválida: {width}x{height}");
+        }
+
+        let (target_idx, dst_tex) = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| anyhow!("mutex do GpuSourceIngestor envenenado"))?;
+            if session_gen != 0 && inner.session_gen != 0 && session_gen != inner.session_gen {
+                return Ok(false);
+            }
+            let preferred = inner.free_idx;
+            let is_free = |i: usize| {
+                Some(i) != inner.pacer_pinned_idx
+                    && Some(i) != inner.latest_idx
+                    && Some(i) != inner.ingesting_idx
+            };
+            let target_idx = if preferred < 3 && is_free(preferred) {
+                preferred
+            } else if let Some(idx) = (0..3).find(|&i| is_free(i)) {
+                idx
+            } else {
+                return Ok(false);
+            };
+
+            let needs_recreate = inner.slots[target_idx]
+                .as_ref()
+                .is_none_or(|t| t.width != width || t.height != height);
+            if needs_recreate {
+                inner.slots[target_idx] = Some(GpuTexture2dSrv::new(
+                    device,
+                    width,
+                    height,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    None,
+                )?);
+            }
+            let dst_tex = inner.slots[target_idx]
+                .as_ref()
+                .ok_or_else(|| anyhow!("slot de origem GPU ausente"))?
+                .tex
+                .clone();
+            inner.ingesting_idx = Some(target_idx);
+            (target_idx, dst_tex)
+        };
+
+        // SAFETY: `dst_tex` e `tex` são `BGRA8` com dimensões `width × height`.
+        unsafe {
+            context.CopyResource(&dst_tex, tex);
+        }
+
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("mutex do GpuSourceIngestor envenenado"))?;
+        if inner.ingesting_idx == Some(target_idx) {
+            inner.ingesting_idx = None;
+        }
+        if session_gen != 0 && inner.session_gen != 0 && session_gen != inner.session_gen {
+            return Ok(false);
+        }
+
+        let prev_latest = inner.latest_idx;
+        inner.latest_idx = Some(target_idx);
+        inner.src_gen = Frame::next_generation();
+        inner.captured_at = Some(captured_at);
+        inner.width = width;
+        inner.height = height;
+
+        if let Some(prev) = prev_latest
+            && Some(prev) != inner.pacer_pinned_idx
+            && prev != target_idx
+        {
+            inner.free_idx = prev;
+        } else if let Some(next_free) =
+            (0..3).find(|&i| Some(i) != inner.latest_idx && Some(i) != inner.pacer_pinned_idx)
+        {
+            inner.free_idx = next_free;
+        }
+
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upload_src_bgra(
+        &self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        captured_at: Instant,
+        session_gen: u64,
+    ) -> Result<()> {
+        let needed = Frame::frame_bytes(width, height);
+        if width == 0 || height == 0 || bgra.len() < needed {
+            bail!("buffer BGRA inválido para upload GPU");
+        }
+
+        let (target_idx, dst_tex, already_initialized) = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| anyhow!("mutex do GpuSourceIngestor envenenado"))?;
+            if session_gen != 0 && inner.session_gen != 0 && session_gen != inner.session_gen {
+                return Ok(());
+            }
+            let preferred = inner.free_idx;
+            let is_free = |i: usize| {
+                Some(i) != inner.pacer_pinned_idx
+                    && Some(i) != inner.latest_idx
+                    && Some(i) != inner.ingesting_idx
+            };
+            let target_idx = if preferred < 3 && is_free(preferred) {
+                preferred
+            } else {
+                (0..3)
+                    .find(|&i| is_free(i))
+                    .ok_or_else(|| anyhow!("sem slot livre no GpuSourceIngestor"))?
+            };
+
+            let needs_recreate = inner.slots[target_idx]
+                .as_ref()
+                .is_none_or(|t| t.width != width || t.height != height);
+            if needs_recreate {
+                inner.slots[target_idx] = Some(GpuTexture2dSrv::new(
+                    device,
+                    width,
+                    height,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Some(&bgra[..needed]),
+                )?);
+            }
+            let dst_tex = inner.slots[target_idx]
+                .as_ref()
+                .ok_or_else(|| anyhow!("slot de origem GPU ausente"))?
+                .tex
+                .clone();
+            inner.ingesting_idx = Some(target_idx);
+            (target_idx, dst_tex, needs_recreate)
+        };
+
+        if !already_initialized {
+            // SAFETY: dimensões e formato conferem com `bgra[..needed]`.
+            unsafe {
+                context.UpdateSubresource(
+                    &dst_tex,
+                    0,
+                    None,
+                    bgra.as_ptr().cast::<c_void>(),
+                    width * 4,
+                    0,
+                );
+            }
+        }
+
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("mutex do GpuSourceIngestor envenenado"))?;
+        if inner.ingesting_idx == Some(target_idx) {
+            inner.ingesting_idx = None;
+        }
+        let prev_latest = inner.latest_idx;
+        inner.latest_idx = Some(target_idx);
+        inner.src_gen = Frame::next_generation();
+        inner.captured_at = Some(captured_at);
+        inner.width = width;
+        inner.height = height;
+        if let Some(prev) = prev_latest
+            && Some(prev) != inner.pacer_pinned_idx
+            && prev != target_idx
+        {
+            inner.free_idx = prev;
+        } else if let Some(next_free) =
+            (0..3).find(|&i| Some(i) != inner.latest_idx && Some(i) != inner.pacer_pinned_idx)
+        {
+            inner.free_idx = next_free;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn snapshot_src_bgra(
+        &self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let (width, height, src_tex) = {
+            let inner = self.inner.lock().ok()?;
+            let idx = inner.latest_idx?;
+            let slot = inner.slots[idx].as_ref()?;
+            (slot.width, slot.height, slot.tex.clone())
+        };
+        let staging =
+            create_staging_read(device, width, height, DXGI_FORMAT_B8G8R8A8_UNORM).ok()?;
+        // SAFETY: dimensões e formato idênticos a `src_tex`.
+        unsafe {
+            context.CopyResource(&staging, &src_tex);
+        }
+        let mut out = vec![0u8; Frame::frame_bytes(width, height)];
+        let mapped = MappedRead::map(context, &staging).ok()?;
+        mapped
+            .copy_rows_into(width as usize * 4, height as usize, &mut out)
+            .ok()?;
+        Some((width, height, out))
+    }
+
+    #[cfg(test)]
+    fn debug_indices(&self) -> (Option<usize>, Option<usize>, usize) {
+        let inner = self.inner.lock().expect("lock");
+        (inner.latest_idx, inner.pacer_pinned_idx, inner.free_idx)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct HorizontalRenderKey {
     src_gen: u64,
     src_w: u32,
     src_h: u32,
+    out_w: u32,
+    out_h: u32,
+    filter_mode: DownscaleFilterMode,
     cam_gen: u64,
     pip_enabled: bool,
     pip_rect: Option<OverlayRect>,
@@ -755,6 +1406,9 @@ struct VerticalRenderKey {
     src_gen: u64,
     src_w: u32,
     src_h: u32,
+    out_w: u32,
+    out_h: u32,
+    filter_mode: DownscaleFilterMode,
     crop_x_bits: u32,
     crop_y_bits: u32,
     crop_w_bits: u32,
@@ -773,43 +1427,77 @@ struct VerticalRenderKey {
     pip_radius_bits: u32,
 }
 
-const STAGING_RING_LEN: usize = 3;
+pub(crate) const STAGING_RING_LEN: usize = 4;
+pub(crate) const NV12_POOL_LEN: usize = 8;
 const PREVIEW_RING_LEN: usize = 2;
+
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // Campos de metadados expostos para M5 e telemetria.
+pub(crate) struct SlotMetadata {
+    pub(crate) slot_idx: usize,
+    pub(crate) gen_id: u64,
+    pub(crate) sequence: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) y_stride: usize,
+    pub(crate) uv_stride: usize,
+    pub(crate) captured_at: Instant,
+    pub(crate) submitted_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // Consumido por windows.rs no M5.
+pub(crate) struct HarvestedNv12Frame {
+    pub(crate) gen_id: u64,
+    pub(crate) sequence: u64,
+    pub(crate) captured_at: Instant,
+    pub(crate) submitted_at: Instant,
+    pub(crate) data: Arc<Vec<u8>>,
+}
 
 #[derive(Clone)]
 struct Nv12StagingSlot {
     y_staging: ID3D11Texture2D,
     uv_staging: ID3D11Texture2D,
+    event_query: Option<ID3D11Query>,
 }
 
 struct PendingNv12Slot {
-    slot_idx: usize,
-    gen_id: u64,
+    meta: SlotMetadata,
     slot: Nv12StagingSlot,
 }
 
 pub(crate) struct CheckedOutNv12 {
     width: u32,
     height: u32,
-    must_wait: bool,
-    candidates: Vec<PendingNv12Slot>,
+    candidates: [Option<PendingNv12Slot>; STAGING_RING_LEN],
+    candidate_len: usize,
     buf: Option<Vec<u8>>,
-    fallback: Option<(u64, Arc<Vec<u8>>)>,
+    allocs: u64,
+    fallback: Option<HarvestedNv12Frame>,
 }
 
 impl CheckedOutNv12 {
     fn harvest(self, context: &ID3D11DeviceContext) -> HarvestedNv12 {
         let width = self.width;
         let height = self.height;
-        if self.candidates.is_empty() {
+        let mut allocs = self.allocs;
+        if self.candidate_len == 0 {
             return HarvestedNv12 {
                 width,
                 height,
                 frame: self.fallback,
                 fresh_frame: None,
-                freed_slots: Vec::new(),
-                still_drawing: Vec::new(),
+                freed_slots: [0; STAGING_RING_LEN],
+                freed_len: 0,
+                still_drawing: [None; STAGING_RING_LEN],
+                still_drawing_len: 0,
                 unused_buf: self.buf,
+                had_still_drawing: false,
+                superseded: 0,
+                do_not_wait_unsupported: false,
+                buffer_allocs: allocs,
+                readback_wait_dur: None,
             };
         }
 
@@ -818,130 +1506,134 @@ impl CheckedOutNv12 {
         let uv_h = height as usize / 2;
         let uv_row_bytes = uv_w * 2;
         let total = nv12_frame_bytes(width, height);
-        let mut buf = self.buf.unwrap_or_else(|| vec![0u8; total]);
-        buf.resize(total, 0);
-
-        if self.must_wait {
-            let mut freed_slots: Vec<usize> = self.candidates.iter().map(|c| c.slot_idx).collect();
-            let Some(newest) = self.candidates.last() else {
-                freed_slots.clear();
-                return HarvestedNv12 {
-                    width,
-                    height,
-                    frame: self.fallback,
-                    fresh_frame: None,
-                    freed_slots,
-                    still_drawing: Vec::new(),
-                    unused_buf: Some(buf),
-                };
-            };
-            let copy_res = (|| -> Result<()> {
-                let mapped_y = MappedRead::map(context, &newest.slot.y_staging)?;
-                mapped_y.copy_rows_into(width as usize, height as usize, &mut buf[..y_len])?;
-                drop(mapped_y);
-                let mapped_uv = MappedRead::map(context, &newest.slot.uv_staging)?;
-                mapped_uv.copy_rows_into(uv_row_bytes, uv_h, &mut buf[y_len..total])?;
-                Ok(())
-            })();
-            return match copy_res {
-                Ok(()) => {
-                    let arc = Arc::new(buf);
-                    let pair = (newest.gen_id, arc);
-                    HarvestedNv12 {
-                        width,
-                        height,
-                        frame: Some(pair.clone()),
-                        fresh_frame: Some(pair),
-                        freed_slots,
-                        still_drawing: Vec::new(),
-                        unused_buf: None,
-                    }
+        let mut buf = match self.buf {
+            Some(mut b) => {
+                if b.len() != total {
+                    b.resize(total, 0);
+                    allocs += 1;
                 }
-                Err(err) => {
-                    log::debug!("erro no readback NV12 inicial da GPU: {err:#}");
-                    HarvestedNv12 {
-                        width,
-                        height,
-                        frame: self.fallback,
-                        fresh_frame: None,
-                        freed_slots,
-                        still_drawing: Vec::new(),
-                        unused_buf: Some(buf),
-                    }
-                }
-            };
-        }
+                b
+            }
+            None => {
+                allocs += 1;
+                vec![0u8; total]
+            }
+        };
 
         // Busca do mais recente pronto para o mais antigo: como o immediate context
         // executa em FIFO, se `idx` já terminou, `0..=idx` também terminaram e
         // evitamos `memcpy` desnecessário de quadros intermediários superados.
-        let mut chosen: Option<(usize, u64)> = None;
+        let mut chosen: Option<(usize, SlotMetadata)> = None;
         let mut failed_mask = [false; STAGING_RING_LEN];
+        let mut saw_still_drawing = false;
+        let mut saw_unsupported = false;
 
-        for idx in (0..self.candidates.len()).rev() {
-            let cand = &self.candidates[idx];
+        for idx in (0..self.candidate_len).rev() {
+            let Some(cand) = self.candidates[idx].as_ref() else {
+                continue;
+            };
+            let query_ref = cand.slot.event_query.as_ref();
             match (
-                MappedRead::try_map_nonblocking(context, &cand.slot.y_staging),
-                MappedRead::try_map_nonblocking(context, &cand.slot.uv_staging),
+                MappedRead::try_map_nonblocking(context, &cand.slot.y_staging, query_ref),
+                MappedRead::try_map_nonblocking(context, &cand.slot.uv_staging, query_ref),
             ) {
                 (Ok(MapOutcome::Ready(mapped_y)), Ok(MapOutcome::Ready(mapped_uv))) => {
-                    let ok_y =
-                        mapped_y.copy_rows_into(width as usize, height as usize, &mut buf[..y_len]);
+                    let ok_y = mapped_y.copy_rows_into(
+                        cand.meta.y_stride,
+                        height as usize,
+                        &mut buf[..y_len],
+                    );
                     drop(mapped_y);
-                    let ok_uv =
-                        mapped_uv.copy_rows_into(uv_row_bytes, uv_h, &mut buf[y_len..total]);
+                    let ok_uv = mapped_uv.copy_rows_into(
+                        cand.meta.uv_stride.min(uv_row_bytes),
+                        uv_h,
+                        &mut buf[y_len..total],
+                    );
                     drop(mapped_uv);
                     match (ok_y, ok_uv) {
                         (Ok(()), Ok(())) => {
-                            chosen = Some((idx, cand.gen_id));
+                            chosen = Some((idx, cand.meta));
                             break;
                         }
                         (Err(err), _) | (_, Err(err)) => {
                             log::debug!("falha ao copiar plano NV12 mapeado: {err:#}");
-                            if idx < failed_mask.len() {
-                                failed_mask[idx] = true;
-                            }
+                            failed_mask[idx] = true;
                         }
                     }
                 }
-                (Ok(MapOutcome::StillDrawing), _) | (_, Ok(MapOutcome::StillDrawing)) => {}
+                (Ok(MapOutcome::Unsupported), _) | (_, Ok(MapOutcome::Unsupported)) => {
+                    saw_unsupported = true;
+                    failed_mask[idx] = true;
+                }
+                (Ok(MapOutcome::StillDrawing), _) | (_, Ok(MapOutcome::StillDrawing)) => {
+                    saw_still_drawing = true;
+                }
                 (Err(err), _) | (_, Err(err)) => {
                     log::debug!("erro ao mapear staging NV12 (DO_NOT_WAIT): {err:#}");
-                    if idx < failed_mask.len() {
-                        failed_mask[idx] = true;
-                    }
+                    failed_mask[idx] = true;
                 }
             }
         }
 
-        let mut freed_slots = Vec::with_capacity(self.candidates.len());
-        let mut still_drawing = Vec::with_capacity(self.candidates.len());
+        let mut freed_slots = [0usize; STAGING_RING_LEN];
+        let mut freed_len = 0usize;
+        let mut still_drawing = [None; STAGING_RING_LEN];
+        let mut still_drawing_len = 0usize;
 
-        if let Some((ready_idx, gen_id)) = chosen {
-            for (i, cand) in self.candidates.iter().enumerate() {
-                if i <= ready_idx || (i < failed_mask.len() && failed_mask[i]) {
-                    freed_slots.push(cand.slot_idx);
+        if let Some((ready_idx, meta)) = chosen {
+            let mut superseded = 0u64;
+            for (i, &failed) in failed_mask.iter().enumerate().take(self.candidate_len) {
+                let Some(cand) = self.candidates[i].as_ref() else {
+                    continue;
+                };
+                if i <= ready_idx || failed {
+                    if i < ready_idx && !failed {
+                        superseded += 1;
+                    }
+                    freed_slots[freed_len] = cand.meta.slot_idx;
+                    freed_len += 1;
                 } else {
-                    still_drawing.push((cand.slot_idx, cand.gen_id));
+                    still_drawing[still_drawing_len] = Some(cand.meta);
+                    still_drawing_len += 1;
                 }
             }
+            let readback_wait_dur =
+                Some(Instant::now().saturating_duration_since(meta.submitted_at));
             let arc = Arc::new(buf);
-            let pair = (gen_id, arc);
+            let harvested_frame = HarvestedNv12Frame {
+                gen_id: meta.gen_id,
+                sequence: meta.sequence,
+                captured_at: meta.captured_at,
+                submitted_at: meta.submitted_at,
+                data: arc,
+            };
             HarvestedNv12 {
                 width,
                 height,
-                frame: Some(pair.clone()),
-                fresh_frame: Some(pair),
+                frame: Some(harvested_frame.clone()),
+                fresh_frame: Some(harvested_frame),
                 freed_slots,
+                freed_len,
                 still_drawing,
+                still_drawing_len,
                 unused_buf: None,
+                had_still_drawing: saw_still_drawing,
+                superseded,
+                do_not_wait_unsupported: saw_unsupported,
+                buffer_allocs: allocs,
+                readback_wait_dur,
             }
         } else {
-            for (i, cand) in self.candidates.iter().enumerate() {
-                if i < failed_mask.len() && failed_mask[i] {
-                    freed_slots.push(cand.slot_idx);
+            for (i, &failed) in failed_mask.iter().enumerate().take(self.candidate_len) {
+                let Some(cand) = self.candidates[i].as_ref() else {
+                    continue;
+                };
+                if failed {
+                    freed_slots[freed_len] = cand.meta.slot_idx;
+                    freed_len += 1;
                 } else {
-                    still_drawing.push((cand.slot_idx, cand.gen_id));
+                    still_drawing[still_drawing_len] = Some(cand.meta);
+                    still_drawing_len += 1;
                 }
             }
             HarvestedNv12 {
@@ -950,8 +1642,15 @@ impl CheckedOutNv12 {
                 frame: self.fallback,
                 fresh_frame: None,
                 freed_slots,
+                freed_len,
                 still_drawing,
+                still_drawing_len,
                 unused_buf: Some(buf),
+                had_still_drawing: saw_still_drawing,
+                superseded: 0,
+                do_not_wait_unsupported: saw_unsupported,
+                buffer_allocs: allocs,
+                readback_wait_dur: None,
             }
         }
     }
@@ -960,11 +1659,18 @@ impl CheckedOutNv12 {
 pub(crate) struct HarvestedNv12 {
     width: u32,
     height: u32,
-    pub(crate) frame: Option<(u64, Arc<Vec<u8>>)>,
-    fresh_frame: Option<(u64, Arc<Vec<u8>>)>,
-    freed_slots: Vec<usize>,
-    still_drawing: Vec<(usize, u64)>,
+    pub(crate) frame: Option<HarvestedNv12Frame>,
+    fresh_frame: Option<HarvestedNv12Frame>,
+    freed_slots: [usize; STAGING_RING_LEN],
+    freed_len: usize,
+    still_drawing: [Option<SlotMetadata>; STAGING_RING_LEN],
+    still_drawing_len: usize,
     unused_buf: Option<Vec<u8>>,
+    had_still_drawing: bool,
+    superseded: u64,
+    do_not_wait_unsupported: bool,
+    buffer_allocs: u64,
+    readback_wait_dur: Option<Duration>,
 }
 
 struct Nv12OutputTarget {
@@ -978,9 +1684,11 @@ struct Nv12OutputTarget {
     uv_srv: ID3D11ShaderResourceView,
     staging_ring: [Nv12StagingSlot; STAGING_RING_LEN],
     free_slots: VecDeque<usize>,
-    pending_slots: VecDeque<(usize, u64)>,
-    nv12_ring: Vec<Arc<Vec<u8>>>,
-    last_frame: Option<(u64, Arc<Vec<u8>>)>,
+    pending_slots: VecDeque<SlotMetadata>,
+    free_vecs: Vec<Vec<u8>>,
+    in_flight: Vec<Arc<Vec<u8>>>,
+    last_frame: Option<HarvestedNv12Frame>,
+    next_sequence: u64,
 }
 
 impl Nv12OutputTarget {
@@ -995,12 +1703,18 @@ impl Nv12OutputTarget {
             Ok(Nv12StagingSlot {
                 y_staging: create_staging_read(device, width, height, DXGI_FORMAT_R8_UNORM)?,
                 uv_staging: create_staging_read(device, uv_w, uv_h, DXGI_FORMAT_R8G8_UNORM)?,
+                event_query: create_event_query(device).ok(),
             })
         };
-        let staging_ring = [make_slot()?, make_slot()?, make_slot()?];
+        let staging_ring = [make_slot()?, make_slot()?, make_slot()?, make_slot()?];
         let mut free_slots = VecDeque::with_capacity(STAGING_RING_LEN);
         for idx in 0..STAGING_RING_LEN {
             free_slots.push_back(idx);
+        }
+        let total = nv12_frame_bytes(width, height);
+        let mut free_vecs = Vec::with_capacity(NV12_POOL_LEN);
+        for _ in 0..NV12_POOL_LEN {
+            free_vecs.push(vec![0u8; total]);
         }
         Ok(Self {
             width,
@@ -1014,108 +1728,164 @@ impl Nv12OutputTarget {
             staging_ring,
             free_slots,
             pending_slots: VecDeque::with_capacity(STAGING_RING_LEN),
-            nv12_ring: Vec::with_capacity(4),
+            free_vecs,
+            in_flight: Vec::with_capacity(NV12_POOL_LEN),
             last_frame: None,
+            next_sequence: 1,
         })
     }
 
-    fn take_nv12_buf(&mut self) -> Vec<u8> {
+    fn reclaim_in_flight(&mut self) {
         let total = nv12_frame_bytes(self.width, self.height);
-        for idx in 0..self.nv12_ring.len() {
-            if Arc::strong_count(&self.nv12_ring[idx]) == 1 {
-                let slot = self.nv12_ring.swap_remove(idx);
-                if let Ok(mut vec) = Arc::try_unwrap(slot) {
+        let mut idx = 0;
+        while idx < self.in_flight.len() {
+            if Arc::strong_count(&self.in_flight[idx]) == 1 {
+                let arc = self.in_flight.swap_remove(idx);
+                if let Ok(mut vec) = Arc::try_unwrap(arc)
+                    && (vec.len() == total || vec.capacity() >= total)
+                {
                     vec.resize(total, 0);
-                    return vec;
+                    self.free_vecs.push(vec);
                 }
+            } else {
+                idx += 1;
             }
         }
-        vec![0u8; total]
     }
 
-    fn checkout_pending(&mut self) -> Vec<PendingNv12Slot> {
-        let mut out = Vec::with_capacity(self.pending_slots.len());
-        while let Some((slot_idx, gen_id)) = self.pending_slots.pop_front() {
-            out.push(PendingNv12Slot {
-                slot_idx,
-                gen_id,
-                slot: self.staging_ring[slot_idx].clone(),
-            });
+    fn take_nv12_buf(&mut self) -> (Vec<u8>, u64) {
+        let total = nv12_frame_bytes(self.width, self.height);
+        if self.free_vecs.is_empty() {
+            self.reclaim_in_flight();
         }
-        out
+        if let Some(mut vec) = self.free_vecs.pop() {
+            if vec.len() != total {
+                vec.resize(total, 0);
+                return (vec, 1);
+            }
+            return (vec, 0);
+        }
+        (vec![0u8; total], 1)
+    }
+
+    fn checkout_pending(&mut self) -> ([Option<PendingNv12Slot>; STAGING_RING_LEN], usize) {
+        let mut out: [Option<PendingNv12Slot>; STAGING_RING_LEN] = [None, None, None, None];
+        let mut len = 0usize;
+        while let Some(meta) = self.pending_slots.pop_front() {
+            if len < STAGING_RING_LEN {
+                out[len] = Some(PendingNv12Slot {
+                    meta,
+                    slot: self.staging_ring[meta.slot_idx].clone(),
+                });
+                len += 1;
+            }
+        }
+        (out, len)
     }
 
     fn enqueue_copy_to_slot(
         &mut self,
         context: &ID3D11DeviceContext,
-    ) -> Option<(usize, u64, Nv12StagingSlot)> {
+        captured_at: Instant,
+    ) -> Option<(SlotMetadata, Duration)> {
         let slot_idx = self.free_slots.pop_front()?;
-        let slot = self.staging_ring[slot_idx].clone();
+        let slot = &self.staging_ring[slot_idx];
+        let copy_t0 = Instant::now();
         // SAFETY: texturas compatíveis em formato e dimensão.
         unsafe {
             context.CopyResource(&slot.y_staging, &self.y_tex);
             context.CopyResource(&slot.uv_staging, &self.uv_tex);
+            if let Some(ref query) = slot.event_query {
+                context.End(query);
+            }
         }
+        let copy_dur = copy_t0.elapsed();
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
         let gen_id = Frame::next_generation();
-        Some((slot_idx, gen_id, slot))
+        let meta = SlotMetadata {
+            slot_idx,
+            gen_id,
+            sequence,
+            width: self.width,
+            height: self.height,
+            y_stride: self.width as usize,
+            uv_stride: (self.width as usize / 2) * 2,
+            captured_at,
+            submitted_at: Instant::now(),
+        };
+        Some((meta, copy_dur))
     }
 
     fn commit_harvest(&mut self, harvested: HarvestedNv12) {
         if self.width != harvested.width || self.height != harvested.height {
             return;
         }
-        for slot_idx in harvested.freed_slots {
-            self.free_slots.push_back(slot_idx);
+        for slot_idx in &harvested.freed_slots[..harvested.freed_len] {
+            self.free_slots.push_back(*slot_idx);
         }
-        for &(slot_idx, gen_id) in harvested.still_drawing.iter().rev() {
-            self.pending_slots.push_front((slot_idx, gen_id));
-        }
-        if let Some(buf) = harvested.unused_buf
-            && self.nv12_ring.len() < 4
+        for meta in harvested.still_drawing[..harvested.still_drawing_len]
+            .iter()
+            .rev()
+            .flatten()
         {
-            self.nv12_ring.push(Arc::new(buf));
+            self.pending_slots.push_front(*meta);
         }
-        if let Some((gen_id, arc)) = harvested.fresh_frame {
-            if self.nv12_ring.len() < 4 {
-                self.nv12_ring.push(arc.clone());
-            }
-            self.last_frame = Some((gen_id, arc));
+        if let Some(buf) = harvested.unused_buf {
+            self.free_vecs.push(buf);
         }
+        if let Some(frame) = harvested.fresh_frame {
+            self.in_flight.push(frame.data.clone());
+            self.last_frame = Some(frame);
+        }
+        self.reclaim_in_flight();
+    }
+
+    fn occupied_slots(&self) -> usize {
+        STAGING_RING_LEN.saturating_sub(self.free_slots.len())
     }
 
     #[cfg(test)]
     fn readback_nv12_sync(&mut self, context: &ID3D11DeviceContext) -> Result<(u64, Arc<Vec<u8>>)> {
-        let mut candidates = self.checkout_pending();
-        let Some((slot_idx, gen_id, slot)) = self.enqueue_copy_to_slot(context) else {
+        let Some((meta, _)) = self.enqueue_copy_to_slot(context, Instant::now()) else {
             bail!("anel de staging NV12 sem slots livres para readback síncrono");
         };
-        candidates.push(PendingNv12Slot {
-            slot_idx,
-            gen_id,
-            slot,
-        });
-        let checked = CheckedOutNv12 {
-            width: self.width,
-            height: self.height,
-            must_wait: true,
-            buf: Some(self.take_nv12_buf()),
-            candidates,
-            fallback: self.last_frame.clone(),
+        let slot = self.staging_ring[meta.slot_idx].clone();
+        let y_len = self.width as usize * self.height as usize;
+        let uv_h = self.height as usize / 2;
+        let uv_row_bytes = (self.width as usize / 2) * 2;
+        let total = nv12_frame_bytes(self.width, self.height);
+        let (mut buf, _) = self.take_nv12_buf();
+        let copy_res = (|| -> Result<()> {
+            let mapped_y = MappedRead::map(context, &slot.y_staging)?;
+            mapped_y.copy_rows_into(meta.y_stride, self.height as usize, &mut buf[..y_len])?;
+            drop(mapped_y);
+            let mapped_uv = MappedRead::map(context, &slot.uv_staging)?;
+            mapped_uv.copy_rows_into(uv_row_bytes, uv_h, &mut buf[y_len..total])?;
+            Ok(())
+        })();
+        self.free_slots.push_back(meta.slot_idx);
+        copy_res?;
+        let arc = Arc::new(buf);
+        self.in_flight.push(arc.clone());
+        let frame = HarvestedNv12Frame {
+            gen_id: meta.gen_id,
+            sequence: meta.sequence,
+            captured_at: meta.captured_at,
+            submitted_at: meta.submitted_at,
+            data: arc.clone(),
         };
-        let harvested = checked.harvest(context);
-        let result = harvested
-            .fresh_frame
-            .clone()
-            .ok_or_else(|| anyhow!("falha ao coletar quadro NV12 síncrono"))?;
-        self.commit_harvest(harvested);
-        Ok(result)
+        self.last_frame = Some(frame);
+        self.reclaim_in_flight();
+        Ok((meta.gen_id, arc))
     }
 }
 
 pub(crate) struct CheckedOutPreview {
     width: u32,
     height: u32,
-    candidates: Vec<(usize, ID3D11Texture2D)>,
+    candidates: [Option<(usize, ID3D11Texture2D)>; PREVIEW_RING_LEN],
+    candidate_len: usize,
     buf: Option<Vec<u8>>,
 }
 
@@ -1123,8 +1893,10 @@ pub(crate) struct HarvestedPreview {
     width: u32,
     height: u32,
     pub(crate) rgba: Option<(u32, u32, Vec<u8>)>,
-    freed_slots: Vec<usize>,
-    still_drawing: Vec<usize>,
+    freed_slots: [usize; PREVIEW_RING_LEN],
+    freed_len: usize,
+    still_drawing: [usize; PREVIEW_RING_LEN],
+    still_drawing_len: usize,
     unused_buf: Option<Vec<u8>>,
 }
 
@@ -1132,13 +1904,15 @@ impl CheckedOutPreview {
     fn harvest(self, context: &ID3D11DeviceContext) -> HarvestedPreview {
         let width = self.width;
         let height = self.height;
-        if self.candidates.is_empty() {
+        if self.candidate_len == 0 {
             return HarvestedPreview {
                 width,
                 height,
                 rgba: None,
-                freed_slots: Vec::new(),
-                still_drawing: Vec::new(),
+                freed_slots: [0; PREVIEW_RING_LEN],
+                freed_len: 0,
+                still_drawing: [0; PREVIEW_RING_LEN],
+                still_drawing_len: 0,
                 unused_buf: self.buf,
             };
         }
@@ -1149,9 +1923,11 @@ impl CheckedOutPreview {
 
         let mut chosen_idx: Option<usize> = None;
         let mut failed_mask = [false; PREVIEW_RING_LEN];
-        for idx in (0..self.candidates.len()).rev() {
-            let (_, ref staging) = self.candidates[idx];
-            match MappedRead::try_map_nonblocking(context, staging) {
+        for idx in (0..self.candidate_len).rev() {
+            let Some((_, ref staging)) = self.candidates[idx] else {
+                continue;
+            };
+            match MappedRead::try_map_nonblocking(context, staging, None) {
                 Ok(MapOutcome::Ready(mapped)) => {
                     let ok = mapped.copy_rows_into(width as usize * 4, height as usize, &mut buf);
                     drop(mapped);
@@ -1162,31 +1938,37 @@ impl CheckedOutPreview {
                         }
                         Err(err) => {
                             log::debug!("erro ao copiar preview RGBA mapeado: {err:#}");
-                            if idx < failed_mask.len() {
-                                failed_mask[idx] = true;
-                            }
+                            failed_mask[idx] = true;
                         }
                     }
                 }
                 Ok(MapOutcome::StillDrawing) => {}
+                Ok(MapOutcome::Unsupported) => {
+                    failed_mask[idx] = true;
+                }
                 Err(err) => {
                     log::debug!("erro ao mapear preview staging (DO_NOT_WAIT): {err:#}");
-                    if idx < failed_mask.len() {
-                        failed_mask[idx] = true;
-                    }
+                    failed_mask[idx] = true;
                 }
             }
         }
 
-        let mut freed_slots = Vec::with_capacity(self.candidates.len());
-        let mut still_drawing = Vec::with_capacity(self.candidates.len());
+        let mut freed_slots = [0usize; PREVIEW_RING_LEN];
+        let mut freed_len = 0usize;
+        let mut still_drawing = [0usize; PREVIEW_RING_LEN];
+        let mut still_drawing_len = 0usize;
 
         if let Some(ready_idx) = chosen_idx {
-            for (i, &(slot_idx, _)) in self.candidates.iter().enumerate() {
-                if i <= ready_idx || (i < failed_mask.len() && failed_mask[i]) {
-                    freed_slots.push(slot_idx);
+            for (i, &failed) in failed_mask.iter().enumerate().take(self.candidate_len) {
+                let Some((slot_idx, _)) = self.candidates[i] else {
+                    continue;
+                };
+                if i <= ready_idx || failed {
+                    freed_slots[freed_len] = slot_idx;
+                    freed_len += 1;
                 } else {
-                    still_drawing.push(slot_idx);
+                    still_drawing[still_drawing_len] = slot_idx;
+                    still_drawing_len += 1;
                 }
             }
             HarvestedPreview {
@@ -1194,15 +1976,22 @@ impl CheckedOutPreview {
                 height,
                 rgba: Some((width, height, buf)),
                 freed_slots,
+                freed_len,
                 still_drawing,
+                still_drawing_len,
                 unused_buf: None,
             }
         } else {
-            for (i, &(slot_idx, _)) in self.candidates.iter().enumerate() {
-                if i < failed_mask.len() && failed_mask[i] {
-                    freed_slots.push(slot_idx);
+            for (i, &failed) in failed_mask.iter().enumerate().take(self.candidate_len) {
+                let Some((slot_idx, _)) = self.candidates[i] else {
+                    continue;
+                };
+                if failed {
+                    freed_slots[freed_len] = slot_idx;
+                    freed_len += 1;
                 } else {
-                    still_drawing.push(slot_idx);
+                    still_drawing[still_drawing_len] = slot_idx;
+                    still_drawing_len += 1;
                 }
             }
             HarvestedPreview {
@@ -1210,7 +1999,9 @@ impl CheckedOutPreview {
                 height,
                 rgba: None,
                 freed_slots,
+                freed_len,
                 still_drawing,
+                still_drawing_len,
                 unused_buf: Some(buf),
             }
         }
@@ -1286,22 +2077,31 @@ impl PreviewTarget {
         })
     }
 
-    fn checkout_pending(&mut self) -> Vec<(usize, ID3D11Texture2D)> {
-        let mut out = Vec::with_capacity(self.pending_slots.len());
+    fn checkout_pending(
+        &mut self,
+    ) -> ([Option<(usize, ID3D11Texture2D)>; PREVIEW_RING_LEN], usize) {
+        let mut out: [Option<(usize, ID3D11Texture2D)>; PREVIEW_RING_LEN] = [None, None];
+        let mut len = 0usize;
         while let Some(slot_idx) = self.pending_slots.pop_front() {
-            out.push((slot_idx, self.staging_ring[slot_idx].clone()));
+            if len < PREVIEW_RING_LEN {
+                out[len] = Some((slot_idx, self.staging_ring[slot_idx].clone()));
+                len += 1;
+            }
         }
-        out
+        (out, len)
     }
 
     fn commit_harvest(&mut self, harvested: HarvestedPreview) {
         if self.width != harvested.width || self.height != harvested.height {
             return;
         }
-        for slot_idx in harvested.freed_slots {
-            self.free_slots.push_back(slot_idx);
+        for slot_idx in &harvested.freed_slots[..harvested.freed_len] {
+            self.free_slots.push_back(*slot_idx);
         }
-        for &slot_idx in harvested.still_drawing.iter().rev() {
+        for &slot_idx in harvested.still_drawing[..harvested.still_drawing_len]
+            .iter()
+            .rev()
+        {
             self.pending_slots.push_front(slot_idx);
         }
         if let Some(buf) = harvested.unused_buf {
@@ -1396,6 +2196,22 @@ fn create_uav_srv_pair(
     Ok((tex, uav, srv))
 }
 
+fn create_uav_srv_only(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> Result<GpuTexture2dUavSrv> {
+    let (tex, uav, srv) = create_uav_srv_pair(device, width, height, format)?;
+    Ok(GpuTexture2dUavSrv {
+        width,
+        height,
+        _tex: tex,
+        uav,
+        srv,
+    })
+}
+
 fn create_constant_buffer<T>(device: &ID3D11Device) -> Result<ID3D11Buffer> {
     let desc = D3D11_BUFFER_DESC {
         ByteWidth: std::mem::size_of::<T>() as u32,
@@ -1443,6 +2259,7 @@ pub(crate) struct GpuVerticalSpec<'a> {
 
 /// Qual plano NV12 deve ser lido para gerar a pré-visualização RGBA.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Construído em `#[cfg(test)]`; em produção o preview usa NV12->RAM (N4).
 pub(crate) enum PreviewBranch {
     Horizontal,
     Vertical,
@@ -1466,7 +2283,12 @@ pub(crate) struct GpuAsyncSubmission {
     horizontal: Option<CheckedOutNv12>,
     vertical: Option<CheckedOutNv12>,
     preview: Option<CheckedOutPreview>,
-    pub(crate) preview_dispatched: bool,
+    h_overflowed: bool,
+    v_overflowed: bool,
+    gpu_compose_h_dur: Option<Duration>,
+    gpu_compose_v_dur: Option<Duration>,
+    staging_copy_h_dur: Option<Duration>,
+    staging_copy_v_dur: Option<Duration>,
 }
 
 impl GpuAsyncSubmission {
@@ -1479,6 +2301,12 @@ impl GpuAsyncSubmission {
             horizontal,
             vertical,
             preview,
+            h_overflowed: self.h_overflowed,
+            v_overflowed: self.v_overflowed,
+            gpu_compose_h_dur: self.gpu_compose_h_dur,
+            gpu_compose_v_dur: self.gpu_compose_v_dur,
+            staging_copy_h_dur: self.staging_copy_h_dur,
+            staging_copy_v_dur: self.staging_copy_v_dur,
         }
     }
 }
@@ -1488,29 +2316,77 @@ pub(crate) struct GpuAsyncHarvest {
     horizontal: Option<HarvestedNv12>,
     vertical: Option<HarvestedNv12>,
     preview: Option<HarvestedPreview>,
+    h_overflowed: bool,
+    v_overflowed: bool,
+    gpu_compose_h_dur: Option<Duration>,
+    gpu_compose_v_dur: Option<Duration>,
+    staging_copy_h_dur: Option<Duration>,
+    staging_copy_v_dur: Option<Duration>,
 }
 
 /// Resultado final de um tick assíncrono após `commit_async_tick`.
+#[allow(dead_code)] // Novos campos consumidos por windows.rs no M5.
 pub(crate) struct GpuAsyncTickOutput {
     pub(crate) horizontal: Option<(u64, Arc<Vec<u8>>)>,
     pub(crate) vertical: Option<(u64, Arc<Vec<u8>>)>,
     pub(crate) preview: Option<(u32, u32, Vec<u8>)>,
+    pub(crate) h_frame: Option<HarvestedNv12Frame>,
+    pub(crate) h_fresh_frame: Option<HarvestedNv12Frame>,
+    pub(crate) v_frame: Option<HarvestedNv12Frame>,
+    pub(crate) v_fresh_frame: Option<HarvestedNv12Frame>,
+    pub(crate) h_still_drawing: bool,
+    pub(crate) v_still_drawing: bool,
+    pub(crate) h_pending_count: usize,
+    pub(crate) v_pending_count: usize,
+    pub(crate) h_occupied: usize,
+    pub(crate) v_occupied: usize,
+    pub(crate) h_overflowed: bool,
+    pub(crate) v_overflowed: bool,
+    pub(crate) h_superseded: u64,
+    pub(crate) v_superseded: u64,
+    pub(crate) do_not_wait_unsupported: bool,
+    pub(crate) buffer_allocs: u64,
+    pub(crate) gpu_compose_h_dur: Option<Duration>,
+    pub(crate) gpu_compose_v_dur: Option<Duration>,
+    pub(crate) staging_copy_h_dur: Option<Duration>,
+    pub(crate) staging_copy_v_dur: Option<Duration>,
+    pub(crate) readback_wait_h_dur: Option<Duration>,
+    pub(crate) readback_wait_v_dur: Option<Duration>,
+}
+
+/// Resultado da drenagem de quadros pendentes no encerramento da sessão (N1).
+#[allow(dead_code)] // Consumido por windows.rs no M5.
+pub(crate) struct GpuDrainResult {
+    pub(crate) h_frames: Vec<HarvestedNv12Frame>,
+    pub(crate) v_frames: Vec<HarvestedNv12Frame>,
+    pub(crate) undrained_h: usize,
+    pub(crate) undrained_v: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DispatchOutcome {
+    Dispatched,
+    Unchanged,
+    Overflowed,
 }
 
 /// Compositor D3D11 persistente ligado ao device/context da sessão WGC.
 pub(crate) struct D3D11GpuCompositor {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    cs_downscale_2x: ID3D11ComputeShader,
     cs_horizontal: ID3D11ComputeShader,
     cs_vertical: ID3D11ComputeShader,
     cs_preview: ID3D11ComputeShader,
     linear_sampler: ID3D11SamplerState,
+    cb_downscale_2x: ID3D11Buffer,
     cb_horizontal: ID3D11Buffer,
     cb_vertical: ID3D11Buffer,
     cb_preview: ID3D11Buffer,
     dummy_tex: GpuTexture2dSrv,
-    src_tex: Option<GpuTexture2dSrv>,
-    src_gen: u64,
+    source_ingestor: Arc<GpuSourceIngestor>,
+    downscale_2x_cache: Option<(u64, GpuTexture2dUavSrv)>,
+    filter_mode: DownscaleFilterMode,
     cam_tex: Option<(u64, GpuTexture2dSrv)>,
     img_tex: Option<(u64, GpuTexture2dSrv)>,
     h_target: Option<Nv12OutputTarget>,
@@ -1522,6 +2398,14 @@ pub(crate) struct D3D11GpuCompositor {
 
 impl D3D11GpuCompositor {
     pub(crate) fn new(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {
+        Self::new_with_ingestor(device, context, Arc::new(GpuSourceIngestor::new(1)))
+    }
+
+    pub(crate) fn new_with_ingestor(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        source_ingestor: Arc<GpuSourceIngestor>,
+    ) -> Result<Self> {
         let bytecode = compiled_shaders().map_err(|msg| anyhow!("{msg}"))?;
 
         let mt = context
@@ -1534,11 +2418,17 @@ impl D3D11GpuCompositor {
             let _ = mt.SetMultithreadProtected(true);
         }
 
+        probe_do_not_wait_support(&device, &context)?;
+
+        let mut cs_downscale_2x = None;
         let mut cs_horizontal = None;
         let mut cs_vertical = None;
         let mut cs_preview = None;
         // SAFETY: bytecodes DXBC foram validados por `D3DCompile`.
         unsafe {
+            device
+                .CreateComputeShader(&bytecode.downscale_2x, None, Some(&mut cs_downscale_2x))
+                .context("CreateComputeShader (downscale_2x)")?;
             device
                 .CreateComputeShader(&bytecode.horizontal, None, Some(&mut cs_horizontal))
                 .context("CreateComputeShader (horizontal)")?;
@@ -1549,6 +2439,7 @@ impl D3D11GpuCompositor {
                 .CreateComputeShader(&bytecode.preview, None, Some(&mut cs_preview))
                 .context("CreateComputeShader (preview)")?;
         }
+        let cs_downscale_2x = cs_downscale_2x.ok_or_else(|| anyhow!("shader downscale_2x nulo"))?;
         let cs_horizontal = cs_horizontal.ok_or_else(|| anyhow!("shader horizontal nulo"))?;
         let cs_vertical = cs_vertical.ok_or_else(|| anyhow!("shader vertical nulo"))?;
         let cs_preview = cs_preview.ok_or_else(|| anyhow!("shader preview nulo"))?;
@@ -1570,6 +2461,7 @@ impl D3D11GpuCompositor {
         }
         let linear_sampler = linear_sampler.ok_or_else(|| anyhow!("sampler retornou None"))?;
 
+        let cb_downscale_2x = create_constant_buffer::<Downscale2xParams>(&device)?;
         let cb_horizontal = create_constant_buffer::<HorizontalParams>(&device)?;
         let cb_vertical = create_constant_buffer::<VerticalParams>(&device)?;
         let cb_preview = create_constant_buffer::<PreviewParams>(&device)?;
@@ -1584,16 +2476,19 @@ impl D3D11GpuCompositor {
         Ok(Self {
             device,
             context,
+            cs_downscale_2x,
             cs_horizontal,
             cs_vertical,
             cs_preview,
             linear_sampler,
+            cb_downscale_2x,
             cb_horizontal,
             cb_vertical,
             cb_preview,
             dummy_tex,
-            src_tex: None,
-            src_gen: 0,
+            source_ingestor,
+            downscale_2x_cache: None,
+            filter_mode: DownscaleFilterMode::from_env(),
             cam_tex: None,
             img_tex: None,
             h_target: None,
@@ -1604,101 +2499,109 @@ impl D3D11GpuCompositor {
         })
     }
 
-    pub(crate) fn source_size(&self) -> Option<(u32, u32)> {
-        self.src_tex.as_ref().map(|t| (t.width, t.height))
+    #[allow(dead_code)] // Consumido por windows.rs no M5.
+    pub(crate) fn source_ingestor(&self) -> &Arc<GpuSourceIngestor> {
+        &self.source_ingestor
     }
 
-    /// Copia diretamente a textura BGRA capturada pelo WGC dentro da VRAM.
-    pub(crate) fn ingest_wgc_texture(
-        &mut self,
-        texture: &ID3D11Texture2D,
-        width: u32,
-        height: u32,
-    ) -> Result<()> {
-        if width == 0 || height == 0 {
-            bail!("dimensão de textura WGC inválida: {width}x{height}");
+    #[allow(dead_code)] // Consumido por windows.rs / testes no M5+.
+    pub(crate) fn set_downscale_filter(&mut self, mode: DownscaleFilterMode) {
+        if self.filter_mode != mode {
+            self.filter_mode = mode;
+            self.h_last_key = None;
+            self.v_last_key = None;
         }
-        let needs_recreate = self
-            .src_tex
-            .as_ref()
-            .is_none_or(|t| t.width != width || t.height != height);
-        if needs_recreate {
-            self.src_tex = Some(GpuTexture2dSrv::new(
-                &self.device,
-                width,
-                height,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                None,
-            )?);
-        }
-        if let Some(src) = &self.src_tex {
-            // SAFETY: ambas as texturas são `BGRA8` com exatamente `width × height`.
-            unsafe {
-                self.context.CopyResource(&src.tex, texture);
-            }
-            self.src_gen = Frame::next_generation();
-        }
-        Ok(())
+    }
+
+    #[allow(dead_code)] // Consumido por windows.rs / testes no M5+.
+    pub(crate) fn downscale_filter(&self) -> DownscaleFilterMode {
+        self.filter_mode
+    }
+
+    pub(crate) fn source_size(&self) -> Option<(u32, u32)> {
+        self.source_ingestor.source_size()
     }
 
     /// Envia um frame BGRA em RAM para a textura de origem (usado em testes ou
     /// retomada rara a partir de cache de janela minimizada).
     #[allow(dead_code)]
     pub(crate) fn upload_src_bgra(&mut self, width: u32, height: u32, bgra: &[u8]) -> Result<()> {
-        let needed = Frame::frame_bytes(width, height);
-        if width == 0 || height == 0 || bgra.len() < needed {
-            bail!("buffer BGRA inválido para upload GPU");
-        }
-        let needs_recreate = self
-            .src_tex
-            .as_ref()
-            .is_none_or(|t| t.width != width || t.height != height);
-        if needs_recreate {
-            self.src_tex = Some(GpuTexture2dSrv::new(
-                &self.device,
-                width,
-                height,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                Some(&bgra[..needed]),
-            )?);
-        } else if let Some(src) = &self.src_tex {
-            // SAFETY: dimensões e formato conferem com `bgra[..needed]`.
-            unsafe {
-                self.context.UpdateSubresource(
-                    &src.tex,
-                    0,
-                    None,
-                    bgra.as_ptr().cast::<c_void>(),
-                    width * 4,
-                    0,
-                );
-            }
-        }
-        self.src_gen = Frame::next_generation();
-        Ok(())
+        self.source_ingestor.upload_src_bgra(
+            &self.device,
+            &self.context,
+            width,
+            height,
+            bgra,
+            Instant::now(),
+            0,
+        )
     }
 
     /// Extrai um snapshot BGRA da textura residente (somente em transição rara
     /// de minimização/encerramento de janela para o `WINDOW_FRAME_CACHE`).
     pub(crate) fn snapshot_src_bgra(&self) -> Option<(u32, u32, Vec<u8>)> {
-        let src = self.src_tex.as_ref()?;
-        let staging = create_staging_read(
-            &self.device,
-            src.width,
-            src.height,
-            DXGI_FORMAT_B8G8R8A8_UNORM,
-        )
-        .ok()?;
-        // SAFETY: dimensões e formato idênticos a `src.tex`.
-        unsafe {
-            self.context.CopyResource(&staging, &src.tex);
+        self.source_ingestor
+            .snapshot_src_bgra(&self.device, &self.context)
+    }
+
+    fn ensure_downscale_2x_srv(
+        &mut self,
+        pinned: &PinnedSourceFrame,
+    ) -> Result<(u32, u32, ID3D11ShaderResourceView)> {
+        let half_w = (pinned.width / 2).max(1);
+        let half_h = (pinned.height / 2).max(1);
+        if let Some((cached_gen, cached_tex)) = &self.downscale_2x_cache
+            && *cached_gen == pinned.src_gen
+            && cached_tex.width == half_w
+            && cached_tex.height == half_h
+        {
+            return Ok((half_w, half_h, cached_tex.srv.clone()));
         }
-        let mut out = vec![0u8; Frame::frame_bytes(src.width, src.height)];
-        let mapped = MappedRead::map(&self.context, &staging).ok()?;
-        mapped
-            .copy_rows_into(src.width as usize * 4, src.height as usize, &mut out)
-            .ok()?;
-        Some((src.width, src.height, out))
+
+        let needs_recreate = self
+            .downscale_2x_cache
+            .as_ref()
+            .is_none_or(|(_, t)| t.width != half_w || t.height != half_h);
+        let half_tex = if needs_recreate {
+            create_uav_srv_only(&self.device, half_w, half_h, DXGI_FORMAT_R8G8B8A8_UNORM)?
+        } else {
+            let (_, existing) = self
+                .downscale_2x_cache
+                .take()
+                .ok_or_else(|| anyhow!("cache downscale 2x ausente"))?;
+            existing
+        };
+
+        let params = Downscale2xParams {
+            src_w: pinned.width,
+            src_h: pinned.height,
+            dst_w: half_w,
+            dst_h: half_h,
+        };
+        update_constant_buffer(&self.context, &self.cb_downscale_2x, &params);
+
+        let srvs = [Some(pinned.srv.clone()), None, None];
+        let uavs = [Some(half_tex.uav.clone()), None];
+        let cbs = [Some(self.cb_downscale_2x.clone())];
+        let samplers = [Some(self.linear_sampler.clone())];
+        let gx = half_w.div_ceil(8);
+        let gy = half_h.div_ceil(8);
+
+        // SAFETY: shader, SRV de origem pinado, UAV half-res, cbuffer e sampler válidos.
+        unsafe {
+            self.context.CSSetShader(&self.cs_downscale_2x, None);
+            self.context.CSSetConstantBuffers(0, Some(&cbs));
+            self.context.CSSetSamplers(0, Some(&samplers));
+            self.context.CSSetShaderResources(0, Some(&srvs));
+            self.context
+                .CSSetUnorderedAccessViews(0, 2, Some(uavs.as_ptr()), None);
+            self.context.Dispatch(gx, gy, 1);
+        }
+        unbind_cs_views(&self.context);
+
+        let srv = half_tex.srv.clone();
+        self.downscale_2x_cache = Some((pinned.src_gen, half_tex));
+        Ok((half_w, half_h, srv))
     }
 
     fn ensure_camera_texture(&mut self, cam: Option<&CameraFrame>) -> Result<()> {
@@ -1822,19 +2725,17 @@ impl D3D11GpuCompositor {
     }
 
     /// Despacha o shader horizontal caso a chave tenha mudado e haja slot livre
-    /// no anel de staging. Retorna `Ok(true)` quando um novo quadro foi gerado
-    /// em `h_target.{y_tex, uv_tex}`.
+    /// no anel de staging.
     fn dispatch_horizontal_if_needed(
         &mut self,
+        pinned: &PinnedSourceFrame,
         out_w: u32,
         out_h: u32,
         overlay: &CameraOverlay,
         camera: Option<&CameraFrame>,
-    ) -> Result<bool> {
+    ) -> Result<(DispatchOutcome, Option<Duration>)> {
         self.ensure_h_target(out_w, out_h)?;
-        let (src_w, src_h) = self
-            .source_size()
-            .ok_or_else(|| anyhow!("sem textura de origem carregada na GPU"))?;
+        let (src_w, src_h) = (pinned.width, pinned.height);
 
         let pip_rect = if overlay.enabled {
             camera.and_then(|cam| {
@@ -1857,32 +2758,54 @@ impl D3D11GpuCompositor {
             0
         };
         let key = HorizontalRenderKey {
-            src_gen: self.src_gen,
+            src_gen: pinned.src_gen,
             src_w,
             src_h,
+            out_w,
+            out_h,
+            filter_mode: self.filter_mode,
             cam_gen,
             pip_enabled: pip_rect.is_some(),
             pip_rect,
             pip_radius_bits: pip_radius.to_bits(),
         };
 
+        if self.h_last_key == Some(key) {
+            return Ok((DispatchOutcome::Unchanged, None));
+        }
         let has_free_slot = self
             .h_target
             .as_ref()
             .is_some_and(|t| !t.free_slots.is_empty());
-        if self.h_last_key == Some(key) || !has_free_slot {
-            return Ok(false);
+        if !has_free_slot {
+            return Ok((DispatchOutcome::Overflowed, None));
         }
 
+        let compose_t0 = Instant::now();
         if pip_rect.is_some() {
             self.ensure_camera_texture(camera)?;
         }
 
+        let plan = resolve_downscale_plan(
+            self.filter_mode,
+            src_w,
+            src_h,
+            src_w as f32,
+            src_h as f32,
+            out_w,
+            out_h,
+        );
+        let (eff_src_w, eff_src_h, src_srv) = if plan.use_two_pass {
+            self.ensure_downscale_2x_srv(pinned)?
+        } else {
+            (src_w, src_h, pinned.srv.clone())
+        };
+
         let params = HorizontalParams {
             out_w,
             out_h,
-            src_w,
-            src_h,
+            src_w: eff_src_w,
+            src_h: eff_src_h,
             pip_enabled: u32::from(pip_rect.is_some()),
             pip_x: pip_rect.map_or(0, |r| r.x),
             pip_y: pip_rect.map_or(0, |r| r.y),
@@ -1890,17 +2813,13 @@ impl D3D11GpuCompositor {
             pip_h: pip_rect.map_or(0, |r| r.height),
             cam_w: camera.map_or(0, |c| c.width),
             cam_h: camera.map_or(0, |c| c.height),
-            _pad0: 0,
+            filter_taps_x: plan.taps_x,
             pip_radius,
-            _pad1: [0.0; 3],
+            filter_taps_y: plan.taps_y,
+            _pad1: [0.0; 2],
         };
         update_constant_buffer(&self.context, &self.cb_horizontal, &params);
 
-        let src_srv = self
-            .src_tex
-            .as_ref()
-            .map(|t| t.srv.clone())
-            .ok_or_else(|| anyhow!("SRV de origem ausente"))?;
         let cam_srv = if pip_rect.is_some() {
             self.cam_tex
                 .as_ref()
@@ -1934,7 +2853,7 @@ impl D3D11GpuCompositor {
         }
         unbind_cs_views(&self.context);
         self.h_last_key = Some(key);
-        Ok(true)
+        Ok((DispatchOutcome::Dispatched, Some(compose_t0.elapsed())))
     }
 
     /// Renderiza o quadro horizontal em `NV12` diretamente na GPU (modo síncrono).
@@ -1947,16 +2866,25 @@ impl D3D11GpuCompositor {
         overlay: &CameraOverlay,
         camera: Option<&CameraFrame>,
     ) -> Result<(u64, Arc<Vec<u8>>, bool)> {
-        let dispatched = self.dispatch_horizontal_if_needed(out_w, out_h, overlay, camera)?;
+        let pinned = self
+            .source_ingestor
+            .pin_latest()
+            .ok_or_else(|| anyhow!("sem textura de origem carregada na GPU"))?;
+        let slot_idx = pinned.slot_idx;
+        let dispatch_res =
+            self.dispatch_horizontal_if_needed(&pinned, out_w, out_h, overlay, camera);
+        self.source_ingestor.unpin(Some(slot_idx));
+        let (outcome, _) = dispatch_res?;
+        let dispatched = outcome == DispatchOutcome::Dispatched;
         let target = self
             .h_target
             .as_mut()
             .ok_or_else(|| anyhow!("alvo horizontal GPU ausente"))?;
         if !dispatched
             && target.pending_slots.is_empty()
-            && let Some((gen_id, arc)) = &target.last_frame
+            && let Some(frame) = &target.last_frame
         {
-            return Ok((*gen_id, arc.clone(), false));
+            return Ok((frame.gen_id, frame.data.clone(), false));
         }
         let (gen_id, arc) = target.readback_nv12_sync(&self.context)?;
         Ok((gen_id, arc, dispatched))
@@ -1966,14 +2894,13 @@ impl D3D11GpuCompositor {
     /// livre no anel de staging.
     fn dispatch_vertical_if_needed(
         &mut self,
+        pinned: &PinnedSourceFrame,
         out_w: u32,
         out_h: u32,
         spec: GpuVerticalSpec<'_>,
-    ) -> Result<bool> {
+    ) -> Result<(DispatchOutcome, Option<Duration>)> {
         self.ensure_v_target(out_w, out_h)?;
-        let (src_w, src_h) = self
-            .source_size()
-            .ok_or_else(|| anyhow!("sem textura de origem carregada na GPU"))?;
+        let (src_w, src_h) = (pinned.width, pinned.height);
 
         let is_split_style = matches!(
             spec.settings.pip_style,
@@ -2101,9 +3028,12 @@ impl D3D11GpuCompositor {
         });
 
         let key = VerticalRenderKey {
-            src_gen: self.src_gen,
+            src_gen: pinned.src_gen,
             src_w,
             src_h,
+            out_w,
+            out_h,
+            filter_mode: self.filter_mode,
             crop_x_bits: spec.crop.x.to_bits(),
             crop_y_bits: spec.crop.y.to_bits(),
             crop_w_bits: spec.crop.width.to_bits(),
@@ -2122,14 +3052,18 @@ impl D3D11GpuCompositor {
             pip_radius_bits: pip_radius.to_bits(),
         };
 
+        if self.v_last_key == Some(key) {
+            return Ok((DispatchOutcome::Unchanged, None));
+        }
         let has_free_slot = self
             .v_target
             .as_ref()
             .is_some_and(|t| !t.free_slots.is_empty());
-        if self.v_last_key == Some(key) || !has_free_slot {
-            return Ok(false);
+        if !has_free_slot {
+            return Ok((DispatchOutcome::Overflowed, None));
         }
 
+        let compose_t0 = Instant::now();
         if panel_kind == 1 || pip_rect.is_some() {
             self.ensure_camera_texture(spec.camera)?;
         }
@@ -2137,15 +3071,40 @@ impl D3D11GpuCompositor {
             self.ensure_image_texture(spec.split_image)?;
         }
 
+        let dst_screen_h = if split_mode { screen_h } else { out_h };
+        let plan = resolve_downscale_plan(
+            self.filter_mode,
+            src_w,
+            src_h,
+            spec.crop.width,
+            spec.crop.height,
+            out_w,
+            dst_screen_h,
+        );
+        let (eff_src_w, eff_src_h, eff_crop, src_srv) = if plan.use_two_pass {
+            let (half_w, half_h, srv) = self.ensure_downscale_2x_srv(pinned)?;
+            let scale_x = half_w as f32 / src_w.max(1) as f32;
+            let scale_y = half_h as f32 / src_h.max(1) as f32;
+            let scaled_crop = CropRectF {
+                x: spec.crop.x * scale_x,
+                y: spec.crop.y * scale_y,
+                width: spec.crop.width * scale_x,
+                height: spec.crop.height * scale_y,
+            };
+            (half_w, half_h, scaled_crop, srv)
+        } else {
+            (src_w, src_h, spec.crop, pinned.srv.clone())
+        };
+
         let params = VerticalParams {
             out_w,
             out_h,
-            src_w,
-            src_h,
-            crop_x: spec.crop.x,
-            crop_y: spec.crop.y,
-            crop_w: spec.crop.width,
-            crop_h: spec.crop.height,
+            src_w: eff_src_w,
+            src_h: eff_src_h,
+            crop_x: eff_crop.x,
+            crop_y: eff_crop.y,
+            crop_w: eff_crop.width,
+            crop_h: eff_crop.height,
             split_mode: u32::from(split_mode),
             screen_y,
             screen_h,
@@ -2178,15 +3137,13 @@ impl D3D11GpuCompositor {
             div_r: f32::from(SPLIT_DIVIDER_BGRA[2]) / 255.0,
             div_g: f32::from(SPLIT_DIVIDER_BGRA[1]) / 255.0,
             div_b: f32::from(SPLIT_DIVIDER_BGRA[0]) / 255.0,
-            _pad3: [0; 4],
+            filter_taps_x: plan.taps_x,
+            filter_taps_y: plan.taps_y,
+            _pad5: 0,
+            _pad6: 0,
         };
         update_constant_buffer(&self.context, &self.cb_vertical, &params);
 
-        let src_srv = self
-            .src_tex
-            .as_ref()
-            .map(|t| t.srv.clone())
-            .ok_or_else(|| anyhow!("SRV de origem ausente"))?;
         let cam_srv = if panel_kind == 1 || pip_rect.is_some() {
             self.cam_tex
                 .as_ref()
@@ -2228,7 +3185,7 @@ impl D3D11GpuCompositor {
         }
         unbind_cs_views(&self.context);
         self.v_last_key = Some(key);
-        Ok(true)
+        Ok((DispatchOutcome::Dispatched, Some(compose_t0.elapsed())))
     }
 
     /// Renderiza o quadro vertical (9:16) em `NV12` diretamente na GPU (modo síncrono).
@@ -2240,16 +3197,24 @@ impl D3D11GpuCompositor {
         out_h: u32,
         spec: GpuVerticalSpec<'_>,
     ) -> Result<(u64, Arc<Vec<u8>>, bool)> {
-        let dispatched = self.dispatch_vertical_if_needed(out_w, out_h, spec)?;
+        let pinned = self
+            .source_ingestor
+            .pin_latest()
+            .ok_or_else(|| anyhow!("sem textura de origem carregada na GPU"))?;
+        let slot_idx = pinned.slot_idx;
+        let dispatch_res = self.dispatch_vertical_if_needed(&pinned, out_w, out_h, spec);
+        self.source_ingestor.unpin(Some(slot_idx));
+        let (outcome, _) = dispatch_res?;
+        let dispatched = outcome == DispatchOutcome::Dispatched;
         let target = self
             .v_target
             .as_mut()
             .ok_or_else(|| anyhow!("alvo vertical GPU ausente"))?;
         if !dispatched
             && target.pending_slots.is_empty()
-            && let Some((gen_id, arc)) = &target.last_frame
+            && let Some(frame) = &target.last_frame
         {
-            return Ok((*gen_id, arc.clone(), false));
+            return Ok((frame.gen_id, frame.data.clone(), false));
         }
         let (gen_id, arc) = target.readback_nv12_sync(&self.context)?;
         Ok((gen_id, arc, dispatched))
@@ -2365,103 +3330,131 @@ impl D3D11GpuCompositor {
     /// Fase 1 (sob lock curto): destaca slots de staging pendentes de ticks
     /// anteriores, despacha os shaders H/V/Preview em lote para slots livres do
     /// anel e chama `Flush()` uma única vez antes da liberação do lock.
+    ///
+    /// Nunca bloqueia no cold start: o primeiro quadro apenas enfileira a cópia
+    /// assíncrona em `pending_slots` e é coletado via `DO_NOT_WAIT` em um tick
+    /// subsequente.
     pub(crate) fn begin_async_tick(&mut self, spec: GpuAsyncTickSpec<'_>) -> GpuAsyncSubmission {
         let mut gpu_enqueued = false;
+        let pinned = self.source_ingestor.pin_latest();
+        let pinned_slot_idx = pinned.as_ref().map(|p| p.slot_idx);
+
+        let mut h_overflowed = false;
+        let mut gpu_compose_h_dur = None;
+        let mut staging_copy_h_dur = None;
 
         let horizontal = spec.horizontal.and_then(|(hw, hh)| {
             if let Err(err) = self.ensure_h_target(hw, hh) {
                 log::debug!("erro ao preparar alvo horizontal GPU: {err:#}");
                 return None;
             }
-            let mut candidates = self
-                .h_target
-                .as_mut()
-                .map_or_else(Vec::new, Nv12OutputTarget::checkout_pending);
+            let (candidates, candidate_len) = self.h_target.as_mut().map_or(
+                ([None, None, None, None], 0),
+                Nv12OutputTarget::checkout_pending,
+            );
 
-            let dispatched =
-                match self.dispatch_horizontal_if_needed(hw, hh, spec.overlay, spec.camera) {
-                    Ok(d) => d,
+            let (outcome, compose_dur) = if let Some(ref p) = pinned {
+                match self.dispatch_horizontal_if_needed(p, hw, hh, spec.overlay, spec.camera) {
+                    Ok(res) => res,
                     Err(err) => {
                         log::debug!("erro no dispatch GPU horizontal: {err:#}");
-                        false
+                        (DispatchOutcome::Unchanged, None)
                     }
-                };
+                }
+            } else {
+                (DispatchOutcome::Unchanged, None)
+            };
+            gpu_compose_h_dur = compose_dur;
+            if outcome == DispatchOutcome::Overflowed {
+                h_overflowed = true;
+            }
 
             let target = self.h_target.as_mut()?;
-            let mut must_wait = false;
-            if dispatched
-                && let Some((slot_idx, gen_id, slot)) = target.enqueue_copy_to_slot(&self.context)
+            if outcome == DispatchOutcome::Dispatched
+                && let Some(ref p) = pinned
+                && let Some((meta, copy_dur)) =
+                    target.enqueue_copy_to_slot(&self.context, p.captured_at)
             {
                 gpu_enqueued = true;
-                if target.last_frame.is_none() && candidates.is_empty() {
-                    candidates.push(PendingNv12Slot {
-                        slot_idx,
-                        gen_id,
-                        slot,
-                    });
-                    must_wait = true;
-                } else {
-                    target.pending_slots.push_back((slot_idx, gen_id));
-                }
+                staging_copy_h_dur = Some(copy_dur);
+                target.pending_slots.push_back(meta);
             }
-            let buf = (!candidates.is_empty()).then(|| target.take_nv12_buf());
+            let (buf, allocs) = if candidate_len > 0 {
+                let (b, a) = target.take_nv12_buf();
+                (Some(b), a)
+            } else {
+                (None, 0)
+            };
             Some(CheckedOutNv12 {
                 width: hw,
                 height: hh,
-                must_wait,
                 candidates,
+                candidate_len,
                 buf,
+                allocs,
                 fallback: target.last_frame.clone(),
             })
         });
+
+        let mut v_overflowed = false;
+        let mut gpu_compose_v_dur = None;
+        let mut staging_copy_v_dur = None;
 
         let vertical = spec.vertical.and_then(|(vw, vh, vspec)| {
             if let Err(err) = self.ensure_v_target(vw, vh) {
                 log::debug!("erro ao preparar alvo vertical GPU: {err:#}");
                 return None;
             }
-            let mut candidates = self
-                .v_target
-                .as_mut()
-                .map_or_else(Vec::new, Nv12OutputTarget::checkout_pending);
+            let (candidates, candidate_len) = self.v_target.as_mut().map_or(
+                ([None, None, None, None], 0),
+                Nv12OutputTarget::checkout_pending,
+            );
 
-            let dispatched = match self.dispatch_vertical_if_needed(vw, vh, vspec) {
-                Ok(d) => d,
-                Err(err) => {
-                    log::debug!("erro no dispatch GPU vertical: {err:#}");
-                    false
+            let (outcome, compose_dur) = if let Some(ref p) = pinned {
+                match self.dispatch_vertical_if_needed(p, vw, vh, vspec) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        log::debug!("erro no dispatch GPU vertical: {err:#}");
+                        (DispatchOutcome::Unchanged, None)
+                    }
                 }
+            } else {
+                (DispatchOutcome::Unchanged, None)
             };
+            gpu_compose_v_dur = compose_dur;
+            if outcome == DispatchOutcome::Overflowed {
+                v_overflowed = true;
+            }
 
             let target = self.v_target.as_mut()?;
-            let mut must_wait = false;
-            if dispatched
-                && let Some((slot_idx, gen_id, slot)) = target.enqueue_copy_to_slot(&self.context)
+            if outcome == DispatchOutcome::Dispatched
+                && let Some(ref p) = pinned
+                && let Some((meta, copy_dur)) =
+                    target.enqueue_copy_to_slot(&self.context, p.captured_at)
             {
                 gpu_enqueued = true;
-                if target.last_frame.is_none() && candidates.is_empty() {
-                    candidates.push(PendingNv12Slot {
-                        slot_idx,
-                        gen_id,
-                        slot,
-                    });
-                    must_wait = true;
-                } else {
-                    target.pending_slots.push_back((slot_idx, gen_id));
-                }
+                staging_copy_v_dur = Some(copy_dur);
+                target.pending_slots.push_back(meta);
             }
-            let buf = (!candidates.is_empty()).then(|| target.take_nv12_buf());
+            let (buf, allocs) = if candidate_len > 0 {
+                let (b, a) = target.take_nv12_buf();
+                (Some(b), a)
+            } else {
+                (None, 0)
+            };
             Some(CheckedOutNv12 {
                 width: vw,
                 height: vh,
-                must_wait,
                 candidates,
+                candidate_len,
                 buf,
+                allocs,
                 fallback: target.last_frame.clone(),
             })
         });
 
-        let mut preview_dispatched = false;
+        self.source_ingestor.unpin(pinned_slot_idx);
+
         if let Some((_, pw, ph)) = spec.dispatch_preview
             && pw > 0
             && ph > 0
@@ -2478,13 +3471,14 @@ impl D3D11GpuCompositor {
             }
         }
 
-        let preview_candidates = if spec.harvest_preview || spec.dispatch_preview.is_some() {
-            self.preview_target
-                .as_mut()
-                .map_or_else(Vec::new, PreviewTarget::checkout_pending)
-        } else {
-            Vec::new()
-        };
+        let (preview_candidates, preview_candidate_len) =
+            if spec.harvest_preview || spec.dispatch_preview.is_some() {
+                self.preview_target
+                    .as_mut()
+                    .map_or(([None, None], 0), PreviewTarget::checkout_pending)
+            } else {
+                ([None, None], 0)
+            };
 
         if let Some((branch, pw, ph)) = spec.dispatch_preview
             && pw > 0
@@ -2505,7 +3499,6 @@ impl D3D11GpuCompositor {
                             self.context.CopyResource(staging, &ptarget.rgba_tex);
                         }
                         ptarget.pending_slots.push_back(slot_idx);
-                        preview_dispatched = true;
                         gpu_enqueued = true;
                     }
                 }
@@ -2513,13 +3506,14 @@ impl D3D11GpuCompositor {
             }
         }
 
-        let preview = if !preview_candidates.is_empty()
+        let preview = if preview_candidate_len > 0
             && let Some(ptarget) = self.preview_target.as_mut()
         {
             Some(CheckedOutPreview {
                 width: ptarget.width,
                 height: ptarget.height,
                 candidates: preview_candidates,
+                candidate_len: preview_candidate_len,
                 buf: ptarget.async_buf.take(),
             })
         } else {
@@ -2539,15 +3533,34 @@ impl D3D11GpuCompositor {
             horizontal,
             vertical,
             preview,
-            preview_dispatched,
+            h_overflowed,
+            v_overflowed,
+            gpu_compose_h_dur,
+            gpu_compose_v_dur,
+            staging_copy_h_dur,
+            staging_copy_v_dur,
         }
     }
 
     /// Fase 3 (sob lock curto): devolve os slots lidos ao anel de staging e
     /// atualiza `last_frame`.
     pub(crate) fn commit_async_tick(&mut self, harvest: GpuAsyncHarvest) -> GpuAsyncTickOutput {
-        let horizontal = harvest.horizontal.and_then(|h| {
-            let frame = h.frame.clone();
+        let mut h_still_drawing = false;
+        let mut h_superseded = 0u64;
+        let mut do_not_wait_unsupported = false;
+        let mut buffer_allocs = 0u64;
+        let mut readback_wait_h_dur = None;
+        let mut h_fresh_frame = None;
+        let mut h_frame = None;
+
+        if let Some(h) = harvest.horizontal {
+            h_still_drawing = h.had_still_drawing;
+            h_superseded = h.superseded;
+            do_not_wait_unsupported |= h.do_not_wait_unsupported;
+            buffer_allocs += h.buffer_allocs;
+            readback_wait_h_dur = h.readback_wait_dur;
+            h_fresh_frame = h.fresh_frame.clone();
+            h_frame = h.frame.clone();
             if let Some(target) = self.h_target.as_mut() {
                 target.commit_harvest(h);
                 debug_assert_eq!(
@@ -2555,10 +3568,22 @@ impl D3D11GpuCompositor {
                     STAGING_RING_LEN
                 );
             }
-            frame
-        });
-        let vertical = harvest.vertical.and_then(|v| {
-            let frame = v.frame.clone();
+        }
+
+        let mut v_still_drawing = false;
+        let mut v_superseded = 0u64;
+        let mut readback_wait_v_dur = None;
+        let mut v_fresh_frame = None;
+        let mut v_frame = None;
+
+        if let Some(v) = harvest.vertical {
+            v_still_drawing = v.had_still_drawing;
+            v_superseded = v.superseded;
+            do_not_wait_unsupported |= v.do_not_wait_unsupported;
+            buffer_allocs += v.buffer_allocs;
+            readback_wait_v_dur = v.readback_wait_dur;
+            v_fresh_frame = v.fresh_frame.clone();
+            v_frame = v.frame.clone();
             if let Some(target) = self.v_target.as_mut() {
                 target.commit_harvest(v);
                 debug_assert_eq!(
@@ -2566,8 +3591,8 @@ impl D3D11GpuCompositor {
                     STAGING_RING_LEN
                 );
             }
-            frame
-        });
+        }
+
         let preview = harvest.preview.and_then(|mut p| {
             let rgba = p.rgba.take();
             if let Some(ptarget) = self.preview_target.as_mut() {
@@ -2579,10 +3604,145 @@ impl D3D11GpuCompositor {
             }
             rgba
         });
+
+        let (h_pending_count, h_occupied) = self
+            .h_target
+            .as_ref()
+            .map_or((0, 0), |t| (t.pending_slots.len(), t.occupied_slots()));
+        let (v_pending_count, v_occupied) = self
+            .v_target
+            .as_ref()
+            .map_or((0, 0), |t| (t.pending_slots.len(), t.occupied_slots()));
+
+        let horizontal = h_frame.as_ref().map(|f| (f.gen_id, f.data.clone()));
+        let vertical = v_frame.as_ref().map(|f| (f.gen_id, f.data.clone()));
+
         GpuAsyncTickOutput {
             horizontal,
             vertical,
             preview,
+            h_frame,
+            h_fresh_frame,
+            v_frame,
+            v_fresh_frame,
+            h_still_drawing,
+            v_still_drawing,
+            h_pending_count,
+            v_pending_count,
+            h_occupied,
+            v_occupied,
+            h_overflowed: harvest.h_overflowed,
+            v_overflowed: harvest.v_overflowed,
+            h_superseded,
+            v_superseded,
+            do_not_wait_unsupported,
+            buffer_allocs,
+            gpu_compose_h_dur: harvest.gpu_compose_h_dur,
+            gpu_compose_v_dur: harvest.gpu_compose_v_dur,
+            staging_copy_h_dur: harvest.staging_copy_h_dur,
+            staging_copy_v_dur: harvest.staging_copy_v_dur,
+            readback_wait_h_dur,
+            readback_wait_v_dur,
+        }
+    }
+
+    /// Drena slots de staging ainda pendentes no encerramento da sessão até
+    /// `timeout`, preservando `captured_at` e `sequence` originais (N1).
+    #[allow(dead_code)] // Consumido por windows.rs no M5.
+    pub(crate) fn drain_pending(&mut self, timeout: Duration) -> GpuDrainResult {
+        let deadline = Instant::now() + timeout;
+        let mut h_frames = Vec::new();
+        let mut v_frames = Vec::new();
+
+        // SAFETY: garante que todas as cópias já enfileiradas foram submetidas.
+        unsafe {
+            self.context.Flush();
+        }
+
+        loop {
+            if let Some(target) = self.h_target.as_mut() {
+                drain_target_once(target, &self.context, &mut h_frames);
+            }
+            if let Some(target) = self.v_target.as_mut() {
+                drain_target_once(target, &self.context, &mut v_frames);
+            }
+
+            let h_rem = self.h_target.as_ref().map_or(0, |t| t.pending_slots.len());
+            let v_rem = self.v_target.as_ref().map_or(0, |t| t.pending_slots.len());
+            if (h_rem == 0 && v_rem == 0) || Instant::now() >= deadline {
+                return GpuDrainResult {
+                    h_frames,
+                    v_frames,
+                    undrained_h: h_rem,
+                    undrained_v: v_rem,
+                };
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[allow(dead_code)] // Consumido por drain_pending (windows.rs no M5).
+fn drain_target_once(
+    target: &mut Nv12OutputTarget,
+    context: &ID3D11DeviceContext,
+    out: &mut Vec<HarvestedNv12Frame>,
+) {
+    let total = nv12_frame_bytes(target.width, target.height);
+    let y_len = target.width as usize * target.height as usize;
+    let uv_h = target.height as usize / 2;
+    let uv_row_bytes = (target.width as usize / 2) * 2;
+
+    while let Some(meta) = target.pending_slots.front().copied() {
+        let slot = &target.staging_ring[meta.slot_idx];
+        let query_ref = slot.event_query.as_ref();
+        match (
+            MappedRead::try_map_nonblocking(context, &slot.y_staging, query_ref),
+            MappedRead::try_map_nonblocking(context, &slot.uv_staging, query_ref),
+        ) {
+            (Ok(MapOutcome::Ready(mapped_y)), Ok(MapOutcome::Ready(mapped_uv))) => {
+                let (mut buf, _) = target.take_nv12_buf();
+                let ok_y = mapped_y.copy_rows_into(
+                    meta.y_stride,
+                    target.height as usize,
+                    &mut buf[..y_len],
+                );
+                drop(mapped_y);
+                let ok_uv = mapped_uv.copy_rows_into(
+                    meta.uv_stride.min(uv_row_bytes),
+                    uv_h,
+                    &mut buf[y_len..total],
+                );
+                drop(mapped_uv);
+                let _ = target.pending_slots.pop_front();
+                target.free_slots.push_back(meta.slot_idx);
+                if ok_y.is_ok() && ok_uv.is_ok() {
+                    let arc = Arc::new(buf);
+                    let frame = HarvestedNv12Frame {
+                        gen_id: meta.gen_id,
+                        sequence: meta.sequence,
+                        captured_at: meta.captured_at,
+                        submitted_at: meta.submitted_at,
+                        data: arc.clone(),
+                    };
+                    target.in_flight.push(arc);
+                    target.last_frame = Some(frame.clone());
+                    out.push(frame);
+                    target.reclaim_in_flight();
+                } else {
+                    target.free_vecs.push(buf);
+                }
+            }
+            (Ok(MapOutcome::StillDrawing), _) | (_, Ok(MapOutcome::StillDrawing)) => {
+                break;
+            }
+            (Ok(MapOutcome::Unsupported), _)
+            | (_, Ok(MapOutcome::Unsupported))
+            | (Err(_), _)
+            | (_, Err(_)) => {
+                let _ = target.pending_slots.pop_front();
+                target.free_slots.push_back(meta.slot_idx);
+            }
         }
     }
 }
@@ -2830,29 +3990,44 @@ mod tests {
             comp.commit_async_tick(harvest)
         };
 
-        // Tick 0 (cold start): azul puro BGRA [255, 0, 0, 255] → BT.709 Y=32, U=240, V=118.
+        // Tick 0 (cold start não-bloqueante): apenas enfileira azul [255, 0, 0, 255] e retorna `None`.
         let blue = [255u8, 0, 0, 255].repeat((w * h) as usize);
         comp.upload_src_bgra(w, h, &blue).expect("upload blue");
         let out0 = run_tick(&mut comp, true);
-        let (_, h0) = out0.horizontal.expect("tick 0 horizontal");
-        let (_, v0) = out0.vertical.expect("tick 0 vertical");
         assert!(
-            h0[0].abs_diff(32) <= 2,
-            "Y azul esperado ~32, obtido {}",
-            h0[0]
+            out0.horizontal.is_none() && out0.h_fresh_frame.is_none(),
+            "cold start assíncrono não deve bloquear para retornar quadro no tick 0"
         );
         assert!(
-            v0[0].abs_diff(32) <= 2,
-            "Y vertical azul esperado ~32, obtido {}",
-            v0[0]
+            out0.vertical.is_none() && out0.v_fresh_frame.is_none(),
+            "cold start vertical não deve bloquear no tick 0"
         );
+        assert_eq!(out0.h_occupied, 1);
+        assert_eq!(out0.v_occupied, 1);
 
-        // Tick 1: vermelho puro BGRA [0, 0, 255, 255] → enfileira no anel sem bloquear.
+        // Aguarda conclusão do tick 0 e colhe o quadro azul no tick subsequente.
+        std::thread::sleep(std::time::Duration::from_millis(15));
         let red = [0u8, 0, 255, 255].repeat((w * h) as usize);
         comp.upload_src_bgra(w, h, &red).expect("upload red");
-        let _out1 = run_tick(&mut comp, false);
+        let out1 = run_tick(&mut comp, false);
+        let (_, h1) = out1
+            .horizontal
+            .expect("tick 1 deve colher quadro azul enfileirado no tick 0");
+        let (_, v1) = out1
+            .vertical
+            .expect("tick 1 vertical deve colher quadro azul");
+        assert!(
+            h1[0].abs_diff(32) <= 2,
+            "Y azul esperado ~32, obtido {}",
+            h1[0]
+        );
+        assert!(
+            v1[0].abs_diff(32) <= 2,
+            "Y vertical azul esperado ~32, obtido {}",
+            v1[0]
+        );
 
-        // Tick 2: verde puro BGRA [0, 255, 0, 255] → coleta vermelho (ou verde) e enfileira verde.
+        // Tick 2: verde puro BGRA [0, 255, 0, 255] → enfileira verde no anel.
         let green = [0u8, 255, 0, 255].repeat((w * h) as usize);
         comp.upload_src_bgra(w, h, &green).expect("upload green");
         let _out2 = run_tick(&mut comp, true);
@@ -2891,5 +4066,367 @@ mod tests {
         let h_target = comp.h_target.as_ref().expect("h_target");
         assert_eq!(h_target.free_slots.len(), STAGING_RING_LEN);
         assert!(h_target.pending_slots.is_empty());
+    }
+
+    fn create_bgra_texture(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        bgra: [u8; 4],
+    ) -> ID3D11Texture2D {
+        let data = bgra.repeat((width * height) as usize);
+        GpuTexture2dSrv::new(
+            device,
+            width,
+            height,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            Some(&data),
+        )
+        .expect("create_bgra_texture")
+        .tex
+    }
+
+    #[test]
+    fn d3d11_source_ingestor_three_slots_pinning_prevents_overwrite() {
+        let (device, context) = create_test_device();
+        let ingestor = GpuSourceIngestor::new(1);
+        let (w, h) = (16u32, 16u32);
+
+        let tex_blue = create_bgra_texture(&device, w, h, [255, 0, 0, 255]);
+        let tex_red = create_bgra_texture(&device, w, h, [0, 0, 255, 255]);
+        let tex_green = create_bgra_texture(&device, w, h, [0, 255, 0, 255]);
+        let tex_white = create_bgra_texture(&device, w, h, [255, 255, 255, 255]);
+
+        assert!(
+            ingestor
+                .ingest_wgc_texture(&device, &context, &tex_blue, w, h, Instant::now(), 1)
+                .expect("ingest blue")
+        );
+        let pinned = ingestor.pin_latest().expect("pin blue");
+        let pinned_idx = pinned.slot_idx;
+
+        // Ingestões rápidas enquanto o pacer segura `pinned_idx` não podem sobrescrevê-lo.
+        for tex in [&tex_red, &tex_green, &tex_white, &tex_red] {
+            assert!(
+                ingestor
+                    .ingest_wgc_texture(&device, &context, tex, w, h, Instant::now(), 1)
+                    .expect("fast ingest")
+            );
+            let (latest_idx, cur_pinned, _free_idx) = ingestor.debug_indices();
+            assert_eq!(cur_pinned, Some(pinned_idx));
+            assert_ne!(
+                latest_idx,
+                Some(pinned_idx),
+                "ingest nunca deve sobrescrever o slot pinado pelo pacer"
+            );
+        }
+
+        // Snapshot deve refletir a fonte mais recente (vermelho), enquanto `unpin` libera o slot.
+        let (_, _, snap) = ingestor
+            .snapshot_src_bgra(&device, &context)
+            .expect("snapshot");
+        assert_eq!(&snap[..4], &[0, 0, 255, 255]);
+        ingestor.unpin(Some(pinned_idx));
+        let (_, cur_pinned, _) = ingestor.debug_indices();
+        assert_eq!(cur_pinned, None);
+
+        // Reset com nova `session_gen` deve rejeitar callbacks da geração antiga.
+        ingestor.reset(2);
+        assert!(!ingestor.has_source());
+        assert!(
+            !ingestor
+                .ingest_wgc_texture(&device, &context, &tex_blue, w, h, Instant::now(), 1)
+                .expect("stale session_gen")
+        );
+        assert!(!ingestor.has_source());
+    }
+
+    #[test]
+    fn d3d11_nv12_pool_reuses_free_vecs_zero_alloc() {
+        let (device, context) = create_test_device();
+        let mut target = Nv12OutputTarget::new(&device, 64, 36).expect("nv12 target");
+        assert_eq!(target.free_vecs.len(), NV12_POOL_LEN);
+        assert!(target.in_flight.is_empty());
+
+        let (meta, _) = target
+            .enqueue_copy_to_slot(&context, Instant::now())
+            .expect("enqueue");
+        target.pending_slots.push_back(meta);
+
+        // Simula retorno StillDrawing sem chamar `Arc::new` e mantendo 8 buffers em `free_vecs`.
+        let (candidates, candidate_len) = target.checkout_pending();
+        let (buf, allocs) = target.take_nv12_buf();
+        assert_eq!(allocs, 0);
+        assert_eq!(target.free_vecs.len(), NV12_POOL_LEN - 1);
+        let checked = CheckedOutNv12 {
+            width: 64,
+            height: 36,
+            candidates,
+            candidate_len,
+            buf: Some(buf),
+            allocs,
+            fallback: None,
+        };
+        let mut harvested = checked.harvest(&context);
+        // Força o caminho `StillDrawing` para validar que `unused_buf` volta sem `Arc::new`.
+        if harvested.fresh_frame.is_some() {
+            let taken = harvested.fresh_frame.take().expect("fresh");
+            let reclaimed = Arc::try_unwrap(taken.data).expect("unique arc");
+            harvested.unused_buf = Some(reclaimed);
+            harvested.frame = None;
+        }
+        target.commit_harvest(harvested);
+        assert_eq!(target.free_vecs.len(), NV12_POOL_LEN);
+        assert!(target.in_flight.is_empty());
+
+        // Agora valida múltiplos quadros completos sem exceder `NV12_POOL_LEN` nem alocar fallback.
+        for _ in 0..12 {
+            let (_, arc) = target.readback_nv12_sync(&context).expect("sync readback");
+            drop(arc);
+            assert!(
+                target.free_vecs.len() + target.in_flight.len() == NV12_POOL_LEN,
+                "pool deve manter tamanho estável"
+            );
+        }
+        let (_, extra_allocs) = target.take_nv12_buf();
+        assert_eq!(extra_allocs, 0);
+    }
+
+    #[test]
+    fn d3d11_drain_pending_collects_frames_and_reports_undrained() {
+        let (device, context) = create_test_device();
+        let mut comp = D3D11GpuCompositor::new(device, context).expect("compositor");
+        let (w, h) = (32u32, 18u32);
+        let overlay = CameraOverlay {
+            enabled: false,
+            ..CameraOverlay::default()
+        };
+        let v_settings = VerticalSettings::default();
+        let v_crop = CropRectF {
+            x: 0.0,
+            y: 0.0,
+            width: w as f32,
+            height: h as f32,
+        };
+
+        let colors = [[255u8, 0, 0, 255], [0u8, 255, 0, 255], [0u8, 0, 255, 255]];
+        for c in colors {
+            let data = c.repeat((w * h) as usize);
+            comp.upload_src_bgra(w, h, &data).expect("upload");
+            let sub = comp.begin_async_tick(GpuAsyncTickSpec {
+                horizontal: Some((w, h)),
+                vertical: Some((
+                    18,
+                    32,
+                    GpuVerticalSpec {
+                        crop: v_crop,
+                        settings: &v_settings,
+                        overlay: &overlay,
+                        camera: None,
+                        split_image: None,
+                    },
+                )),
+                overlay: &overlay,
+                camera: None,
+                dispatch_preview: None,
+                harvest_preview: false,
+            });
+            let harvest = sub.harvest();
+            let _ = comp.commit_async_tick(harvest);
+        }
+
+        let drained = comp.drain_pending(Duration::from_millis(200));
+        assert_eq!(drained.undrained_h, 0);
+        assert_eq!(drained.undrained_v, 0);
+        assert!(
+            !drained.h_frames.is_empty(),
+            "drain_pending deve coletar os slots pendentes no shutdown"
+        );
+        assert!(
+            !drained.v_frames.is_empty(),
+            "drain_pending vertical deve coletar os slots pendentes"
+        );
+        for win in drained.h_frames.windows(2) {
+            assert!(win[0].sequence < win[1].sequence);
+        }
+    }
+
+    #[test]
+    fn d3d11_downscale_filter_mode_selection_and_1440p_4k_regression() {
+        // 1. Valida seleção independente de plano conforme razão.
+        let p_1080 = resolve_downscale_plan(
+            DownscaleFilterMode::Auto,
+            1920,
+            1080,
+            1920.0,
+            1080.0,
+            1920,
+            1080,
+        );
+        assert!(!p_1080.use_two_pass);
+        assert_eq!((p_1080.taps_x, p_1080.taps_y), (1, 1));
+
+        let p_1440_to_1080 = resolve_downscale_plan(
+            DownscaleFilterMode::Auto,
+            2560,
+            1440,
+            2560.0,
+            1440.0,
+            1920,
+            1080,
+        );
+        assert!(!p_1440_to_1080.use_two_pass);
+        assert_eq!((p_1440_to_1080.taps_x, p_1440_to_1080.taps_y), (1, 1));
+
+        let p_4k_to_1080 = resolve_downscale_plan(
+            DownscaleFilterMode::Auto,
+            3840,
+            2160,
+            3840.0,
+            2160.0,
+            1920,
+            1080,
+        );
+        assert!(!p_4k_to_1080.use_two_pass);
+        assert_eq!((p_4k_to_1080.taps_x, p_4k_to_1080.taps_y), (2, 2));
+
+        let p_4k_to_split = resolve_downscale_plan(
+            DownscaleFilterMode::Auto,
+            3840,
+            2160,
+            3840.0,
+            2160.0,
+            1080,
+            960,
+        );
+        assert!(p_4k_to_split.use_two_pass);
+        assert_eq!((p_4k_to_split.taps_x, p_4k_to_split.taps_y), (2, 1));
+
+        // 2. Regressão GPU 4K (3840×2160) -> 1080p horizontal + 1080×1920 split vertical:
+        // Padrão de linhas finas verticais de 1px alternando preto/branco (pior caso de aliasing).
+        let (device, context) = create_test_device();
+        let mut comp = D3D11GpuCompositor::new(device, context).expect("compositor");
+        let (src_w, src_h) = (3840u32, 2160u32);
+        let mut pattern = vec![0u8; Frame::frame_bytes(src_w, src_h)];
+        for y in 0..src_h as usize {
+            for x in 0..src_w as usize {
+                let idx = (y * src_w as usize + x) * 4;
+                // Linhas finas de 1px a cada 4 pixels: (x % 4 == 0) branco, restante preto.
+                let px = if x % 4 == 0 {
+                    [255u8, 255, 255, 255]
+                } else {
+                    [0u8, 0, 0, 255]
+                };
+                pattern[idx..idx + 4].copy_from_slice(&px);
+            }
+        }
+        comp.upload_src_bgra(src_w, src_h, &pattern)
+            .expect("upload 4K");
+
+        let overlay = CameraOverlay {
+            enabled: false,
+            ..CameraOverlay::default()
+        };
+
+        // Em 4K -> 1080×960 split (razão 3.55x), single-tap bilinear perde energia/colunas
+        // enquanto `Auto` (TwoPass) preserva média fiel da grade de linhas finas.
+        let v_settings = VerticalSettings {
+            enabled: true,
+            pip_style: VerticalPipStyle::SplitScreenTop,
+            split_source: VerticalSplitSource::Image,
+            split_camera_percent: 50,
+            ..VerticalSettings::default()
+        };
+        let static_img = StaticImage {
+            original_width: 16,
+            original_height: 16,
+            width: 16,
+            height: 16,
+            data: [128u8, 128, 128, 255].repeat(16 * 16),
+        };
+        let v_crop = CropRectF {
+            x: 0.0,
+            y: 0.0,
+            width: src_w as f32,
+            height: src_h as f32,
+        };
+
+        comp.set_downscale_filter(DownscaleFilterMode::Bilinear);
+        let (_, v_bilinear, _) = comp
+            .render_vertical_nv12(
+                1080,
+                1920,
+                GpuVerticalSpec {
+                    crop: v_crop,
+                    settings: &v_settings,
+                    overlay: &overlay,
+                    camera: None,
+                    split_image: Some((1, &static_img)),
+                },
+            )
+            .expect("vertical bilinear");
+
+        comp.set_downscale_filter(DownscaleFilterMode::Auto);
+        let (_, v_auto, _) = comp
+            .render_vertical_nv12(
+                1080,
+                1920,
+                GpuVerticalSpec {
+                    crop: v_crop,
+                    settings: &v_settings,
+                    overlay: &overlay,
+                    camera: None,
+                    split_image: Some((1, &static_img)),
+                },
+            )
+            .expect("vertical auto twopass");
+
+        // Também valida 4K -> 1080p horizontal e 1440p -> 1080p horizontal em BoxArea/Auto.
+        let (_, h_4k_auto, _) = comp
+            .render_horizontal_nv12(1920, 1080, &overlay, None)
+            .expect("4K -> 1080p auto");
+        assert_eq!(h_4k_auto.len(), nv12_frame_bytes(1920, 1080));
+
+        // Média esperada de Y para 25% branco (Y=235) + 75% preto (Y=16) = 70.75.
+        let screen_rows = 960usize;
+        let mean_y = |nv12: &[u8]| -> f64 {
+            let sum: u64 = nv12[..1080 * screen_rows]
+                .iter()
+                .map(|&b| u64::from(b))
+                .sum();
+            sum as f64 / (1080 * screen_rows) as f64
+        };
+        let mean_auto = mean_y(&v_auto);
+        let mean_bilinear = mean_y(&v_bilinear);
+        assert!(
+            (mean_auto - 70.75).abs() < 6.0,
+            "Auto (TwoPass) em 4K->1080x960 deveria preservar energia média ~70.75, obtido {mean_auto:.2} (bilinear={mean_bilinear:.2})"
+        );
+        // Valida faixa BT.709 limitada válida em toda a saída NV12.
+        assert!(
+            v_auto[..1080 * 1920]
+                .iter()
+                .all(|&y| (16..=235).contains(&y))
+        );
+        assert!(
+            h_4k_auto[..1920 * 1080]
+                .iter()
+                .all(|&y| (16..=235).contains(&y))
+        );
+
+        // Valida 1440p -> 1080p (BoxArea).
+        let (w_1440, h_1440) = (2560u32, 1440u32);
+        let solid_1440 = [0u8, 255, 0, 255].repeat((w_1440 * h_1440) as usize);
+        comp.upload_src_bgra(w_1440, h_1440, &solid_1440)
+            .expect("upload 1440p");
+        comp.set_downscale_filter(DownscaleFilterMode::BoxArea);
+        let (_, h_1440_nv12, _) = comp
+            .render_horizontal_nv12(1920, 1080, &overlay, None)
+            .expect("1440p -> 1080p box");
+        assert!(
+            h_1440_nv12[0].abs_diff(172) <= 2,
+            "Y verde BT.709 1440p->1080p esperado ~172, obtido {}",
+            h_1440_nv12[0]
+        );
     }
 }

@@ -11,13 +11,14 @@
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
 use super::{Container, EncoderSummary, FrameView, VideoCodec, VideoSpec};
+use crate::metrics::{Branch, MetricStage, SessionMetrics};
 
 /// Tempo máximo de espera pelo ffmpeg depois de fechar o stdin.
 ///
@@ -25,7 +26,8 @@ use super::{Container, EncoderSummary, FrameView, VideoCodec, VideoSpec};
 /// o arquivo no final: este prazo só cobre o flush dos últimos pacotes e o
 /// fechamento do contêiner, inclusive em gravações de vários GB.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
-const STDIN_BUFFER: usize = 8 << 20; // 8 MiB (comporta 1 frame 1080p BGRA ou ~2,7 NV12)
+const STDIN_BUFFER: usize = 8 << 20; // 8 MiB (comporta 1 frame 1080p BGRA)
+const SMALL_BYPASS_CAPACITY: usize = 64 * 1024; // 64 KiB threshold para DESKREC_NV12_PIPE=bypass64k
 /// Dimensões mínimas aceitas de forma confiável por encoders de hardware.
 const MIN_HW_WIDTH: u32 = 640;
 const MIN_HW_HEIGHT: u32 = 360;
@@ -269,18 +271,154 @@ pub fn ffmpeg_command() -> Command {
     ffmpeg_command_with_priority(false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nv12PipeStrategy {
+    Direct,
+    Bypass64k,
+    Buffered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipeStrategyKind {
+    Direct,
+    Buffered,
+    SmallBypass,
+}
+
+enum PipeStdin {
+    Direct(ChildStdin),
+    Buffered(BufWriter<ChildStdin>),
+    SmallBypass { inner: ChildStdin, buf: Vec<u8> },
+}
+
+fn parse_nv12_pipe_strategy(value: Option<&str>) -> Nv12PipeStrategy {
+    let Some(raw) = value else {
+        return Nv12PipeStrategy::Direct;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("direct") {
+        Nv12PipeStrategy::Direct
+    } else if trimmed.eq_ignore_ascii_case("bypass64k") {
+        Nv12PipeStrategy::Bypass64k
+    } else if trimmed.eq_ignore_ascii_case("buffered") {
+        Nv12PipeStrategy::Buffered
+    } else {
+        log::warn!("valor inválido para DESKREC_NV12_PIPE (`{trimmed}`), usando `direct`");
+        Nv12PipeStrategy::Direct
+    }
+}
+
+fn resolve_pipe_strategy(format: super::PixelFormat, nv12_env: Option<&str>) -> PipeStrategyKind {
+    match format {
+        super::PixelFormat::Nv12 => match parse_nv12_pipe_strategy(nv12_env) {
+            Nv12PipeStrategy::Direct => PipeStrategyKind::Direct,
+            Nv12PipeStrategy::Bypass64k => PipeStrategyKind::SmallBypass,
+            Nv12PipeStrategy::Buffered => PipeStrategyKind::Buffered,
+        },
+        super::PixelFormat::Bgra8 | super::PixelFormat::Rgba8 => PipeStrategyKind::Buffered,
+    }
+}
+
+fn write_small_bypass<W: Write>(
+    inner: &mut W,
+    buf: &mut Vec<u8>,
+    data: &[u8],
+) -> std::io::Result<()> {
+    if buf.capacity() == 0 {
+        buf.reserve_exact(SMALL_BYPASS_CAPACITY);
+    }
+    let cap = buf.capacity();
+    if data.len() > cap {
+        if !buf.is_empty() {
+            inner.write_all(buf)?;
+            buf.clear();
+        }
+        return inner.write_all(data);
+    }
+    if buf.len() + data.len() > cap {
+        inner.write_all(buf)?;
+        buf.clear();
+    }
+    buf.extend_from_slice(data);
+    Ok(())
+}
+
+fn flush_small_bypass<W: Write>(inner: &mut W, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    if !buf.is_empty() {
+        inner.write_all(buf)?;
+        buf.clear();
+    }
+    inner.flush()
+}
+
+impl PipeStdin {
+    fn from_env(format: super::PixelFormat, stdin: ChildStdin) -> Self {
+        let env_val = std::env::var("DESKREC_NV12_PIPE").ok();
+        Self::from_option(format, stdin, env_val.as_deref())
+    }
+
+    fn from_option(format: super::PixelFormat, stdin: ChildStdin, nv12_env: Option<&str>) -> Self {
+        match resolve_pipe_strategy(format, nv12_env) {
+            PipeStrategyKind::Direct => Self::Direct(stdin),
+            PipeStrategyKind::Buffered => {
+                Self::Buffered(BufWriter::with_capacity(STDIN_BUFFER, stdin))
+            }
+            PipeStrategyKind::SmallBypass => Self::SmallBypass {
+                inner: stdin,
+                buf: Vec::with_capacity(SMALL_BYPASS_CAPACITY),
+            },
+        }
+    }
+
+    fn strategy_name(&self) -> &'static str {
+        match self {
+            Self::Direct(_) => "direct",
+            Self::Buffered(_) => "buffered",
+            Self::SmallBypass { .. } => "bypass64k",
+        }
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Direct(inner) => inner.write_all(data),
+            Self::Buffered(writer) => writer.write_all(data),
+            Self::SmallBypass { inner, buf } => write_small_bypass(inner, buf, data),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Direct(inner) => inner.flush(),
+            Self::Buffered(writer) => writer.flush(),
+            Self::SmallBypass { inner, buf } => flush_small_bypass(inner, buf),
+        }
+    }
+}
+
 pub struct FfmpegWriter {
     child: Child,
-    stdin: Option<BufWriter<ChildStdin>>,
+    stdin: Option<PipeStdin>,
     stderr: Option<JoinHandle<String>>,
     spec: VideoSpec,
     output: PathBuf,
     bytes_written: u64,
     frames_written: u64,
+    metrics: Option<Arc<SessionMetrics>>,
+    branch: Branch,
+    child_reaped: bool,
 }
 
 impl FfmpegWriter {
     pub fn spawn(spec: VideoSpec, output: &Path) -> Result<Self> {
+        Self::spawn_with_metrics(spec, output, None, Branch::Single)
+    }
+
+    pub fn spawn_with_metrics(
+        spec: VideoSpec,
+        output: &Path,
+        metrics: Option<Arc<SessionMetrics>>,
+        branch: Branch,
+    ) -> Result<Self> {
         if spec.width == 0 || spec.height == 0 {
             bail!(
                 "resolução inválida para o encoder: {}x{}",
@@ -294,15 +432,6 @@ impl FfmpegWriter {
 
         let backend = resolve_encoder(spec);
         let enc_args = encoder_args(spec.codec, backend, spec.fast_preset, spec.max_threads);
-        log::info!(
-            "encoder selecionado: {} ({}x{} @ {} fps, pipe={}, threads={:?})",
-            encoder_name(spec.codec, backend),
-            spec.width,
-            spec.height,
-            spec.fps,
-            spec.format.ffmpeg_name(),
-            spec.max_threads
-        );
 
         // Keyframe a cada 2 s garante limpeza do GOP e gravação rápida em MP4
         // fragmentado (+frag_keyframe) mesmo quando a fonte entrega frames irregulares.
@@ -382,7 +511,19 @@ impl FfmpegWriter {
             )
         })?;
 
-        let stdin = child.stdin.take().context("stdin do ffmpeg indisponível")?;
+        let raw_stdin = child.stdin.take().context("stdin do ffmpeg indisponível")?;
+        let pipe_stdin = PipeStdin::from_env(spec.format, raw_stdin);
+
+        log::info!(
+            "encoder selecionado: {} ({}x{} @ {} fps, pipe={}, mode={}, threads={:?})",
+            encoder_name(spec.codec, backend),
+            spec.width,
+            spec.height,
+            spec.fps,
+            spec.format.ffmpeg_name(),
+            pipe_stdin.strategy_name(),
+            spec.max_threads
+        );
 
         // Drena o stderr para não travar o processo e poder reportar o motivo
         // real caso a codificação falhe.
@@ -396,13 +537,21 @@ impl FfmpegWriter {
 
         Ok(Self {
             child,
-            stdin: Some(BufWriter::with_capacity(STDIN_BUFFER, stdin)),
+            stdin: Some(pipe_stdin),
             stderr,
             spec,
             output: output.to_path_buf(),
             bytes_written: 0,
             frames_written: 0,
+            metrics,
+            branch,
+            child_reaped: false,
         })
+    }
+
+    pub fn set_metrics(&mut self, metrics: Option<Arc<SessionMetrics>>, branch: Branch) {
+        self.metrics = metrics;
+        self.branch = branch;
     }
 
     pub fn spec(&self) -> VideoSpec {
@@ -411,6 +560,38 @@ impl FfmpegWriter {
 
     pub fn frames_written(&self) -> u64 {
         self.frames_written
+    }
+
+    fn take_stderr(&mut self) -> String {
+        self.stderr
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default()
+    }
+
+    fn handle_write_error(&mut self, err: std::io::Error) -> anyhow::Error {
+        if err.kind() == std::io::ErrorKind::BrokenPipe {
+            drop(self.stdin.take());
+            let status = match self.child.try_wait() {
+                Ok(Some(status)) => Some(status),
+                _ => wait_timeout(&mut self.child, Duration::from_secs(2)).ok(),
+            };
+            self.child_reaped = true;
+            let stderr = self.take_stderr();
+            let detail = stderr.trim();
+            let frame_num = self.frames_written + 1;
+            return anyhow::Error::new(err).context(if detail.is_empty() {
+                format!(
+                    "pipe do ffmpeg fechado (BrokenPipe) ao escrever frame {frame_num} (status={status:?})"
+                )
+            } else {
+                format!(
+                    "pipe do ffmpeg fechado (BrokenPipe) ao escrever frame {frame_num} (status={status:?}): {detail}"
+                )
+            });
+        }
+
+        anyhow::Error::new(err).context("falha ao escrever frame no ffmpeg")
     }
 
     /// Envia um frame inteiro para o ffmpeg.
@@ -448,21 +629,32 @@ impl FfmpegWriter {
             needed
         );
 
-        let stdin = self.stdin.as_mut().context("encoder já finalizado")?;
-
-        if frame.format == super::PixelFormat::Nv12 || frame.stride == row_bytes {
-            // Caminho rápido: frame empacotado (BGRA/RGBA ou NV12), uma única escrita.
-            stdin
-                .write_all(&frame.data[..needed])
-                .context("falha ao escrever frame no ffmpeg")?;
-        } else {
-            // Backend com padding por linha (ex.: Pitch do D3D11).
-            for y in 0..frame.height as usize {
-                let start = y * frame.stride;
-                stdin
-                    .write_all(&frame.data[start..start + row_bytes])
-                    .context("falha ao escrever linha no ffmpeg")?;
+        let write_started = self.metrics.as_ref().map(|_| Instant::now());
+        let write_res = {
+            let stdin = self.stdin.as_mut().context("encoder já finalizado")?;
+            if frame.format == super::PixelFormat::Nv12 || frame.stride == row_bytes {
+                // Caminho rápido: frame empacotado (BGRA/RGBA ou NV12), uma única escrita.
+                stdin.write_all(&frame.data[..needed])
+            } else {
+                // Backend com padding por linha (ex.: Pitch do D3D11).
+                let mut res = Ok(());
+                for y in 0..frame.height as usize {
+                    let start = y * frame.stride;
+                    if let Err(err) = stdin.write_all(&frame.data[start..start + row_bytes]) {
+                        res = Err(err);
+                        break;
+                    }
+                }
+                res
             }
+        };
+
+        if let Err(err) = write_res {
+            return Err(self.handle_write_error(err));
+        }
+
+        if let (Some(metrics), Some(started)) = (&self.metrics, write_started) {
+            metrics.record_since(MetricStage::ffmpeg_write(self.branch), started);
         }
 
         self.bytes_written += needed as u64;
@@ -478,17 +670,43 @@ impl FfmpegWriter {
         drop(stdin);
 
         if let Err(err) = flush {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            return Err(err).context("falha ao enviar os últimos bytes ao ffmpeg");
+            let status = match self.child.try_wait() {
+                Ok(Some(status)) => Some(status),
+                _ => {
+                    let _ = self.child.kill();
+                    self.child.wait().ok()
+                }
+            };
+            self.child_reaped = true;
+            let stderr = self.take_stderr();
+            let detail = stderr.trim();
+            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                return Err(err).with_context(|| {
+                    if detail.is_empty() {
+                        format!(
+                            "pipe do ffmpeg fechado (BrokenPipe) ao finalizar após {} frames (status={status:?})",
+                            self.frames_written
+                        )
+                    } else {
+                        format!(
+                            "pipe do ffmpeg fechado (BrokenPipe) ao finalizar após {} frames (status={status:?}): {detail}",
+                            self.frames_written
+                        )
+                    }
+                });
+            }
+            return Err(err).with_context(|| {
+                if detail.is_empty() {
+                    "falha ao enviar os últimos bytes ao ffmpeg".to_string()
+                } else {
+                    format!("falha ao enviar os últimos bytes ao ffmpeg: {detail}")
+                }
+            });
         }
 
         let status = wait_timeout(&mut self.child, WAIT_TIMEOUT)?;
-        let stderr = self
-            .stderr
-            .take()
-            .map(|handle| handle.join().unwrap_or_default())
-            .unwrap_or_default();
+        self.child_reaped = true;
+        let stderr = self.take_stderr();
 
         if !status.success() {
             bail!(
@@ -513,7 +731,8 @@ impl FfmpegWriter {
 impl Drop for FfmpegWriter {
     fn drop(&mut self) {
         // Só mata se o encerramento limpo não aconteceu (erro, pânico, descarte).
-        if self.stdin.take().is_some() {
+        if !self.child_reaped {
+            drop(self.stdin.take());
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -691,5 +910,299 @@ mod tests {
             ..small
         };
         assert!(is_eligible_for_hardware(vga));
+    }
+
+    #[test]
+    fn pipe_stdin_strategy_selection_per_format_and_env() {
+        use super::super::PixelFormat;
+
+        // NV12 sem variável ou com "direct" (case-insensitive) usa escrita direta.
+        assert_eq!(
+            resolve_pipe_strategy(PixelFormat::Nv12, None),
+            PipeStrategyKind::Direct
+        );
+        assert_eq!(
+            resolve_pipe_strategy(PixelFormat::Nv12, Some("")),
+            PipeStrategyKind::Direct
+        );
+        assert_eq!(
+            resolve_pipe_strategy(PixelFormat::Nv12, Some("direct")),
+            PipeStrategyKind::Direct
+        );
+        assert_eq!(
+            resolve_pipe_strategy(PixelFormat::Nv12, Some("  DIRECT  ")),
+            PipeStrategyKind::Direct
+        );
+
+        // NV12 com "bypass64k" ou "buffered".
+        assert_eq!(
+            resolve_pipe_strategy(PixelFormat::Nv12, Some("bypass64k")),
+            PipeStrategyKind::SmallBypass
+        );
+        assert_eq!(
+            resolve_pipe_strategy(PixelFormat::Nv12, Some("ByPass64K")),
+            PipeStrategyKind::SmallBypass
+        );
+        assert_eq!(
+            resolve_pipe_strategy(PixelFormat::Nv12, Some("buffered")),
+            PipeStrategyKind::Buffered
+        );
+        assert_eq!(
+            resolve_pipe_strategy(PixelFormat::Nv12, Some("BUFFERED")),
+            PipeStrategyKind::Buffered
+        );
+
+        // Valor inválido volta para Direct por segurança.
+        assert_eq!(
+            resolve_pipe_strategy(PixelFormat::Nv12, Some("unknown_mode")),
+            PipeStrategyKind::Direct
+        );
+
+        // BGRA8 e RGBA8 sempre mantêm Buffered (8 MiB), mesmo com DESKREC_NV12_PIPE setado.
+        for fmt in [PixelFormat::Bgra8, PixelFormat::Rgba8] {
+            assert_eq!(resolve_pipe_strategy(fmt, None), PipeStrategyKind::Buffered);
+            assert_eq!(
+                resolve_pipe_strategy(fmt, Some("direct")),
+                PipeStrategyKind::Buffered
+            );
+            assert_eq!(
+                resolve_pipe_strategy(fmt, Some("bypass64k")),
+                PipeStrategyKind::Buffered
+            );
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingWriter {
+        writes: Vec<Vec<u8>>,
+        flushes: usize,
+    }
+
+    impl Write for RecordingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes.push(buf.to_vec());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn small_bypass_buffers_small_slices_and_bypasses_large_frames() {
+        let mut sink = RecordingWriter::default();
+        let mut buf = Vec::new();
+        assert_eq!(buf.capacity(), 0);
+
+        // Fatias menores que 64 KiB são acumuladas em `buf` sem syscall imediata.
+        let s1 = vec![0x11u8; 1024];
+        let s2 = vec![0x22u8; 2048];
+        write_small_bypass(&mut sink, &mut buf, &s1).unwrap();
+        assert!(buf.capacity() >= SMALL_BYPASS_CAPACITY);
+        assert!(sink.writes.is_empty());
+
+        write_small_bypass(&mut sink, &mut buf, &s2).unwrap();
+        assert!(sink.writes.is_empty());
+        assert_eq!(buf.len(), 3072);
+
+        // Frame > 64 KiB faz flush do acumulado e vai direto para `inner.write_all`.
+        let large_frame = vec![0x33u8; SMALL_BYPASS_CAPACITY + 4096];
+        write_small_bypass(&mut sink, &mut buf, &large_frame).unwrap();
+        assert!(buf.is_empty());
+        assert_eq!(sink.writes.len(), 2);
+        assert_eq!(sink.writes[0].len(), 3072);
+        assert_eq!(sink.writes[1], large_frame);
+        assert_eq!(buf.capacity(), SMALL_BYPASS_CAPACITY);
+
+        // Escritas pequenas que excedem a capacidade acumulada dão flush antes.
+        let s3 = vec![0x44u8; 40 * 1024];
+        let s4 = vec![0x55u8; 30 * 1024];
+        write_small_bypass(&mut sink, &mut buf, &s3).unwrap();
+        assert_eq!(sink.writes.len(), 2);
+        write_small_bypass(&mut sink, &mut buf, &s4).unwrap();
+        assert_eq!(sink.writes.len(), 3);
+        assert_eq!(sink.writes[2], s3);
+        assert_eq!(buf, s4);
+
+        // `flush` descarrega o restante e propaga para `inner.flush()`.
+        flush_small_bypass(&mut sink, &mut buf).unwrap();
+        assert!(buf.is_empty());
+        assert_eq!(sink.writes.len(), 4);
+        assert_eq!(sink.writes[3], s4);
+        assert_eq!(sink.flushes, 1);
+    }
+
+    fn has_ffmpeg() -> bool {
+        match ffmpeg_command().arg("-version").output() {
+            Ok(out) => out.status.success(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => panic!("erro inesperado ao checar ffmpeg: {err}"),
+        }
+    }
+
+    fn temp_mkv_path(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("deskrec_m2_{}_{}.mkv", std::process::id(), label))
+    }
+
+    #[test]
+    fn nv12_writer_records_metrics_switches_branch_and_finishes_cleanly() {
+        if !has_ffmpeg() {
+            return;
+        }
+
+        use super::super::PixelFormat;
+
+        let out = temp_mkv_path("metrics_clean");
+        let _ = std::fs::remove_file(&out);
+
+        let spec = VideoSpec {
+            width: 320,
+            height: 240,
+            fps: 30,
+            format: PixelFormat::Nv12,
+            codec: VideoCodec::H264,
+            container: Container::Mkv,
+            fast_preset: true,
+            max_threads: Some(1),
+        };
+        let frame_bytes = spec.frame_bytes();
+        let data = vec![128u8; frame_bytes];
+        let frame = FrameView {
+            width: spec.width,
+            height: spec.height,
+            stride: spec.row_bytes(),
+            format: spec.format,
+            data: &data,
+        };
+
+        let metrics = SessionMetrics::new(Duration::from_secs(2)).with_log_enabled(false);
+        let mut writer = FfmpegWriter::spawn_with_metrics(
+            spec,
+            &out,
+            Some(Arc::clone(&metrics)),
+            Branch::Horizontal,
+        )
+        .unwrap();
+        assert!(matches!(writer.stdin, Some(PipeStdin::Direct(_))));
+
+        writer.write_frame(&frame).unwrap();
+        writer.write_frame(&frame).unwrap();
+        writer.write_frame(&frame).unwrap();
+        assert_eq!(writer.frames_written(), 3);
+
+        writer.set_metrics(Some(Arc::clone(&metrics)), Branch::Vertical);
+        writer.write_frame(&frame).unwrap();
+        writer.write_frame(&frame).unwrap();
+        assert_eq!(writer.frames_written(), 5);
+
+        writer.set_metrics(None, Branch::Single);
+        writer.write_frame(&frame).unwrap();
+        assert_eq!(writer.frames_written(), 6);
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.stage(MetricStage::FfmpegWriteH).count, 3);
+        assert_eq!(snap.stage(MetricStage::FfmpegWriteV).count, 2);
+        assert_eq!(snap.stage(MetricStage::FfmpegWriteSingle).count, 0);
+
+        let summary = writer.finish().unwrap();
+        assert_eq!(summary.frames_written, 6);
+        assert!(summary.bytes > 0);
+
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn broken_pipe_on_write_and_finish_is_reported_without_counting_failed_frame() {
+        if !has_ffmpeg() {
+            return;
+        }
+
+        use super::super::PixelFormat;
+
+        // 1) BrokenPipe durante write_frame (PipeStdin::Direct).
+        let out_write = temp_mkv_path("broken_pipe_write");
+        let _ = std::fs::remove_file(&out_write);
+        let spec_nv12 = VideoSpec {
+            width: 320,
+            height: 240,
+            fps: 30,
+            format: PixelFormat::Nv12,
+            codec: VideoCodec::H264,
+            container: Container::Mkv,
+            fast_preset: true,
+            max_threads: Some(1),
+        };
+        let nv12_buf = vec![128u8; spec_nv12.frame_bytes()];
+        let nv12_frame = FrameView {
+            width: spec_nv12.width,
+            height: spec_nv12.height,
+            stride: spec_nv12.row_bytes(),
+            format: spec_nv12.format,
+            data: &nv12_buf,
+        };
+
+        let mut writer = FfmpegWriter::spawn(spec_nv12, &out_write).unwrap();
+        writer.write_frame(&nv12_frame).unwrap();
+        assert_eq!(writer.frames_written(), 1);
+
+        // Encerra o processo filho para forçar BrokenPipe na próxima escrita.
+        let _ = writer.child.kill();
+        let _ = writer.child.wait();
+
+        let err = writer.write_frame(&nv12_frame).unwrap_err();
+        let has_broken_pipe = err
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .any(|io_err| io_err.kind() == std::io::ErrorKind::BrokenPipe);
+        assert!(has_broken_pipe, "erro esperado com BrokenPipe: {err:#}");
+        assert_eq!(writer.frames_written(), 1);
+        drop(writer);
+        let _ = std::fs::remove_file(&out_write);
+
+        // 2) BrokenPipe durante finish() (PipeStdin::Buffered com BGRA).
+        let out_finish = temp_mkv_path("broken_pipe_finish");
+        let _ = std::fs::remove_file(&out_finish);
+        let spec_bgra = VideoSpec {
+            width: 320,
+            height: 240,
+            fps: 30,
+            format: PixelFormat::Bgra8,
+            codec: VideoCodec::H264,
+            container: Container::Mkv,
+            fast_preset: true,
+            max_threads: Some(1),
+        };
+        let bgra_buf = vec![0u8; spec_bgra.frame_bytes()];
+        let bgra_frame = FrameView {
+            width: spec_bgra.width,
+            height: spec_bgra.height,
+            stride: spec_bgra.row_bytes(),
+            format: spec_bgra.format,
+            data: &bgra_buf,
+        };
+
+        let mut buffered_writer = FfmpegWriter::spawn(spec_bgra, &out_finish).unwrap();
+        assert!(matches!(
+            buffered_writer.stdin,
+            Some(PipeStdin::Buffered(_))
+        ));
+        buffered_writer.write_frame(&bgra_frame).unwrap();
+        assert_eq!(buffered_writer.frames_written(), 1);
+
+        let _ = buffered_writer.child.kill();
+        let _ = buffered_writer.child.wait();
+
+        let finish_err = buffered_writer.finish().unwrap_err();
+        let finish_broken_pipe = finish_err
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .any(|io_err| io_err.kind() == std::io::ErrorKind::BrokenPipe);
+        assert!(
+            finish_broken_pipe,
+            "erro esperado com BrokenPipe no finish: {finish_err:#}"
+        );
+        let _ = std::fs::remove_file(&out_finish);
     }
 }

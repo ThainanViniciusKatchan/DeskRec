@@ -38,6 +38,7 @@ use deskrec::config;
 use deskrec::encoder::{self, Container, PixelFormat, VideoCodec};
 use deskrec::face_tracker::{AsyncFaceTracker, SharedMaskFaceTracker};
 use deskrec::hotkeys::{self, CaptureOutcome, HotkeyFailure, HotkeyManager, Shortcut};
+use deskrec::metrics::{Branch, SessionMetrics};
 use deskrec::overlay::{CameraSlot, CameraTap, OverlaySink};
 use deskrec::pipeline::{
     self, PipelineSink, PipelineStats, RecordingClock, RecordingConfig, RecordingHandle,
@@ -659,6 +660,14 @@ pub fn run() -> Result<()> {
                 || (!drop_frames && fps >= 60);
 
             let buffer = preview_client.buffer.clone();
+            let session_metrics = SessionMetrics::new(Duration::from_secs(2));
+            let metrics_gpu_reported = Arc::new(AtomicBool::new(false));
+            buffer.set_metrics(Some(session_metrics.clone()));
+            let active_metrics = ActiveMetrics {
+                metrics: session_metrics.clone(),
+                gpu_reported: metrics_gpu_reported.clone(),
+                preview_buffer: buffer.clone(),
+            };
             let slot = CameraSlot::new();
             let initial_overlay_cfg = overlay_config(&ui);
             let shared_overlay = Arc::new(RwLock::new(initial_overlay_cfg.clone()));
@@ -690,9 +699,16 @@ pub fn run() -> Result<()> {
                         recording.drop_frames = drop_frames;
                         recording.fast_preset = fast_preset;
 
-                        let handle = match pipeline::start(recording) {
+                        let clock = RecordingClock::new();
+                        let handle = match pipeline::start_with_clock_and_metrics(
+                            recording,
+                            clock,
+                            Some(session_metrics.clone()),
+                            Branch::Single,
+                        ) {
                             Ok(handle) => handle,
                             Err(err) => {
+                                active_metrics.finish();
                                 ui.set_status_text(
                                     format!("Falha ao iniciar o encoder: {err}").into(),
                                 );
@@ -731,7 +747,10 @@ pub fn run() -> Result<()> {
                             preview_interval: PREVIEW_TICK,
                         });
                         (
-                            RecordingSession::Single(handle),
+                            RecordingSession::Single {
+                                handle,
+                                metrics: active_metrics.clone(),
+                            },
                             clock,
                             session_stats,
                             live_sink,
@@ -753,9 +772,16 @@ pub fn run() -> Result<()> {
                         recording.drop_frames = drop_frames;
                         recording.fast_preset = fast_preset;
 
-                        let handle = match pipeline::start(recording) {
+                        let clock = RecordingClock::new();
+                        let handle = match pipeline::start_with_clock_and_metrics(
+                            recording,
+                            clock,
+                            Some(session_metrics.clone()),
+                            Branch::Single,
+                        ) {
                             Ok(handle) => handle,
                             Err(err) => {
+                                active_metrics.finish();
                                 ui.set_status_text(
                                     format!("Falha ao iniciar o encoder: {err}").into(),
                                 );
@@ -818,7 +844,10 @@ pub fn run() -> Result<()> {
                             preview_interval: PREVIEW_TICK,
                         });
                         (
-                            RecordingSession::Single(handle),
+                            RecordingSession::Single {
+                                handle,
+                                metrics: active_metrics.clone(),
+                            },
                             clock,
                             session_stats,
                             live_sink,
@@ -864,29 +893,37 @@ pub fn run() -> Result<()> {
                         v_recording.max_threads = Some(sw_threads);
                         v_recording.queue_capacity = (v_recording.queue_capacity / 2).max(3);
 
-                        let h_handle =
-                            match pipeline::start_with_clock(h_recording, shared_clock.clone()) {
-                                Ok(handle) => handle,
-                                Err(err) => {
-                                    ui.set_status_text(
-                                        format!("Falha ao iniciar o encoder horizontal: {err}")
-                                            .into(),
-                                    );
-                                    return;
-                                }
-                            };
-                        let v_handle =
-                            match pipeline::start_with_clock(v_recording, shared_clock.clone()) {
-                                Ok(handle) => handle,
-                                Err(err) => {
-                                    let _ = h_handle.abort();
-                                    ui.set_status_text(
-                                        format!("Falha ao iniciar o encoder vertical: {err}")
-                                            .into(),
-                                    );
-                                    return;
-                                }
-                            };
+                        let h_handle = match pipeline::start_with_clock_and_metrics(
+                            h_recording,
+                            shared_clock.clone(),
+                            Some(session_metrics.clone()),
+                            Branch::Horizontal,
+                        ) {
+                            Ok(handle) => handle,
+                            Err(err) => {
+                                active_metrics.finish();
+                                ui.set_status_text(
+                                    format!("Falha ao iniciar o encoder horizontal: {err}").into(),
+                                );
+                                return;
+                            }
+                        };
+                        let v_handle = match pipeline::start_with_clock_and_metrics(
+                            v_recording,
+                            shared_clock.clone(),
+                            Some(session_metrics.clone()),
+                            Branch::Vertical,
+                        ) {
+                            Ok(handle) => handle,
+                            Err(err) => {
+                                let _ = h_handle.abort();
+                                active_metrics.finish();
+                                ui.set_status_text(
+                                    format!("Falha ao iniciar o encoder vertical: {err}").into(),
+                                );
+                                return;
+                            }
+                        };
 
                         let show_preview =
                             window_visible.load(Ordering::Acquire) && !ui.window().is_minimized();
@@ -960,6 +997,7 @@ pub fn run() -> Result<()> {
                                 drop(vsink);
                                 let _ = h_handle.abort();
                                 let _ = v_handle.abort();
+                                active_metrics.finish();
                                 ui.set_status_text(
                                     format!("Falha ao iniciar o fluxo simultâneo: {err}").into(),
                                 );
@@ -1002,6 +1040,7 @@ pub fn run() -> Result<()> {
                             RecordingSession::Dual {
                                 horizontal: h_handle,
                                 vertical: v_handle,
+                                metrics: active_metrics.clone(),
                             },
                             shared_clock,
                             session_stats,
@@ -1121,6 +1160,8 @@ pub fn run() -> Result<()> {
                 orientation,
                 fps,
                 camera: shared_camera,
+                metrics: session_metrics,
+                metrics_gpu_reported,
             };
 
             *stats.borrow_mut() = Some(session_stats);
@@ -3827,21 +3868,42 @@ fn sync_layouts(
 
 /// Sessão de gravação ativa: um único pipeline (horizontal ou vertical) ou
 /// dois pipelines simultâneos compartilhando o mesmo relógio.
+#[derive(Clone)]
+struct ActiveMetrics {
+    metrics: Arc<SessionMetrics>,
+    gpu_reported: Arc<AtomicBool>,
+    preview_buffer: Arc<PreviewBuffer>,
+}
+
+impl ActiveMetrics {
+    fn finish(&self) {
+        self.preview_buffer.set_metrics(None);
+        if !self.gpu_reported.swap(true, Ordering::AcqRel) {
+            self.metrics.emit_final_report();
+        }
+    }
+}
+
 enum RecordingSession {
-    Single(RecordingHandle),
+    Single {
+        handle: RecordingHandle,
+        metrics: ActiveMetrics,
+    },
     Dual {
         horizontal: RecordingHandle,
         vertical: RecordingHandle,
+        metrics: ActiveMetrics,
     },
 }
 
 impl RecordingSession {
     fn mark_end_at(&self, at: Instant) {
         match self {
-            Self::Single(handle) => handle.mark_end_at(at),
+            Self::Single { handle, .. } => handle.mark_end_at(at),
             Self::Dual {
                 horizontal,
                 vertical,
+                ..
             } => {
                 horizontal.mark_end_at(at);
                 vertical.mark_end_at(at);
@@ -3851,13 +3913,19 @@ impl RecordingSession {
 
     fn abort(self) -> Result<()> {
         match self {
-            Self::Single(handle) => handle.abort(),
+            Self::Single { handle, metrics } => {
+                let res = handle.abort();
+                metrics.finish();
+                res
+            }
             Self::Dual {
                 horizontal,
                 vertical,
+                metrics,
             } => {
                 let h = horizontal.abort();
                 let v = vertical.abort();
+                metrics.finish();
                 h.and(v)
             }
         }
@@ -3922,57 +3990,62 @@ fn finalize_recording_files(
     let audio_result = audio_session.map(|session| session.stop_at(Some(stop_at)));
 
     match session {
-        RecordingSession::Single(handle) => match handle.finish() {
-            Ok(summary) => {
-                let output = summary.encoder.output.clone();
-                let mut note = String::new();
+        RecordingSession::Single { handle, metrics } => {
+            let res = handle.finish();
+            metrics.finish();
+            match res {
+                Ok(summary) => {
+                    let output = summary.encoder.output.clone();
+                    let mut note = String::new();
 
-                match audio_result {
-                    Some(Ok(audios)) if !audios.is_empty() => {
-                        let paths: Vec<PathBuf> =
-                            audios.iter().map(|audio| audio.output.clone()).collect();
+                    match audio_result {
+                        Some(Ok(audios)) if !audios.is_empty() => {
+                            let paths: Vec<PathBuf> =
+                                audios.iter().map(|audio| audio.output.clone()).collect();
 
-                        if separate {
-                            let names = paths
-                                .iter()
-                                .map(|path| path.display().to_string())
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            note = format!(" · áudio em {names}");
-                        } else {
-                            match audio::mux_into_video(&output, &paths, container) {
-                                Ok(_) => note = " · áudio junto ao vídeo".to_string(),
-                                Err(err) => note = format!(" · áudio mantido separado ({err})"),
+                            if separate {
+                                let names = paths
+                                    .iter()
+                                    .map(|path| path.display().to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                note = format!(" · áudio em {names}");
+                            } else {
+                                match audio::mux_into_video(&output, &paths, container) {
+                                    Ok(_) => note = " · áudio junto ao vídeo".to_string(),
+                                    Err(err) => note = format!(" · áudio mantido separado ({err})"),
+                                }
                             }
                         }
+                        Some(Ok(_)) => {}
+                        Some(Err(err)) => note = format!(" · áudio com erro: {err:#}"),
+                        None => {}
                     }
-                    Some(Ok(_)) => {}
-                    Some(Err(err)) => note = format!(" · áudio com erro: {err:#}"),
-                    None => {}
+
+                    // Tamanho final (muda quando o áudio é juntado).
+                    let bytes = std::fs::metadata(&output)
+                        .map(|meta| meta.len())
+                        .unwrap_or(summary.encoder.bytes);
+
+                    let message = format!(
+                        "Salvo em {} · {} frames · {:.1} MB · {} descartados{note}",
+                        output.display(),
+                        summary.encoder.frames_written,
+                        bytes as f64 / 1_048_576.0,
+                        summary.frames_dropped
+                    );
+                    (message, None)
                 }
-
-                // Tamanho final (muda quando o áudio é juntado).
-                let bytes = std::fs::metadata(&output)
-                    .map(|meta| meta.len())
-                    .unwrap_or(summary.encoder.bytes);
-
-                let message = format!(
-                    "Salvo em {} · {} frames · {:.1} MB · {} descartados{note}",
-                    output.display(),
-                    summary.encoder.frames_written,
-                    bytes as f64 / 1_048_576.0,
-                    summary.frames_dropped
-                );
-                (message, None)
+                Err(err) => (
+                    String::new(),
+                    Some(format!("Falha ao finalizar a gravação: {err}")),
+                ),
             }
-            Err(err) => (
-                String::new(),
-                Some(format!("Falha ao finalizar a gravação: {err}")),
-            ),
-        },
+        }
         RecordingSession::Dual {
             horizontal,
             vertical,
+            metrics,
         } => {
             // Finaliza os dois encoders FFmpeg em paralelo para reduzir a espera ao parar.
             let (h_result, v_result) = std::thread::scope(|scope| {
@@ -3985,6 +4058,7 @@ fn finalize_recording_files(
                 });
                 (h_res, v_res)
             });
+            metrics.finish();
 
             let mut saved: Vec<(&'static str, RecordingSummary)> = Vec::new();
             let mut failures: Vec<String> = Vec::new();
@@ -4552,6 +4626,8 @@ struct LiveRecording {
     /// Cadência da captura; o fps do arquivo é o do início.
     fps: u32,
     camera: SharedCamera,
+    metrics: Arc<SessionMetrics>,
+    metrics_gpu_reported: Arc<AtomicBool>,
 }
 
 impl LiveRecording {
@@ -4699,16 +4775,24 @@ fn capture_loop(
             let anchor = recording_clock.anchor(Instant::now());
             send_audio_anchor(&audio_anchor_tx, anchor);
 
-            if let Err(err) = start_screen_capture(
+            match start_screen_capture(
                 &recording.target,
                 &capturer,
                 recording.fps,
                 recording.sink.screen_handle(),
                 recording.gpu_plan.as_ref().map(GpuPlanFactory::build),
+                Some(&recording.metrics),
             ) {
-                recording.stop(&capturer);
-                let _ = events.send(CaptureEvent::StartFailed(format!("{err:#}")));
-                return;
+                Ok(used_gpu) => {
+                    recording
+                        .metrics_gpu_reported
+                        .store(used_gpu, Ordering::Release);
+                }
+                Err(err) => {
+                    recording.stop(&capturer);
+                    let _ = events.send(CaptureEvent::StartFailed(format!("{err:#}")));
+                    return;
+                }
             }
 
             if let Some(cam) = warm_camera {
@@ -4859,6 +4943,9 @@ fn switch_capture(
                 if let Err(err) = recording.camera.ensure_open(camera, recording.fps) {
                     notes.push(format!(" · fonte não trocada: {err:#}"));
                 } else {
+                    recording
+                        .metrics_gpu_reported
+                        .store(false, Ordering::Release);
                     stop_screen_capture(capturer);
                     recording.target = next;
                     recording.sink.update_tracked_target(&recording.target);
@@ -4884,8 +4971,12 @@ fn switch_capture(
                         recording.fps,
                         recording.sink.screen_handle(),
                         recording.gpu_plan.as_ref().map(GpuPlanFactory::build),
+                        Some(&recording.metrics),
                     ) {
-                        Ok(()) => {
+                        Ok(used_gpu) => {
+                            recording
+                                .metrics_gpu_reported
+                                .store(used_gpu, Ordering::Release);
                             recording.target = next;
                         }
                         Err(err) => {
@@ -4899,25 +4990,44 @@ fn switch_capture(
                     let previous = std::mem::replace(&mut recording.target, next);
                     stop_screen_capture(capturer);
                     recording.sink.update_tracked_target(&recording.target);
-                    if let Err(err) = start_screen_capture(
+                    match start_screen_capture(
                         &recording.target,
                         capturer,
                         recording.fps,
                         recording.sink.screen_handle(),
                         recording.gpu_plan.as_ref().map(GpuPlanFactory::build),
+                        Some(&recording.metrics),
                     ) {
-                        notes.push(format!(" · fonte não trocada: {err:#}"));
-                        recording.target = previous;
-                        recording.sink.update_tracked_target(&recording.target);
-                        if let Err(back) = start_screen_capture(
-                            &recording.target,
-                            capturer,
-                            recording.fps,
-                            recording.sink.screen_handle(),
-                            recording.gpu_plan.as_ref().map(GpuPlanFactory::build),
-                        ) {
-                            log::warn!("falha ao retomar a fonte anterior: {back:#}");
-                            notes.push(format!(" · fonte anterior indisponível: {back:#}"));
+                        Ok(used_gpu) => {
+                            recording
+                                .metrics_gpu_reported
+                                .store(used_gpu, Ordering::Release);
+                        }
+                        Err(err) => {
+                            notes.push(format!(" · fonte não trocada: {err:#}"));
+                            recording.target = previous;
+                            recording.sink.update_tracked_target(&recording.target);
+                            match start_screen_capture(
+                                &recording.target,
+                                capturer,
+                                recording.fps,
+                                recording.sink.screen_handle(),
+                                recording.gpu_plan.as_ref().map(GpuPlanFactory::build),
+                                Some(&recording.metrics),
+                            ) {
+                                Ok(used_gpu) => {
+                                    recording
+                                        .metrics_gpu_reported
+                                        .store(used_gpu, Ordering::Release);
+                                }
+                                Err(back) => {
+                                    recording
+                                        .metrics_gpu_reported
+                                        .store(false, Ordering::Release);
+                                    log::warn!("falha ao retomar a fonte anterior: {back:#}");
+                                    notes.push(format!(" · fonte anterior indisponível: {back:#}"));
+                                }
+                            }
                         }
                     }
                 }
@@ -5079,7 +5189,8 @@ fn start_screen_capture(
     fps: u32,
     sink: Box<dyn FrameSink>,
     gpu_plan: Option<GpuRecordingPlan>,
-) -> Result<()> {
+    metrics: Option<&Arc<SessionMetrics>>,
+) -> Result<bool> {
     let RecordingTarget::Screen { target, .. } = target else {
         bail!("alvo de tela inválido");
     };
@@ -5087,24 +5198,28 @@ fn start_screen_capture(
         .lock()
         .map_err(|_| anyhow::anyhow!("estado do capturador indisponível"))?;
     let capturer = guard.as_mut().context("backend de captura indisponível")?;
+    capturer.set_metrics(metrics.cloned());
     if let Some(plan) = gpu_plan {
         match capturer.start_gpu_direct(*target, fps, plan) {
-            Ok(true) => return Ok(()),
+            Ok(true) => return Ok(true),
             Ok(false) => {}
             Err(err) => {
                 log::warn!("falha ao iniciar caminho GPU D3D11, voltando para CPU: {err:#}");
             }
         }
     }
-    capturer.start(*target, fps, sink)
+    capturer.start(*target, fps, sink)?;
+    Ok(false)
 }
 
 fn stop_screen_capture(capturer: &Arc<Mutex<Option<Box<dyn ScreenCapturer>>>>) {
     if let Ok(mut capturer) = capturer.lock()
         && let Some(capturer) = capturer.as_mut()
-        && let Err(err) = capturer.stop()
     {
-        log::warn!("falha ao encerrar a captura: {err}");
+        if let Err(err) = capturer.stop() {
+            log::warn!("falha ao encerrar a captura: {err}");
+        }
+        capturer.set_metrics(None);
     }
 }
 

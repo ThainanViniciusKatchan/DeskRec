@@ -28,6 +28,7 @@ use crate::encoder::{
     Container, EncoderSummary, FfmpegWriter, FrameView, PixelFormat, VideoCodec, VideoSpec,
     bgra_to_nv12, nv12_frame_bytes,
 };
+use crate::metrics::{Branch, MetricStage, SessionMetrics};
 
 enum PipelineItem {
     Owned(Frame),
@@ -350,7 +351,11 @@ pub struct PipelineSink {
     drop_when_full: bool,
     /// Relógio compartilhado da sessão (a mesma âncora do `RecordingHandle`).
     clock: Arc<SessionClock>,
+    /// Último PTS entregue ao canal (em nanossegundos), garantindo monotonicidade.
+    last_pts_ns: Arc<AtomicU64>,
     stats: Arc<PipelineStats>,
+    metrics: Option<Arc<SessionMetrics>>,
+    branch: Branch,
 }
 
 impl PipelineSink {
@@ -368,11 +373,19 @@ impl PipelineSink {
             return false;
         };
 
+        if let Some(metrics) = &self.metrics {
+            metrics.inc_frames_sent(self.branch);
+        }
+
         // A linha do tempo do arquivo é a da sessão, não a de cada backend: a
         // fonte pode ser trocada no meio da gravação e cada captura reinicia o
         // próprio `pts` em zero. Fontes com pipeline próprio (ex.: webcam via
-        // DirectShow) informam `frame.latency` para alinhamento com o áudio.
-        let pts = self.clock.elapsed().saturating_sub(item.latency());
+        // DirectShow ou readback GPU assíncrono) informam `frame.latency` para
+        // alinhamento preservando monotonicidade.
+        let raw_pts = self.clock.elapsed().saturating_sub(item.latency());
+        let raw_ns = u64::try_from(raw_pts.as_nanos()).unwrap_or(u64::MAX);
+        let prev_ns = self.last_pts_ns.fetch_max(raw_ns, Ordering::AcqRel);
+        let pts = Duration::from_nanos(raw_ns.max(prev_ns));
         item.set_pts(pts);
 
         if !self.drop_when_full {
@@ -382,6 +395,9 @@ impl PipelineSink {
                 Ok(()) => true,
                 Err(err) => {
                     err.0.recycle_into(&self.recycle_tx, 0);
+                    if let Some(metrics) = &self.metrics {
+                        metrics.inc_frames_dropped(self.branch);
+                    }
                     false
                 }
             };
@@ -392,6 +408,9 @@ impl PipelineSink {
             Err(TrySendError::Full(item)) | Err(TrySendError::Disconnected(item)) => {
                 item.recycle_into(&self.recycle_tx, 0);
                 self.stats.dropped.fetch_add(1, Ordering::Relaxed);
+                if let Some(metrics) = &self.metrics {
+                    metrics.inc_frames_dropped(self.branch);
+                }
                 false
             }
         }
@@ -410,10 +429,20 @@ impl FrameSink for PipelineSink {
     fn acquire(&self) -> Vec<u8> {
         match self.recycled.try_recv() {
             Ok(mut buf) => {
+                if buf.capacity() < self.buffer_len
+                    && let Some(metrics) = &self.metrics
+                {
+                    metrics.inc_buffer_allocs();
+                }
                 buf.resize(self.buffer_len, 0);
                 buf
             }
-            Err(_) => vec![0; self.buffer_len],
+            Err(_) => {
+                if let Some(metrics) = &self.metrics {
+                    metrics.inc_buffer_allocs();
+                }
+                vec![0; self.buffer_len]
+            }
         }
     }
 
@@ -544,6 +573,17 @@ pub fn start(config: RecordingConfig) -> Result<RecordingHandle> {
 /// Inicia a sessão usando um [`RecordingClock`] compartilhado (permite manter
 /// dois pipelines simultâneos sincronizados no mesmo `t = 0` e `end_at`).
 pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Result<RecordingHandle> {
+    start_with_clock_and_metrics(config, clock, None, Branch::Single)
+}
+
+/// Inicia a sessão usando um [`RecordingClock`] compartilhado e instrumentação
+/// opcional em [`SessionMetrics`] atribuída ao ramo `branch`.
+pub fn start_with_clock_and_metrics(
+    config: RecordingConfig,
+    clock: RecordingClock,
+    metrics: Option<Arc<SessionMetrics>>,
+    branch: Branch,
+) -> Result<RecordingHandle> {
     if config.fps == 0 {
         bail!("fps inválido: 0");
     }
@@ -589,7 +629,7 @@ pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Resul
 
     let output = config.output.clone();
     let output_for_thread = output.clone();
-    let mut writer = FfmpegWriter::spawn(spec, &output)?;
+    let mut writer = FfmpegWriter::spawn_with_metrics(spec, &output, metrics.clone(), branch)?;
 
     let capacity = config.queue_capacity.max(1);
     let (frame_tx, frame_rx) = bounded::<PipelineItem>(capacity);
@@ -601,6 +641,7 @@ pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Resul
 
     let thread_stats = stats.clone();
     let thread_clock = clock.clone();
+    let thread_metrics = metrics.clone();
     let buffer_len = Frame::frame_bytes(config.width, config.height);
     let nv12_len = nv12_frame_bytes(config.width, config.height);
     let fps = config.fps;
@@ -615,6 +656,7 @@ pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Resul
             let mut last: Option<LastSource> = None;
             let mut last_gen: u64 = 0;
             let mut last_source_weak: Option<Weak<Vec<u8>>> = None;
+            let mut prev_written_pts: Option<Duration> = None;
             let mut last_nv12: Vec<u8> = if use_nv12 {
                 Vec::with_capacity(nv12_len)
             } else {
@@ -629,25 +671,22 @@ pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Resul
             let mut last_nv12_is_shared = false;
 
             while let Ok(item) = frame_rx.recv() {
+                if let Some(m) = &thread_metrics {
+                    m.maybe_emit_periodic_report();
+                }
+
                 let item_is_nv12 = use_nv12 && item.format() == PixelFormat::Nv12;
                 let expected_len = if item_is_nv12 { nv12_len } else { buffer_len };
-                if item.data().len() < expected_len {
+                if item.width() != spec.width
+                    || item.height() != spec.height
+                    || item.data().len() < expected_len
+                {
                     // Frame inválido do backend: contabilizado como descarte.
                     item.recycle_into(&thread_recycle_tx, buffer_len);
                     thread_stats.dropped.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-
-                let fill = due_frames(item.pts(), fps)
-                    .saturating_sub(written)
-                    .min(max_fill);
-
-                if fill == 0 {
-                    // Chegou para um instante que já está no arquivo: o primeiro
-                    // frame e um tick do Pacer podem cair no mesmo intervalo, e
-                    // o encoder pode estar à frente do relógio. Duplicata não
-                    // entra no vídeo.
-                    item.recycle_into(&thread_recycle_tx, buffer_len);
+                    if let Some(m) = &thread_metrics {
+                        m.inc_frames_dropped(branch);
+                    }
                     continue;
                 }
 
@@ -660,6 +699,22 @@ pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Resul
                                 .upgrade()
                                 .is_some_and(|prev| Arc::ptr_eq(&prev, &curr.data))
                     );
+
+                let item_pts = item.pts();
+                let fill = due_frames(item_pts, fps)
+                    .saturating_sub(written)
+                    .min(max_fill);
+
+                if fill == 0 {
+                    // Chegou para um instante que já está no arquivo: duplicatas são
+                    // ignoradas sem erro, mas quadros inéditos ignorados aqui entram
+                    // nas métricas como descarte.
+                    if !same_as_last && let Some(m) = &thread_metrics {
+                        m.inc_frames_dropped(branch);
+                    }
+                    item.recycle_into(&thread_recycle_tx, buffer_len);
+                    continue;
+                }
 
                 let has_last = if use_nv12 {
                     if last_nv12_is_shared {
@@ -707,6 +762,9 @@ pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Resul
                         fill - 1,
                         &mut written,
                         &thread_stats,
+                        thread_metrics.as_deref(),
+                        branch,
+                        true,
                         &output_for_thread,
                     )?;
                 }
@@ -729,8 +787,17 @@ pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Resul
                             1,
                             &mut written,
                             &thread_stats,
+                            thread_metrics.as_deref(),
+                            branch,
+                            same_as_last,
                             &output_for_thread,
                         )?;
+                        record_written_pts(
+                            &mut prev_written_pts,
+                            item_pts,
+                            thread_metrics.as_deref(),
+                            branch,
+                        );
                         last_gen = item_gen;
                         last_source_weak = Some(Arc::downgrade(&sf.data));
                         last_nv12_shared = Some(sf.data);
@@ -751,6 +818,9 @@ pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Resul
                             if !ok {
                                 item.recycle_into(&thread_recycle_tx, buffer_len);
                                 thread_stats.dropped.fetch_add(1, Ordering::Relaxed);
+                                if let Some(m) = &thread_metrics {
+                                    m.inc_frames_dropped(branch);
+                                }
                                 continue;
                             }
                             &cur_nv12[..nv12_len]
@@ -769,8 +839,17 @@ pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Resul
                             1,
                             &mut written,
                             &thread_stats,
+                            thread_metrics.as_deref(),
+                            branch,
+                            same_as_last,
                             &output_for_thread,
                         )?;
+                        record_written_pts(
+                            &mut prev_written_pts,
+                            item_pts,
+                            thread_metrics.as_deref(),
+                            branch,
+                        );
 
                         if !reuse_nv12 {
                             std::mem::swap(&mut last_nv12, &mut cur_nv12);
@@ -797,8 +876,17 @@ pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Resul
                         1,
                         &mut written,
                         &thread_stats,
+                        thread_metrics.as_deref(),
+                        branch,
+                        same_as_last,
                         &output_for_thread,
                     )?;
+                    record_written_pts(
+                        &mut prev_written_pts,
+                        item_pts,
+                        thread_metrics.as_deref(),
+                        branch,
+                    );
 
                     if same_as_last {
                         item.recycle_into(&thread_recycle_tx, buffer_len);
@@ -855,6 +943,9 @@ pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Resul
                         tail,
                         &mut written,
                         &thread_stats,
+                        thread_metrics.as_deref(),
+                        branch,
+                        true,
                         &output_for_thread,
                     )?;
                 }
@@ -872,7 +963,10 @@ pub fn start_with_clock(config: RecordingConfig, clock: RecordingClock) -> Resul
             buffer_len,
             drop_when_full: config.drop_frames,
             clock: clock.clone(),
+            last_pts_ns: Arc::new(AtomicU64::new(0)),
             stats,
+            metrics,
+            branch,
         },
         writer: Some(handle),
         output,
@@ -890,13 +984,32 @@ fn due_frames(pts: Duration, fps: u32) -> u64 {
     (pts.as_secs_f64() * fps).round().max(0.0) as u64 + 1
 }
 
+#[inline]
+fn record_written_pts(
+    prev_written_pts: &mut Option<Duration>,
+    pts: Duration,
+    metrics: Option<&SessionMetrics>,
+    branch: Branch,
+) {
+    if let Some(m) = metrics {
+        if let Some(prev) = *prev_written_pts {
+            m.record_duration(MetricStage::pts_interval(branch), pts.saturating_sub(prev));
+        }
+        *prev_written_pts = Some(pts);
+    }
+}
+
 /// Escreve o mesmo frame `copies` vezes, mantendo os contadores em dia.
+#[allow(clippy::too_many_arguments)]
 fn write_repeated(
     writer: &mut FfmpegWriter,
     view: &FrameView<'_>,
     copies: u64,
     written: &mut u64,
     stats: &PipelineStats,
+    metrics: Option<&SessionMetrics>,
+    branch: Branch,
+    repeated: bool,
     output: &Path,
 ) -> Result<()> {
     for _ in 0..copies {
@@ -906,6 +1019,12 @@ fn write_repeated(
 
         *written += 1;
         stats.written.fetch_add(1, Ordering::Relaxed);
+        if let Some(m) = metrics {
+            m.inc_frames_written(branch);
+            if repeated {
+                m.inc_frames_repeated(branch);
+            }
+        }
     }
 
     Ok(())
@@ -915,8 +1034,10 @@ fn write_repeated(
 mod tests {
     use super::{Frame, PipelineSink, PipelineStats, RecordingConfig, SessionClock, due_frames};
     use crate::encoder::PixelFormat;
+    use crate::metrics::{Branch, MetricStage, SessionMetrics};
     use crossbeam_channel::bounded;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -973,7 +1094,10 @@ mod tests {
             buffer_len: 4,
             drop_when_full: true,
             clock: SessionClock::new(Instant::now()),
+            last_pts_ns: Arc::new(AtomicU64::new(0)),
             stats: Arc::new(PipelineStats::default()),
+            metrics: None,
+            branch: Branch::Single,
         };
 
         assert!(sink.push_frame(Frame::new(1, 1, Duration::ZERO, vec![1u8; 4])));
@@ -1000,7 +1124,10 @@ mod tests {
             buffer_len: 4,
             drop_when_full: true,
             clock: SessionClock::new(Instant::now() - Duration::from_millis(500)),
+            last_pts_ns: Arc::new(AtomicU64::new(0)),
             stats: Arc::new(PipelineStats::default()),
+            metrics: None,
+            branch: Branch::Single,
         };
 
         let frame =
@@ -1030,7 +1157,10 @@ mod tests {
                 buffer_len: 4,
                 drop_when_full: true,
                 clock: clock.clone(),
+                last_pts_ns: Arc::new(AtomicU64::new(0)),
                 stats: Arc::new(PipelineStats::default()),
+                metrics: None,
+                branch: Branch::Single,
             },
             writer: None,
             output: std::path::PathBuf::from("teste.mkv"),
@@ -1063,7 +1193,10 @@ mod tests {
             buffer_len: 4,
             drop_when_full: true,
             clock: clock.clone(),
+            last_pts_ns: Arc::new(AtomicU64::new(0)),
             stats: Arc::new(PipelineStats::default()),
+            metrics: None,
+            branch: Branch::Single,
         };
 
         let anchored_at = Instant::now();
@@ -1135,6 +1268,12 @@ mod tests {
             "encoder em modo NV12 deve soltar o Arc BGRA imediatamente após converter"
         );
 
+        // Aguarda entrar no próximo slot de 30 fps (~33 ms) para que o frame NV12
+        // não seja descartado por `fill == 0` logo após o primeiro frame BGRA.
+        while handle.elapsed() < Duration::from_millis(40) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
         // Envia NV12 direto (caminho GPU Onda 3).
         let nv12_len = crate::encoder::nv12_frame_bytes(16, 16);
         let mut nv12 = vec![128u8; nv12_len];
@@ -1152,6 +1291,148 @@ mod tests {
         let summary = handle.finish().expect("finish");
         assert!(summary.encoder.frames_written >= 2);
         assert!(summary.encoder.bytes > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enqueue_enforces_monotonic_pts_when_latency_increases() {
+        let (frames_tx, frames_rx) = bounded(4);
+        let (recycle_tx, recycle_rx) = bounded(4);
+        let sink = PipelineSink {
+            frames: Some(frames_tx),
+            recycled: recycle_rx,
+            recycle_tx,
+            buffer_len: 4,
+            drop_when_full: true,
+            clock: SessionClock::new(Instant::now() - Duration::from_millis(500)),
+            last_pts_ns: Arc::new(AtomicU64::new(0)),
+            stats: Arc::new(PipelineStats::default()),
+            metrics: None,
+            branch: Branch::Single,
+        };
+
+        let first =
+            Frame::new(1, 1, Duration::ZERO, vec![1u8; 4]).with_latency(Duration::from_millis(10));
+        assert!(sink.push_frame(first));
+
+        // Segundo frame com latência bem maior não pode produzir PTS regressivo.
+        let second =
+            Frame::new(1, 1, Duration::ZERO, vec![2u8; 4]).with_latency(Duration::from_millis(250));
+        assert!(sink.push_frame(second));
+
+        let pushed1 = frames_rx.try_recv().expect("primeiro frame");
+        let pushed2 = frames_rx.try_recv().expect("segundo frame");
+        assert!(
+            pushed2.pts() >= pushed1.pts(),
+            "PTS deve ser monotônico: {:?} < {:?}",
+            pushed2.pts(),
+            pushed1.pts()
+        );
+    }
+
+    #[test]
+    fn start_with_clock_and_metrics_records_sent_repeated_dropped_written_pts_and_allocs() {
+        let dir =
+            std::env::temp_dir().join(format!("deskrec-metrics-pipeline-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out_path = dir.join("metrics_test.mkv");
+        let mut cfg = super::RecordingConfig::new(&out_path, 16, 16, 30, PixelFormat::Bgra8);
+        cfg.drop_frames = false;
+
+        let clock = super::RecordingClock::new();
+        let metrics = SessionMetrics::new(Duration::from_secs(2)).with_log_enabled(false);
+        let handle = super::start_with_clock_and_metrics(
+            cfg,
+            clock,
+            Some(metrics.clone()),
+            Branch::Horizontal,
+        )
+        .expect("pipeline com métricas");
+
+        // 1) `acquire` inicial deve contar `buffer_allocs`.
+        let buf1 = handle.acquire();
+        let gen1 = Frame::next_generation();
+        assert!(handle.push(Frame::new(16, 16, Duration::ZERO, buf1).with_generation(gen1)));
+
+        // 2) Frame inválido (payload curto) entra em `frames_sent` e `frames_dropped`.
+        assert!(handle.push(Frame::new(16, 16, Duration::ZERO, vec![0u8; 4])));
+
+        // 3) Frame seguinte após 40 ms com MESMA geração -> `same_as_last` -> `frames_repeated`.
+        while handle.elapsed() < Duration::from_millis(40) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let buf2 = handle.acquire();
+        assert!(handle.push(Frame::new(16, 16, Duration::ZERO, buf2).with_generation(gen1)));
+
+        // 4) Salto de ~100 ms -> gera `fill - 1` repetições de lacuna + escrita do novo frame.
+        std::thread::sleep(Duration::from_millis(100));
+        let buf3 = handle.acquire();
+        let gen2 = Frame::next_generation();
+        assert!(handle.push(Frame::new(16, 16, Duration::ZERO, buf3).with_generation(gen2)));
+
+        // 5) Cauda parada de ~80 ms antes do `finish()`.
+        std::thread::sleep(Duration::from_millis(80));
+        let summary = handle.finish().expect("finish");
+
+        let snap = metrics.snapshot();
+        let c = &snap.counters;
+        assert_eq!(c.frames_sent_h, 4);
+        assert_eq!(c.frames_dropped_h, 1);
+        assert!(
+            c.frames_repeated_h >= 2,
+            "esperado repetições (same_as_last + gap/tail), obtido {}",
+            c.frames_repeated_h
+        );
+        assert_eq!(c.frames_written_h, summary.encoder.frames_written);
+        assert!(c.buffer_allocs >= 1);
+        assert!(
+            snap.stage(MetricStage::PtsIntervalH).count >= 2,
+            "esperado amostras de PtsIntervalH, obtido {}",
+            snap.stage(MetricStage::PtsIntervalH).count
+        );
+        assert_eq!(
+            snap.stage(MetricStage::FfmpegWriteH).count,
+            summary.encoder.frames_written
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_duplicate_fill_zero_is_counted_in_metrics_frames_dropped() {
+        let dir =
+            std::env::temp_dir().join(format!("deskrec-fillzero-pipeline-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out_path = dir.join("fill_zero.mkv");
+        let mut cfg = super::RecordingConfig::new(&out_path, 16, 16, 30, PixelFormat::Bgra8);
+        cfg.drop_frames = false;
+
+        let clock = super::RecordingClock::new();
+        let metrics = SessionMetrics::new(Duration::from_secs(2)).with_log_enabled(false);
+        let handle = super::start_with_clock_and_metrics(
+            cfg,
+            clock.clone(),
+            Some(metrics.clone()),
+            Branch::Single,
+        )
+        .expect("pipeline");
+
+        // Ancora o relógio após o spawn do ffmpeg para garantir que ambos os quadros
+        // cheguem no primeiro intervalo (`t < 16 ms` a 30 fps -> segundo quadro com `fill == 0`).
+        clock.anchor(Instant::now());
+        let buf1 = handle.acquire();
+        let buf2 = handle.acquire();
+        let g1 = Frame::next_generation();
+        let g2 = Frame::next_generation();
+        assert!(handle.push(Frame::new(16, 16, Duration::ZERO, buf1).with_generation(g1)));
+        // Segundo frame inédito imediato cai no mesmo intervalo de 30 fps (`fill == 0`).
+        assert!(handle.push(Frame::new(16, 16, Duration::ZERO, buf2).with_generation(g2)));
+
+        let _summary = handle.finish().expect("finish");
+        let snap = metrics.snapshot();
+        assert_eq!(snap.counters.frames_sent_single, 2);
+        assert_eq!(snap.counters.frames_dropped_single, 1);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

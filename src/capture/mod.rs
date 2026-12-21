@@ -295,6 +295,9 @@ pub trait ScreenCapturer: Send {
     /// quadro prévio (útil na gravação para manter a cadência do arquivo; o
     /// preview desabilita para ocultar a imagem e exibir aviso).
     fn set_blank_when_hidden(&mut self, _enabled: bool) {}
+
+    /// Associa métricas da sessão para instrumentação (Seção 6).
+    fn set_metrics(&mut self, _metrics: Option<Arc<crate::metrics::SessionMetrics>>) {}
 }
 
 struct CachedXMap {

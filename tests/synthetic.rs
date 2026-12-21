@@ -12,14 +12,17 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use deskrec::audio::{self, AudioRole};
-use deskrec::capture::{FrameSink, SwitchSink};
+use deskrec::capture::{FrameSink, SharedFrame, SwitchSink};
 use deskrec::config;
-use deskrec::encoder::{Container, PixelFormat, VideoCodec};
+use deskrec::encoder::{Container, PixelFormat, VideoCodec, bgra_to_nv12, nv12_frame_bytes};
 use deskrec::face_tracker::FaceTrackSource;
+use deskrec::metrics::{Branch, MetricStage, SessionMetrics};
 use deskrec::overlay::{CameraSlot, CameraTap, OverlaySink};
 use deskrec::pipeline::{
     Frame, RecordingClock, RecordingConfig, RecordingHandle, start, start_with_clock,
+    start_with_clock_and_metrics,
 };
+use deskrec::preview::{PreviewBuffer, fit as preview_fit};
 use deskrec::settings::{
     CameraOverlay, VerticalPipStyle, VerticalSettings, VerticalSplitImageFit, VerticalSplitSource,
 };
@@ -1154,6 +1157,401 @@ fn dual_recording_produces_synced_horizontal_and_vertical_videos_with_audio() {
         (h_dur - v_dur).abs() < 0.25,
         "vídeos simultâneos deveriam ter duração sincronizada: H={h_dur:.2}s, V={v_dur:.2}s"
     );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn ffprobe_frame_pts_monotonic(path: &std::path::Path) -> Vec<f64> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "frame=best_effort_timestamp_time",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(path)
+        .output()
+        .expect("ffprobe pts não executou");
+    assert!(
+        output.status.success(),
+        "ffprobe pts falhou: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    let pts_list: Vec<f64> = text
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed == "N/A" {
+                None
+            } else {
+                Some(trimmed.parse::<f64>().expect("pts_time válido"))
+            }
+        })
+        .collect();
+    assert!(
+        pts_list.len() >= 2,
+        "esperado ao menos 2 frames com PTS em {}",
+        path.display()
+    );
+    for win in pts_list.windows(2) {
+        assert!(
+            win[1] + 1e-6 >= win[0],
+            "PTS não monotônico em {}: {} -> {}",
+            path.display(),
+            win[0],
+            win[1]
+        );
+    }
+    pts_list
+}
+
+fn paint_nv12(width: u32, height: u32, frame_index: u32) -> Vec<u8> {
+    let mut bgra = vec![0u8; Frame::frame_bytes(width, height)];
+    let bar_start = (frame_index * 8) % width.max(1);
+    for (index, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let x = (index % width as usize) as u32;
+        let y = (index / width as usize) as u32;
+        px[0] = (x * 255 / width.max(1)) as u8;
+        px[1] = (y * 255 / height.max(1)) as u8;
+        px[2] = if x >= bar_start { 220 } else { 28 };
+        px[3] = 255;
+    }
+    let mut nv12 = vec![0u8; nv12_frame_bytes(width, height)];
+    assert!(bgra_to_nv12(width, height, &bgra, &mut nv12));
+    nv12
+}
+
+fn run_nv12_pipe_case(strategy: &str, container: Container) {
+    let dir = temp_dir(&format!("nv12-pipe-{strategy}-{}", container.extension()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let output = dir.join(format!("nv12_{strategy}.{}", container.extension()));
+
+    let frames = FPS; // 1 segundo
+    let mut config = RecordingConfig::new(&output, WIDTH, HEIGHT, FPS, PixelFormat::Bgra8);
+    config.container = container;
+    config.codec = VideoCodec::H264;
+    config.drop_frames = false;
+    config.queue_capacity = FPS as usize;
+    assert!(config.encode_nv12);
+
+    let clock = RecordingClock::new();
+    let metrics = SessionMetrics::new(Duration::from_secs(2)).with_log_enabled(false);
+    let handle =
+        start_with_clock_and_metrics(config, clock.clone(), Some(metrics.clone()), Branch::Single)
+            .expect("pipeline NV12 não iniciou");
+    let sink = handle.sink();
+    let begin = clock.anchor(Instant::now());
+
+    for i in 0..frames {
+        let nv12 = Arc::new(paint_nv12(WIDTH, HEIGHT, i));
+        wait_until(begin, i);
+        let sf = SharedFrame::new(WIDTH, HEIGHT, Duration::ZERO, nv12)
+            .with_format(PixelFormat::Nv12)
+            .with_generation(Frame::next_generation());
+        assert!(sink.push_shared(sf), "frame NV12 {i} recusado");
+    }
+
+    clock.mark_end_at(Instant::now());
+    drop(sink);
+    let summary = handle.finish().expect("pipeline NV12 não finalizou");
+    assert!(
+        summary.encoder.frames_written.abs_diff(u64::from(frames)) <= 3,
+        "estratégia {strategy}: frames escritos divergentes ({} vs {frames})",
+        summary.encoder.frames_written
+    );
+    assert_eq!(summary.frames_dropped, 0);
+    assert!(summary.encoder.bytes > 1_000);
+
+    let snap = metrics.snapshot();
+    assert_eq!(
+        snap.counters.frames_written_single,
+        summary.encoder.frames_written
+    );
+    assert_eq!(
+        snap.stage(MetricStage::FfmpegWriteSingle).count,
+        summary.encoder.frames_written
+    );
+
+    let probe = ffprobe_video(&output);
+    for expected in [
+        "codec_name=h264",
+        "width=320",
+        "height=240",
+        "color_range=tv",
+        "color_space=bt709",
+        "color_transfer=bt709",
+        "color_primaries=bt709",
+    ] {
+        assert!(
+            probe.contains(expected),
+            "estratégia {strategy}: esperado `{expected}` em:\n{probe}"
+        );
+    }
+
+    let count: u64 = probe
+        .lines()
+        .find_map(|line| line.strip_prefix("nb_read_frames="))
+        .expect("nb_read_frames ausente")
+        .trim()
+        .parse()
+        .expect("nb_read_frames inválido");
+    assert!(
+        count.abs_diff(summary.encoder.frames_written) <= 1,
+        "estratégia {strategy}: contagem de frames divergente ({count} vs {})",
+        summary.encoder.frames_written
+    );
+
+    let _ = ffprobe_frame_pts_monotonic(&output);
+    let duration = ffprobe_duration(&output);
+    assert!(
+        (duration - 1.0).abs() < 0.25,
+        "estratégia {strategy}: duração inesperada {duration:.3}s"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn nv12_pipe_strategy_worker() {
+    if std::env::var_os("DESKREC_RUN_PIPE_WORKER").is_none() || !tools_present() {
+        return;
+    }
+    let strategy = std::env::var("DESKREC_NV12_PIPE").unwrap_or_else(|_| "direct".to_string());
+    let container = match std::env::var("DESKREC_PIPE_CONTAINER").as_deref() {
+        Ok("mp4") => Container::Mp4,
+        _ => Container::Mkv,
+    };
+    run_nv12_pipe_case(&strategy, container);
+}
+
+#[test]
+fn nv12_pipe_strategies_direct_bypass64k_and_buffered_produce_valid_outputs() {
+    if !tools_present() {
+        return;
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+
+    for (strategy, ext) in [
+        ("direct", "mkv"),
+        ("direct", "mp4"),
+        ("bypass64k", "mkv"),
+        ("buffered", "mkv"),
+    ] {
+        let out = Command::new(&exe)
+            .args(["--exact", "nv12_pipe_strategy_worker", "--nocapture"])
+            .env("DESKREC_RUN_PIPE_WORKER", "1")
+            .env("DESKREC_NV12_PIPE", strategy)
+            .env("DESKREC_PIPE_CONTAINER", ext)
+            .output()
+            .expect("executar worker de estratégia NV12");
+        assert!(
+            out.status.success(),
+            "falha em DESKREC_NV12_PIPE={strategy} ({ext}):\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn monotonic_pts_with_delayed_shared_frames_and_session_metrics() {
+    if !tools_present() {
+        return;
+    }
+
+    let dir = temp_dir("delayed-shared-pts-metrics");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let output = dir.join("delayed_nv12.mkv");
+
+    let mut config = RecordingConfig::new(&output, WIDTH, HEIGHT, FPS, PixelFormat::Bgra8);
+    config.drop_frames = false;
+    config.queue_capacity = FPS as usize;
+
+    let clock = RecordingClock::new();
+    let metrics = SessionMetrics::new(Duration::from_secs(2)).with_log_enabled(false);
+    let handle =
+        start_with_clock_and_metrics(config, clock.clone(), Some(metrics.clone()), Branch::Single)
+            .expect("pipeline com métricas não iniciou");
+    let sink = handle.sink();
+
+    let total = FPS; // 1 segundo
+    let frame_a = Arc::new(paint_nv12(WIDTH, HEIGHT, 0));
+    let frame_b = Arc::new(paint_nv12(WIDTH, HEIGHT, 5));
+    let gen_a = Frame::next_generation();
+    let gen_b = Frame::next_generation();
+
+    let begin = clock.anchor(Instant::now());
+    let delays_ms = [5u64, 18, 55, 12, 70, 8, 35, 15];
+
+    for i in 0..total {
+        wait_until(begin, i);
+        // Pula o tick 10 para exercitar preenchimento de lacuna (frames_repeated),
+        // e no tick 12 reutiliza `gen_a` para exercitar `same_as_last`.
+        if i == 10 {
+            continue;
+        }
+        let delay = Duration::from_millis(delays_ms[i as usize % delays_ms.len()]);
+        let (data, gen_id) = if i <= 12 {
+            (frame_a.clone(), gen_a)
+        } else {
+            (frame_b.clone(), gen_b)
+        };
+        let sf = SharedFrame::new(WIDTH, HEIGHT, Duration::ZERO, data)
+            .with_format(PixelFormat::Nv12)
+            .with_latency(delay)
+            .with_generation(gen_id);
+        assert!(sink.push_shared(sf), "frame {i} recusado");
+    }
+
+    // Cauda curta estática antes de encerrar.
+    std::thread::sleep(Duration::from_millis(120));
+    clock.mark_end_at(Instant::now());
+    drop(sink);
+
+    let summary = handle.finish().expect("pipeline não finalizou");
+    assert_eq!(summary.frames_dropped, 0);
+
+    let snap = metrics.snapshot();
+    let c = &snap.counters;
+    assert_eq!(c.frames_sent_single, u64::from(total - 1));
+    assert_eq!(c.frames_written_single, summary.encoder.frames_written);
+    assert!(c.frames_written_single >= 15);
+    assert!(
+        c.frames_repeated_single >= 2,
+        "esperado repetições (same_as_last + gap/tail), obtido {}",
+        c.frames_repeated_single
+    );
+    assert_eq!(c.frames_dropped_single, 0);
+    assert_eq!(
+        snap.stage(MetricStage::FfmpegWriteSingle).count,
+        summary.encoder.frames_written
+    );
+    assert!(
+        snap.stage(MetricStage::PtsIntervalSingle).count >= 10,
+        "PtsIntervalSingle insuficiente: {}",
+        snap.stage(MetricStage::PtsIntervalSingle).count
+    );
+    assert!(snap.real_fps_single > 0.0);
+
+    let probe = ffprobe_video(&output);
+    for expected in [
+        "codec_name=h264",
+        "width=320",
+        "height=240",
+        "color_range=tv",
+        "color_space=bt709",
+        "color_transfer=bt709",
+        "color_primaries=bt709",
+    ] {
+        assert!(
+            probe.contains(expected),
+            "esperado `{expected}` em:\n{probe}"
+        );
+    }
+    let _ = ffprobe_frame_pts_monotonic(&output);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn preview_buffer_update_from_nv12_is_zero_alloc_in_steady_state_during_pipeline() {
+    if !tools_present() {
+        return;
+    }
+
+    let dir = temp_dir("nv12-preview-zero-alloc");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let output = dir.join("preview_zero_alloc.mkv");
+
+    let (src_w, src_h) = (640u32, 360u32);
+    let mut config = RecordingConfig::new(&output, src_w, src_h, FPS, PixelFormat::Bgra8);
+    config.drop_frames = false;
+    config.queue_capacity = FPS as usize;
+
+    let clock = RecordingClock::new();
+    let metrics = SessionMetrics::new(Duration::from_secs(2)).with_log_enabled(false);
+    let preview = PreviewBuffer::new();
+    preview.set_metrics(Some(metrics.clone()));
+
+    let handle =
+        start_with_clock_and_metrics(config, clock.clone(), Some(metrics.clone()), Branch::Single)
+            .expect("pipeline não iniciou");
+    let sink = handle.sink();
+
+    // Pool pré-alocado de 2 buffers NV12 para simular reuso em steady-state.
+    let pool = [
+        Arc::new(paint_nv12(src_w, src_h, 0)),
+        Arc::new(paint_nv12(src_w, src_h, 1)),
+    ];
+    let gens = [Frame::next_generation(), Frame::next_generation()];
+
+    let begin = clock.anchor(Instant::now());
+
+    // Frame 0 (aquecimento): aloca `slot.rgba` e `slot.x_map` no PreviewBuffer.
+    wait_until(begin, 0);
+    assert!(preview.update_from_nv12(src_w, src_h, &pool[0]));
+    let warm_img = preview.snapshot().expect("preview inicial");
+    assert_eq!((warm_img.width, warm_img.height), preview_fit(src_w, src_h));
+    assert!(
+        sink.push_shared(
+            SharedFrame::new(src_w, src_h, Duration::ZERO, pool[0].clone())
+                .with_format(PixelFormat::Nv12)
+                .with_generation(gens[0]),
+        )
+    );
+
+    let allocs_after_warmup = metrics.snapshot().counters.buffer_allocs;
+    assert!(
+        allocs_after_warmup <= 2,
+        "aquecimento do PreviewBuffer deve alocar no máximo rgba + x_map, obtido {allocs_after_warmup}"
+    );
+
+    // Steady-state: 20 frames NV12 sem qualquer nova alocação em PreviewBuffer ou pipeline.
+    let steady_frames = 20u32;
+    for i in 1..=steady_frames {
+        wait_until(begin, i);
+        let idx = (i as usize) % pool.len();
+        assert!(preview.update_from_nv12(src_w, src_h, &pool[idx]));
+        let consumed = preview.with_latest(|_, w, h, rgba| {
+            assert_eq!((w, h), preview_fit(src_w, src_h));
+            assert_eq!(rgba.len(), w as usize * h as usize * 4);
+        });
+        assert!(consumed.is_some());
+
+        assert!(
+            sink.push_shared(
+                SharedFrame::new(src_w, src_h, Duration::ZERO, pool[idx].clone())
+                    .with_format(PixelFormat::Nv12)
+                    .with_generation(gens[idx]),
+            )
+        );
+    }
+
+    clock.mark_end_at(Instant::now());
+    drop(sink);
+    let summary = handle.finish().expect("pipeline não finalizou");
+    assert!(summary.encoder.frames_written >= 15);
+
+    let snap = metrics.snapshot();
+    assert_eq!(
+        snap.counters.buffer_allocs, allocs_after_warmup,
+        "steady-state não deve gerar novas alocações em PreviewBuffer/pipeline (antes={allocs_after_warmup}, depois={})",
+        snap.counters.buffer_allocs
+    );
+    assert_eq!(preview.sequence(), u64::from(steady_frames + 1));
+
+    let probe = ffprobe_video(&output);
+    assert!(probe.contains("width=640"), "largura:\n{probe}");
+    assert!(probe.contains("height=360"), "altura:\n{probe}");
+    assert!(probe.contains("color_space=bt709"), "bt709:\n{probe}");
 
     std::fs::remove_dir_all(&dir).ok();
 }
