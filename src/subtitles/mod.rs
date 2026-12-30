@@ -1,5 +1,6 @@
 //! Sistema de legendas automáticas baseado em `tinyasr` + `tinylid` + Silero VAD.
 
+pub mod ass;
 pub mod burn;
 pub mod catalog;
 pub mod engine;
@@ -12,7 +13,8 @@ use tinyasr::Word;
 use crate::audio::AudioSource;
 use crate::settings::{SubtitleAudioSource, SubtitleLanguageMode};
 
-pub use burn::{BurnInOptions, burn_subtitles_into_video};
+pub use ass::AssRenderOptions;
+pub use burn::{BurnInOptions, burn_cues_into_video, burn_subtitles_into_video};
 pub use catalog::LanguageEntry;
 pub use engine::{AudioMixer16k, SubtitleSession};
 pub use models::{ModelStatusInfo, ensure_models_for_settings, model_status_summary, models_dir};

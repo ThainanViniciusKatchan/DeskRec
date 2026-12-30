@@ -22,6 +22,8 @@ pub struct SrtLayout {
     pub max_lines: usize,
     pub max_cue_duration_secs: f64,
     pub pause_split_secs: f64,
+    /// Limite explícito de palavras por linha (`None` = automático por largura).
+    pub max_words_per_line: Option<usize>,
 }
 
 impl SrtLayout {
@@ -31,6 +33,7 @@ impl SrtLayout {
             max_lines: 2,
             max_cue_duration_secs: 5.0,
             pause_split_secs: 0.75,
+            max_words_per_line: None,
         }
     }
 
@@ -40,7 +43,23 @@ impl SrtLayout {
             max_lines: 2,
             max_cue_duration_secs: 4.0,
             pause_split_secs: 0.70,
+            max_words_per_line: None,
         }
+    }
+
+    /// Constrói o layout para a orientação desejada aplicando `words_per_line` (`0` = automático).
+    pub fn for_orientation(is_vertical: bool, words_per_line: u32) -> Self {
+        let mut layout = if is_vertical {
+            Self::vertical()
+        } else {
+            Self::horizontal()
+        };
+        if words_per_line > 0 {
+            let wpl = words_per_line.clamp(1, 12) as usize;
+            layout.max_words_per_line = Some(wpl);
+            layout.max_lines = if wpl == 1 { 1 } else { 2 };
+        }
+        layout
     }
 }
 
@@ -147,15 +166,89 @@ pub fn wrap_balanced(text: &str, max_chars_per_line: usize, max_lines: usize) ->
     format!("{left}\n{right}")
 }
 
+/// Quebra um texto em até `max_lines` linhas garantindo no máximo `words_per_line` palavras por linha.
+pub fn wrap_by_words(
+    text: &str,
+    words_per_line: usize,
+    max_lines: usize,
+    max_chars_per_line: usize,
+) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || words_per_line == 0 {
+        return trimmed.to_string();
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() <= words_per_line || max_lines <= 1 {
+        return words.join(" ");
+    }
+    if max_lines == 2 {
+        let min_split = words.len().saturating_sub(words_per_line).max(1);
+        let max_split = words_per_line.min(words.len() - 1);
+        if min_split <= max_split {
+            let target = words.len() / 2;
+            let mut best: Option<(usize, i64)> = None;
+            for split_at in min_split..=max_split {
+                let left_len = words[..split_at].join(" ").chars().count();
+                let right_len = words[split_at..].join(" ").chars().count();
+                let overflow_penalty =
+                    if left_len > max_chars_per_line || right_len > max_chars_per_line {
+                        1_000
+                    } else {
+                        0
+                    };
+                let clause_bonus = if words[split_at - 1]
+                    .chars()
+                    .last()
+                    .is_some_and(is_clause_break)
+                {
+                    -4
+                } else {
+                    0
+                };
+                let score =
+                    overflow_penalty + (split_at as i64 - target as i64).abs() + clause_bonus;
+                if best.is_none_or(|(_, best_score)| score < best_score) {
+                    best = Some((split_at, score));
+                }
+            }
+            if let Some((split_at, _)) = best {
+                return format!(
+                    "{}\n{}",
+                    words[..split_at].join(" "),
+                    words[split_at..].join(" ")
+                );
+            }
+        }
+    }
+
+    words
+        .chunks(words_per_line)
+        .take(max_lines)
+        .map(|chunk| chunk.join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn wrap_cue_text(text: &str, layout: SrtLayout) -> String {
+    match layout.max_words_per_line {
+        Some(wpl) => wrap_by_words(text, wpl, layout.max_lines, layout.max_chars_per_line),
+        None => wrap_balanced(text, layout.max_chars_per_line, layout.max_lines),
+    }
+}
+
 /// Agrupa palavras com timestamps do `tinyasr` em blocos `.srt` sem sobreposição.
 pub fn build_cues(words: &[Word], layout: SrtLayout) -> Vec<SubtitleCue> {
     let max_total_chars = layout.max_chars_per_line.saturating_mul(layout.max_lines);
+    let max_cue_words = layout
+        .max_words_per_line
+        .map(|wpl| wpl.saturating_mul(layout.max_lines.max(1)));
     let mut cues: Vec<SubtitleCue> = Vec::new();
 
     let mut cur_text = String::new();
     let mut cur_start = 0.0f64;
     let mut cur_end = 0.0f64;
     let mut cur_words = 0usize;
+    let mut cur_logical_words = 0usize;
     let mut last_word_ended_sentence = false;
 
     let flush = |cues: &mut Vec<SubtitleCue>,
@@ -163,6 +256,7 @@ pub fn build_cues(words: &[Word], layout: SrtLayout) -> Vec<SubtitleCue> {
                  start: f64,
                  end: f64,
                  words_count: &mut usize,
+                 logical_words: &mut usize,
                  ended_sentence: &mut bool| {
         let trimmed = text.trim();
         if !trimmed.is_empty() {
@@ -172,11 +266,12 @@ pub fn build_cues(words: &[Word], layout: SrtLayout) -> Vec<SubtitleCue> {
                 index: cues.len() + 1,
                 start_secs: safe_start,
                 end_secs: safe_end,
-                text: wrap_balanced(trimmed, layout.max_chars_per_line, layout.max_lines),
+                text: wrap_cue_text(trimmed, layout),
             });
         }
         text.clear();
         *words_count = 0;
+        *logical_words = 0;
         *ended_sentence = false;
     };
 
@@ -187,6 +282,8 @@ pub fn build_cues(words: &[Word], layout: SrtLayout) -> Vec<SubtitleCue> {
         }
         let w_start = f64::from(word.start).max(0.0);
         let w_end = f64::from(word.end).max(w_start);
+        let starts_new_logical_word =
+            cur_words == 0 || (!word.join && !is_closing_punctuation(token));
 
         if cur_words > 0 {
             let pause = w_start - cur_end;
@@ -197,16 +294,20 @@ pub fn build_cues(words: &[Word], layout: SrtLayout) -> Vec<SubtitleCue> {
             let split_pause = pause >= layout.pause_split_secs;
             let split_sentence = last_word_ended_sentence
                 && (cur_words >= 2 || cur_chars >= SENTENCE_END_CHARS_THRESHOLD);
-            let split_chars = max_total_chars > 0 && next_len > max_total_chars;
+            let split_chars =
+                max_cue_words.is_none() && max_total_chars > 0 && next_len > max_total_chars;
+            let split_words = starts_new_logical_word
+                && max_cue_words.is_some_and(|limit| cur_logical_words >= limit);
             let split_duration = duration > layout.max_cue_duration_secs;
 
-            if split_pause || split_sentence || split_chars || split_duration {
+            if split_pause || split_sentence || split_chars || split_words || split_duration {
                 flush(
                     &mut cues,
                     &mut cur_text,
                     cur_start,
                     cur_end,
                     &mut cur_words,
+                    &mut cur_logical_words,
                     &mut last_word_ended_sentence,
                 );
             }
@@ -214,6 +315,9 @@ pub fn build_cues(words: &[Word], layout: SrtLayout) -> Vec<SubtitleCue> {
 
         if cur_words == 0 {
             cur_start = w_start;
+            cur_logical_words = 1;
+        } else if starts_new_logical_word {
+            cur_logical_words += 1;
         }
         append_word(&mut cur_text, token, word.join);
         cur_end = w_end.max(cur_end.max(cur_start));
@@ -227,6 +331,7 @@ pub fn build_cues(words: &[Word], layout: SrtLayout) -> Vec<SubtitleCue> {
         cur_start,
         cur_end,
         &mut cur_words,
+        &mut cur_logical_words,
         &mut last_word_ended_sentence,
     );
 
@@ -410,5 +515,47 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn builds_single_word_cues_when_words_per_line_is_one() {
+        let words = vec![
+            word("Olá", 0.0, 0.25, false),
+            word("mundo", 0.3, 0.55, false),
+            word("!", 0.55, 0.6, true),
+            word("Teste", 0.7, 1.0, false),
+        ];
+
+        let cues = build_cues(&words, SrtLayout::for_orientation(true, 1));
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[0].text, "Olá");
+        assert_eq!(cues[1].text, "mundo!");
+        assert_eq!(cues[2].text, "Teste");
+    }
+
+    #[test]
+    fn limits_words_per_line_and_splits_cues_deterministically() {
+        let words = vec![
+            word("um", 0.0, 0.2, false),
+            word("dois", 0.2, 0.4, false),
+            word("três", 0.4, 0.6, false),
+            word("quatro", 0.6, 0.8, false),
+            word("cinco", 0.8, 1.0, false),
+            word("seis", 1.0, 1.2, false),
+            word("sete", 1.2, 1.4, false),
+        ];
+
+        let cues = build_cues(&words, SrtLayout::for_orientation(false, 3));
+        assert_eq!(cues.len(), 2);
+        for cue in &cues {
+            for line in cue.text.lines() {
+                assert!(
+                    line.split_whitespace().count() <= 3,
+                    "linha excedeu 3 palavras: {line}"
+                );
+            }
+        }
+        assert_eq!(cues[0].text, "um dois três\nquatro cinco seis");
+        assert_eq!(cues[1].text, "sete");
     }
 }

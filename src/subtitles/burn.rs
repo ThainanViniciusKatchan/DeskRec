@@ -5,16 +5,19 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use super::SubtitleError;
+use super::ass::{self, AssRenderOptions};
+use super::srt::SubtitleCue;
 use crate::audio::wait_timeout;
 use crate::encoder::ffmpeg::{
     burn_in_video_encoder_args, ffmpeg_bin, ffmpeg_command_with_priority,
 };
 use crate::encoder::{Container, VideoCodec};
+use crate::settings::{SubtitleAnimation, SubtitlePosition, SubtitleStyle};
 
 /// Prazo mínimo para concluir o burn-in (re-codificação de vídeos longos).
 const BURN_IN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// Parâmetros de codificação para aplicar legendas no vídeo final.
+/// Parâmetros de codificação e aparência para aplicar legendas no vídeo final.
 #[derive(Debug, Clone, Copy)]
 pub struct BurnInOptions {
     pub codec: VideoCodec,
@@ -23,6 +26,34 @@ pub struct BurnInOptions {
     pub height: u32,
     pub is_vertical: bool,
     pub max_threads: Option<u32>,
+    pub position: SubtitlePosition,
+    pub enter_animation: SubtitleAnimation,
+    pub exit_animation: SubtitleAnimation,
+    pub style: SubtitleStyle,
+}
+
+impl BurnInOptions {
+    pub fn simple(
+        codec: VideoCodec,
+        container: Container,
+        width: u32,
+        height: u32,
+        is_vertical: bool,
+        max_threads: Option<u32>,
+    ) -> Self {
+        Self {
+            codec,
+            container,
+            width,
+            height,
+            is_vertical,
+            max_threads,
+            position: SubtitlePosition::default(),
+            enter_animation: SubtitleAnimation::default(),
+            exit_animation: SubtitleAnimation::default(),
+            style: SubtitleStyle::default(),
+        }
+    }
 }
 
 /// Escapa caracteres especiais para valores de opções do `libavfilter`.
@@ -40,15 +71,56 @@ pub fn escape_ffmpeg_filter_value(input: &str) -> String {
     out
 }
 
-/// Constrói o filtro `subtitles=` com estilo legível para horizontal ou vertical.
+/// Constrói o filtro `ass=` para scripts ASS com posição, estilo e animações.
+pub fn build_ass_filter(ass_file_name: &str) -> String {
+    let escaped = escape_ffmpeg_filter_value(ass_file_name);
+    format!("ass=filename='{escaped}'")
+}
+
+/// Constrói o filtro `subtitles=` com estilo coerente para `.srt` direto.
 pub fn build_subtitle_filter(srt_file_name: &str, is_vertical: bool) -> String {
+    build_subtitle_filter_with_options(
+        srt_file_name,
+        is_vertical,
+        SubtitlePosition::default(),
+        SubtitleStyle::default(),
+    )
+}
+
+/// Constrói o filtro `subtitles=` aplicando posição e estilo ao `.srt`.
+pub fn build_subtitle_filter_with_options(
+    srt_file_name: &str,
+    is_vertical: bool,
+    position: SubtitlePosition,
+    style: SubtitleStyle,
+) -> String {
     let escaped = escape_ffmpeg_filter_value(srt_file_name);
-    let style = if is_vertical {
-        "FontName=Segoe UI,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H80000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=56,MarginL=18,MarginR=18"
-    } else {
-        "FontName=Segoe UI,FontSize=22,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H80000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=28,MarginL=24,MarginR=24"
+    let align = match position {
+        SubtitlePosition::Top => 8,
+        SubtitlePosition::Center => 5,
+        SubtitlePosition::Bottom => 2,
     };
-    format!("subtitles=filename='{escaped}':charenc=UTF-8:force_style='{style}'")
+    let margin_v = match (position, is_vertical) {
+        (SubtitlePosition::Center, _) => 0,
+        (_, true) => 56,
+        (_, false) => 28,
+    };
+    let (margin_l, margin_r, base_font) = if is_vertical {
+        (18, 18, 18)
+    } else {
+        (24, 24, 22)
+    };
+    let (primary, outline_col, back_col, border_style, outline, shadow) = match style {
+        SubtitleStyle::Classic => ("&H00FFFFFF", "&H00000000", "&H80000000", 1, "2", "1"),
+        SubtitleStyle::Box => ("&H00FFFFFF", "&H48111317", "&H00000000", 3, "4", "0"),
+        SubtitleStyle::BoldYellow => ("&H0042E0FF", "&H00000000", "&H90000000", 1, "2.5", "1.5"),
+        SubtitleStyle::Minimal => ("&H00F7F4F2", "&H30000000", "&H60000000", 1, "1", "0.5"),
+        SubtitleStyle::HighContrast => ("&H00111111", "&H10FAF9F8", "&H00000000", 3, "4", "0"),
+    };
+    let style_str = format!(
+        "FontName=Segoe UI,FontSize={base_font},PrimaryColour={primary},OutlineColour={outline_col},BackColour={back_col},BorderStyle={border_style},Outline={outline},Shadow={shadow},Alignment={align},MarginV={margin_v},MarginL={margin_l},MarginR={margin_r}"
+    );
+    format!("subtitles=filename='{escaped}':charenc=UTF-8:force_style='{style_str}'")
 }
 
 fn software_encoder_args(codec: VideoCodec, max_threads: Option<u32>) -> Vec<String> {
@@ -141,6 +213,123 @@ fn run_burn_attempt(
     }
 }
 
+fn burn_with_filter(
+    abs_video: &Path,
+    work_dir: &Path,
+    filter: &str,
+    options: BurnInOptions,
+) -> Result<u64, SubtitleError> {
+    let stem = abs_video
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "deskrec".to_string());
+    let temp_output = abs_video.with_file_name(format!(
+        "{stem}.subtitled.{}",
+        options.container.extension()
+    ));
+
+    let (is_software, enc_args) = burn_in_video_encoder_args(
+        options.codec,
+        options.width,
+        options.height,
+        options.max_threads,
+    );
+
+    let first_try = run_burn_attempt(
+        abs_video,
+        work_dir,
+        &temp_output,
+        filter,
+        options,
+        is_software,
+        &enc_args,
+    );
+
+    if let Err(hw_err) = first_try {
+        let _ = std::fs::remove_file(&temp_output);
+        if is_software {
+            return Err(SubtitleError::BurnIn(hw_err));
+        }
+        log::warn!(
+            "burn-in com encoder de hardware falhou ({hw_err}); tentando fallback em software"
+        );
+        let sw_args = software_encoder_args(options.codec, options.max_threads);
+        if let Err(sw_err) = run_burn_attempt(
+            abs_video,
+            work_dir,
+            &temp_output,
+            filter,
+            options,
+            true,
+            &sw_args,
+        ) {
+            let _ = std::fs::remove_file(&temp_output);
+            return Err(SubtitleError::BurnIn(sw_err));
+        }
+    }
+
+    if let Err(err) = std::fs::rename(&temp_output, abs_video) {
+        let _ = std::fs::remove_file(&temp_output);
+        return Err(SubtitleError::BurnIn(format!(
+            "não foi possível substituir {}: {err}",
+            abs_video.display()
+        )));
+    }
+
+    Ok(std::fs::metadata(abs_video)
+        .map(|meta| meta.len())
+        .unwrap_or(0))
+}
+
+/// Aplica as legendas `cues` diretamente em `video` usando script ASS v4.00+
+/// temporário (suporta posição, estilo visual e animações de entrada/saída).
+pub fn burn_cues_into_video(
+    video: &Path,
+    cues: &[SubtitleCue],
+    options: BurnInOptions,
+) -> Result<u64, SubtitleError> {
+    if !video.is_file() {
+        return Err(SubtitleError::BurnIn(format!(
+            "vídeo não encontrado: {}",
+            video.display()
+        )));
+    }
+    if cues.is_empty() {
+        return Ok(std::fs::metadata(video).map(|meta| meta.len()).unwrap_or(0));
+    }
+
+    let abs_video = std::path::absolute(video).unwrap_or_else(|_| video.to_path_buf());
+    let work_dir = abs_video
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| SubtitleError::BurnIn("pasta do vídeo inválida".to_string()))?;
+    let stem = abs_video
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "deskrec".to_string());
+    let ass_name = format!("{stem}.{}.burn.ass", std::process::id());
+    let ass_path = work_dir.join(&ass_name);
+
+    let script = ass::render_ass(
+        cues,
+        AssRenderOptions {
+            width: options.width,
+            height: options.height,
+            is_vertical: options.is_vertical,
+            position: options.position,
+            enter_animation: options.enter_animation,
+            exit_animation: options.exit_animation,
+            style: options.style,
+        },
+    );
+    ass::write_ass_file(&ass_path, &script)?;
+
+    let filter = build_ass_filter(&ass_name);
+    let result = burn_with_filter(&abs_video, work_dir, &filter, options);
+    let _ = std::fs::remove_file(&ass_path);
+    result
+}
+
 /// Aplica as legendas de `srt` diretamente em `video`, substituindo o arquivo
 /// original apenas em caso de sucesso. Preserva o áudio com `-c:a copy`.
 pub fn burn_subtitles_into_video(
@@ -172,67 +361,13 @@ pub fn burn_subtitles_into_video(
         .and_then(|n| n.to_str())
         .ok_or_else(|| SubtitleError::BurnIn("nome da legenda inválido".to_string()))?;
 
-    let stem = abs_video
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "deskrec".to_string());
-    let temp_output = abs_video.with_file_name(format!(
-        "{stem}.subtitled.{}",
-        options.container.extension()
-    ));
-
-    let filter = build_subtitle_filter(srt_name, options.is_vertical);
-    let (is_software, enc_args) = burn_in_video_encoder_args(
-        options.codec,
-        options.width,
-        options.height,
-        options.max_threads,
+    let filter = build_subtitle_filter_with_options(
+        srt_name,
+        options.is_vertical,
+        options.position,
+        options.style,
     );
-
-    let first_try = run_burn_attempt(
-        &abs_video,
-        srt_dir,
-        &temp_output,
-        &filter,
-        options,
-        is_software,
-        &enc_args,
-    );
-
-    if let Err(hw_err) = first_try {
-        let _ = std::fs::remove_file(&temp_output);
-        if is_software {
-            return Err(SubtitleError::BurnIn(hw_err));
-        }
-        log::warn!(
-            "burn-in com encoder de hardware falhou ({hw_err}); tentando fallback em software"
-        );
-        let sw_args = software_encoder_args(options.codec, options.max_threads);
-        if let Err(sw_err) = run_burn_attempt(
-            &abs_video,
-            srt_dir,
-            &temp_output,
-            &filter,
-            options,
-            true,
-            &sw_args,
-        ) {
-            let _ = std::fs::remove_file(&temp_output);
-            return Err(SubtitleError::BurnIn(sw_err));
-        }
-    }
-
-    if let Err(err) = std::fs::rename(&temp_output, &abs_video) {
-        let _ = std::fs::remove_file(&temp_output);
-        return Err(SubtitleError::BurnIn(format!(
-            "não foi possível substituir {}: {err}",
-            abs_video.display()
-        )));
-    }
-
-    Ok(std::fs::metadata(&abs_video)
-        .map(|meta| meta.len())
-        .unwrap_or(0))
+    burn_with_filter(&abs_video, srt_dir, &filter, options)
 }
 
 #[cfg(test)]
@@ -253,5 +388,9 @@ mod tests {
         assert!(h.contains("charenc=UTF-8"));
         assert!(h.contains("MarginV=28"));
         assert!(v.contains("MarginV=56"));
+
+        let ass_filter = build_ass_filter("meu [video].ass");
+        assert_eq!(ass_filter, r"ass=filename='meu \[video\].ass'");
+        assert!(!ass_filter.contains("charenc"));
     }
 }

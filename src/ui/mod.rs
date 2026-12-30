@@ -49,8 +49,9 @@ use deskrec::segmentation::{self, MatteSink, MatteStats, SegmentationConfig, Sha
 use deskrec::settings::{
     AppSettings, BackgroundRemoval, BackgroundRemovalMode, CameraCorner, CameraOverlay,
     CaptureSource, DesktopIconViewMode, RecordingLayout, RecordingOrientation, SegmentationQuality,
-    SubtitleAudioSource, SubtitleLanguageMode, SubtitleSettings, VerticalPipStyle,
-    VerticalSettings, VerticalSplitImageFit, VerticalSplitSource,
+    SubtitleAnimation, SubtitleAudioSource, SubtitleLanguageMode, SubtitlePosition,
+    SubtitleSettings, SubtitleStyle, SubtitleTargetOrientation, VerticalPipStyle, VerticalSettings,
+    VerticalSplitImageFit, VerticalSplitSource,
 };
 use deskrec::shell::{self, DesktopIcons};
 use deskrec::subtitles::{
@@ -4273,6 +4274,7 @@ impl SessionStats {
 fn apply_subtitle_job(
     subtitle_job: SubtitleJob,
     videos: &[(&Path, bool, u32, u32)],
+    is_dual: bool,
     container: Container,
     on_progress: &dyn Fn(&str),
 ) -> (String, Option<String>) {
@@ -4299,6 +4301,18 @@ fn apply_subtitle_job(
     }
 
     let settings = &subtitle_job.settings;
+    let filtered_videos: Vec<(&Path, bool, u32, u32)> = videos
+        .iter()
+        .copied()
+        .filter(|&(_, is_vertical, _, _)| settings.applies_to_orientation(is_dual, is_vertical))
+        .collect();
+    if filtered_videos.is_empty() {
+        return (
+            " · legenda: ignorada (vídeo alvo indisponível)".to_string(),
+            detected_language,
+        );
+    }
+
     let mut srt_saved = 0usize;
     let mut burn_ok = 0usize;
     let mut notes = Vec::new();
@@ -4306,33 +4320,21 @@ fn apply_subtitle_job(
         notes.push(warn.clone());
     }
 
-    for &(video_path, is_vertical, width, height) in videos {
-        let layout = if is_vertical {
-            SrtLayout::vertical()
-        } else {
-            SrtLayout::horizontal()
-        };
+    for &(video_path, is_vertical, width, height) in &filtered_videos {
+        let layout = SrtLayout::for_orientation(is_vertical, settings.words_per_line);
         let cues = subtitles::build_cues(&transcript.words, layout);
         if cues.is_empty() {
             continue;
         }
 
         let permanent_srt = config::subtitle_path_for(video_path);
-        let temp_srt = video_path.with_extension("tmp.srt");
-        let srt_path = if settings.save_srt {
-            &permanent_srt
-        } else {
-            &temp_srt
-        };
-
-        if let Err(err) = subtitles::write_srt_file(srt_path, &cues) {
-            log::warn!("falha ao gravar legenda {}: {err}", srt_path.display());
-            notes.push(format!("erro ao salvar .srt: {err}"));
-            continue;
-        }
-
         if settings.save_srt {
-            srt_saved += 1;
+            if let Err(err) = subtitles::write_srt_file(&permanent_srt, &cues) {
+                log::warn!("falha ao gravar legenda {}: {err}", permanent_srt.display());
+                notes.push(format!("erro ao salvar .srt: {err}"));
+            } else {
+                srt_saved += 1;
+            }
         }
 
         if settings.burn_in {
@@ -4344,22 +4346,26 @@ fn apply_subtitle_job(
                 height,
                 is_vertical,
                 max_threads: subtitle_job.max_threads,
+                position: settings.position,
+                enter_animation: settings.enter_animation,
+                exit_animation: settings.exit_animation,
+                style: settings.style,
             };
-            match subtitles::burn_subtitles_into_video(video_path, srt_path, opts) {
+            match subtitles::burn_cues_into_video(video_path, &cues, opts) {
                 Ok(_) => {
                     burn_ok += 1;
-                    if !settings.save_srt {
-                        let _ = std::fs::remove_file(&temp_srt);
-                    }
                 }
                 Err(err) => {
                     log::warn!("falha no burn-in de legenda: {err}");
                     if !settings.save_srt {
-                        let _ = std::fs::rename(&temp_srt, &permanent_srt);
-                        notes.push(format!(
-                            "erro ao gravar no vídeo ({err}); legenda preservada em {}",
-                            permanent_srt.display()
-                        ));
+                        if let Ok(()) = subtitles::write_srt_file(&permanent_srt, &cues) {
+                            notes.push(format!(
+                                "erro ao gravar no vídeo ({err}); legenda preservada em {}",
+                                permanent_srt.display()
+                            ));
+                        } else {
+                            notes.push(format!("erro ao gravar no vídeo ({err})"));
+                        }
                     } else {
                         notes.push(format!("erro ao gravar no vídeo ({err})"));
                     }
@@ -4469,7 +4475,7 @@ fn finalize_recording_files(
                     let detected_language = if let Some(job) = subtitle_job {
                         let targets = [(output.as_path(), is_vertical, width, height)];
                         let (sub_note, detected) =
-                            apply_subtitle_job(job, &targets, container, on_progress);
+                            apply_subtitle_job(job, &targets, false, container, on_progress);
                         note.push_str(&sub_note);
                         detected
                     } else {
@@ -4600,7 +4606,7 @@ fn finalize_recording_files(
                     })
                     .collect();
                 let (sub_note, detected) =
-                    apply_subtitle_job(job, &targets, container, on_progress);
+                    apply_subtitle_job(job, &targets, true, container, on_progress);
                 note.push_str(&sub_note);
                 detected
             } else {
@@ -7169,6 +7175,76 @@ fn subtitle_audio_source_from_index(index: i32) -> SubtitleAudioSource {
     }
 }
 
+fn subtitle_position_index(position: SubtitlePosition) -> i32 {
+    match position {
+        SubtitlePosition::Top => 0,
+        SubtitlePosition::Center => 1,
+        SubtitlePosition::Bottom => 2,
+    }
+}
+
+fn subtitle_position_from_index(index: i32) -> SubtitlePosition {
+    match index {
+        0 => SubtitlePosition::Top,
+        1 => SubtitlePosition::Center,
+        _ => SubtitlePosition::Bottom,
+    }
+}
+
+fn subtitle_animation_index(animation: SubtitleAnimation) -> i32 {
+    match animation {
+        SubtitleAnimation::None => 0,
+        SubtitleAnimation::Fade => 1,
+        SubtitleAnimation::Zoom => 2,
+        SubtitleAnimation::Slide => 3,
+    }
+}
+
+fn subtitle_animation_from_index(index: i32) -> SubtitleAnimation {
+    match index {
+        1 => SubtitleAnimation::Fade,
+        2 => SubtitleAnimation::Zoom,
+        3 => SubtitleAnimation::Slide,
+        _ => SubtitleAnimation::None,
+    }
+}
+
+fn subtitle_style_index(style: SubtitleStyle) -> i32 {
+    match style {
+        SubtitleStyle::Classic => 0,
+        SubtitleStyle::Box => 1,
+        SubtitleStyle::BoldYellow => 2,
+        SubtitleStyle::Minimal => 3,
+        SubtitleStyle::HighContrast => 4,
+    }
+}
+
+fn subtitle_style_from_index(index: i32) -> SubtitleStyle {
+    match index {
+        1 => SubtitleStyle::Box,
+        2 => SubtitleStyle::BoldYellow,
+        3 => SubtitleStyle::Minimal,
+        4 => SubtitleStyle::HighContrast,
+        _ => SubtitleStyle::Classic,
+    }
+}
+
+fn subtitle_target_orientation_index(target: SubtitleTargetOrientation) -> i32 {
+    match target {
+        SubtitleTargetOrientation::Both => 0,
+        SubtitleTargetOrientation::HorizontalOnly => 1,
+        SubtitleTargetOrientation::VerticalOnly => 2,
+    }
+}
+
+fn subtitle_target_orientation_from_index(index: i32) -> SubtitleTargetOrientation {
+    match index {
+        1 => SubtitleTargetOrientation::HorizontalOnly,
+        2 => SubtitleTargetOrientation::VerticalOnly,
+        _ => SubtitleTargetOrientation::Both,
+    }
+}
+
 fn apply_subtitle_settings(ui: &AppWindow, subtitles: &SubtitleSettings) {
     ui.set_subtitles_enabled(subtitles.enabled);
     ui.set_subtitles_save_srt(subtitles.save_srt);
@@ -7181,6 +7257,14 @@ fn apply_subtitle_settings(ui: &AppWindow, subtitles: &SubtitleSettings) {
     ui.set_subtitles_manual_language(code.into());
     ui.set_subtitles_manual_language_name(label.into());
     ui.set_subtitles_audio_source(subtitle_audio_source_index(subtitles.audio_source));
+    ui.set_subtitles_position(subtitle_position_index(subtitles.position));
+    ui.set_subtitles_enter_animation(subtitle_animation_index(subtitles.enter_animation));
+    ui.set_subtitles_exit_animation(subtitle_animation_index(subtitles.exit_animation));
+    ui.set_subtitles_words_per_line(subtitles.words_per_line as f32);
+    ui.set_subtitles_style(subtitle_style_index(subtitles.style));
+    ui.set_subtitles_target_orientation(subtitle_target_orientation_index(
+        subtitles.target_orientation,
+    ));
 }
 
 fn subtitle_settings_from_ui(ui: &AppWindow, last_detected: Option<&str>) -> SubtitleSettings {
@@ -7196,6 +7280,14 @@ fn subtitle_settings_from_ui(ui: &AppWindow, last_detected: Option<&str>) -> Sub
         manual_language: ui.get_subtitles_manual_language().to_string(),
         last_detected_language: last_detected.map(ToString::to_string),
         audio_source: subtitle_audio_source_from_index(ui.get_subtitles_audio_source()),
+        position: subtitle_position_from_index(ui.get_subtitles_position()),
+        enter_animation: subtitle_animation_from_index(ui.get_subtitles_enter_animation()),
+        exit_animation: subtitle_animation_from_index(ui.get_subtitles_exit_animation()),
+        words_per_line: ui.get_subtitles_words_per_line().round().clamp(0.0, 12.0) as u32,
+        style: subtitle_style_from_index(ui.get_subtitles_style()),
+        target_orientation: subtitle_target_orientation_from_index(
+            ui.get_subtitles_target_orientation(),
+        ),
     }
     .sanitized()
 }
@@ -8302,6 +8394,63 @@ mod tests {
             )
             .is_some(),
             "no modo simultâneo, a webcam precisa permanecer disponível para o vídeo horizontal"
+        );
+    }
+
+    #[test]
+    fn subtitle_option_indices_roundtrip_and_clamp_unknown() {
+        for pos in [
+            SubtitlePosition::Top,
+            SubtitlePosition::Center,
+            SubtitlePosition::Bottom,
+        ] {
+            assert_eq!(
+                subtitle_position_from_index(subtitle_position_index(pos)),
+                pos
+            );
+        }
+        assert_eq!(subtitle_position_from_index(99), SubtitlePosition::Bottom);
+
+        for anim in [
+            SubtitleAnimation::None,
+            SubtitleAnimation::Fade,
+            SubtitleAnimation::Zoom,
+            SubtitleAnimation::Slide,
+        ] {
+            assert_eq!(
+                subtitle_animation_from_index(subtitle_animation_index(anim)),
+                anim
+            );
+        }
+        assert_eq!(subtitle_animation_from_index(-1), SubtitleAnimation::None);
+
+        for style in [
+            SubtitleStyle::Classic,
+            SubtitleStyle::Box,
+            SubtitleStyle::BoldYellow,
+            SubtitleStyle::Minimal,
+            SubtitleStyle::HighContrast,
+        ] {
+            assert_eq!(
+                subtitle_style_from_index(subtitle_style_index(style)),
+                style
+            );
+        }
+        assert_eq!(subtitle_style_from_index(42), SubtitleStyle::Classic);
+
+        for target in [
+            SubtitleTargetOrientation::Both,
+            SubtitleTargetOrientation::HorizontalOnly,
+            SubtitleTargetOrientation::VerticalOnly,
+        ] {
+            assert_eq!(
+                subtitle_target_orientation_from_index(subtitle_target_orientation_index(target)),
+                target
+            );
+        }
+        assert_eq!(
+            subtitle_target_orientation_from_index(7),
+            SubtitleTargetOrientation::Both
         );
     }
 }

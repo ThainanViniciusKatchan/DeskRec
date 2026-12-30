@@ -1539,6 +1539,17 @@ export component AppWindow inherits Window {
     in-out property <bool> subtitles-models-ready: false;
     in-out property <bool> subtitles-downloading: false;
     in-out property <string> subtitles-detected-badge: "";
+    // 0 = Superior, 1 = Centro, 2 = Inferior
+    in-out property <int> subtitles-position: 2;
+    // 0 = Nenhuma, 1 = Fade, 2 = Zoom, 3 = Deslizar
+    in-out property <int> subtitles-enter-animation: 0;
+    in-out property <int> subtitles-exit-animation: 0;
+    // 0 = Automático por largura, 1..=12 palavras por linha
+    in-out property <float> subtitles-words-per-line: 0;
+    // 0 = Clássico, 1 = Caixa escura, 2 = Amarelo destaque, 3 = Minimalista, 4 = Alto contraste
+    in-out property <int> subtitles-style: 0;
+    // 0 = Ambos (H + V), 1 = Só horizontal, 2 = Só vertical
+    in-out property <int> subtitles-target-orientation: 0;
 
     callback start-clicked();
     callback stop-clicked();
@@ -3916,6 +3927,61 @@ export component AppWindow inherits Window {
                                             }
                                         }
 
+                                        Divider {}
+
+                                        VerticalLayout {
+                                            spacing: Tokens.space-sm;
+
+                                            FieldLabel { text: "Aplicar legendas em (gravação simultânea)"; }
+
+                                            HorizontalLayout {
+                                                height: 32px;
+                                                spacing: Tokens.space-sm;
+
+                                                Chip {
+                                                    horizontal-stretch: 1;
+                                                    label: "Ambos (H + V)";
+                                                    active: root.subtitles-target-orientation == 0;
+                                                    interactive: !root.recording;
+                                                    clicked => {
+                                                        root.subtitles-target-orientation = 0;
+                                                        root.subtitles-settings-changed();
+                                                    }
+                                                }
+
+                                                Chip {
+                                                    horizontal-stretch: 1;
+                                                    label: "Só horizontal";
+                                                    active: root.subtitles-target-orientation == 1;
+                                                    interactive: !root.recording;
+                                                    clicked => {
+                                                        root.subtitles-target-orientation = 1;
+                                                        root.subtitles-settings-changed();
+                                                    }
+                                                }
+
+                                                Chip {
+                                                    horizontal-stretch: 1;
+                                                    label: "Só vertical";
+                                                    active: root.subtitles-target-orientation == 2;
+                                                    interactive: !root.recording;
+                                                    clicked => {
+                                                        root.subtitles-target-orientation = 2;
+                                                        root.subtitles-settings-changed();
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                text: root.vertical-enabled && root.vertical-simultaneous
+                                                    ? "Define em quais arquivos (.srt e vídeo) as legendas serão aplicadas nesta gravação simultânea."
+                                                    : "Ativo apenas ao gravar no modo Ambos (Horizontal + Vertical). Em gravação única, a legenda sempre vai no vídeo gravado.";
+                                                color: Tokens.text-muted;
+                                                font-size: Tokens.font-micro;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+
                                         if root.audio-mode == 3 : VerticalLayout {
                                             spacing: Tokens.space-sm;
 
@@ -3961,6 +4027,349 @@ export component AppWindow inherits Window {
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                            }
+
+                            if root.subtitles-enabled : Card {
+                                VerticalLayout {
+                                    padding: Tokens.space-lg;
+                                    spacing: Tokens.space-md;
+
+                                    SectionTitle { text: "Aparência, posição e animação"; }
+
+                                    VerticalLayout {
+                                        spacing: Tokens.space-sm;
+
+                                        HorizontalLayout {
+                                            height: 24px;
+                                            spacing: Tokens.space-sm;
+
+                                            Text {
+                                                text: "Palavras por linha";
+                                                color: Tokens.text-primary;
+                                                font-size: Tokens.font-meta;
+                                                font-weight: 500;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                            }
+
+                                            if Math.round(root.subtitles-words-per-line) > 0 && !root.recording : ActionButton {
+                                                text: "Auto";
+                                                variant: 3;
+                                                min-width: 52px;
+                                                height: 24px;
+                                                clicked => {
+                                                    root.subtitles-words-per-line = 0;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                width: 84px;
+                                                height: 24px;
+                                                border-radius: Tokens.radius-sm;
+                                                background: Math.round(root.subtitles-words-per-line) > 0 ? Tokens.accent-soft : Tokens.bg-elevated;
+
+                                                Text {
+                                                    text: Math.round(root.subtitles-words-per-line) == 0
+                                                        ? "Auto"
+                                                        : (Math.round(root.subtitles-words-per-line) == 1
+                                                            ? "1 palavra"
+                                                            : Math.round(root.subtitles-words-per-line) + " palavras");
+                                                    color: Math.round(root.subtitles-words-per-line) > 0 ? Tokens.on-accent : Tokens.text-secondary;
+                                                    font-size: Tokens.font-micro;
+                                                    font-weight: 600;
+                                                    font-family: Tokens.font-mono;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+
+                                        Slider {
+                                            minimum: 0;
+                                            maximum: 12;
+                                            step: 1;
+                                            enabled: !root.recording;
+                                            value <=> root.subtitles-words-per-line;
+                                            changed(value) => { root.subtitles-settings-changed(); }
+                                        }
+                                    }
+
+                                    Divider {}
+
+                                    VerticalLayout {
+                                        spacing: Tokens.space-sm;
+
+                                        FieldLabel { text: "Posição no vídeo"; }
+
+                                        HorizontalLayout {
+                                            height: 32px;
+                                            spacing: Tokens.space-sm;
+
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Superior";
+                                                active: root.subtitles-position == 0;
+                                                interactive: !root.recording;
+                                                clicked => {
+                                                    root.subtitles-position = 0;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Centro";
+                                                active: root.subtitles-position == 1;
+                                                interactive: !root.recording;
+                                                clicked => {
+                                                    root.subtitles-position = 1;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Inferior";
+                                                active: root.subtitles-position == 2;
+                                                interactive: !root.recording;
+                                                clicked => {
+                                                    root.subtitles-position = 2;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Divider {}
+
+                                    VerticalLayout {
+                                        spacing: Tokens.space-sm;
+
+                                        FieldLabel { text: "Estilo visual"; }
+
+                                        HorizontalLayout {
+                                            height: 32px;
+                                            spacing: Tokens.space-sm;
+
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Clássico";
+                                                active: root.subtitles-style == 0;
+                                                interactive: !root.recording;
+                                                clicked => {
+                                                    root.subtitles-style = 0;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Caixa escura";
+                                                active: root.subtitles-style == 1;
+                                                interactive: !root.recording;
+                                                clicked => {
+                                                    root.subtitles-style = 1;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Amarelo destaque";
+                                                active: root.subtitles-style == 2;
+                                                interactive: !root.recording;
+                                                clicked => {
+                                                    root.subtitles-style = 2;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            height: 32px;
+                                            spacing: Tokens.space-sm;
+
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Minimalista";
+                                                active: root.subtitles-style == 3;
+                                                interactive: !root.recording;
+                                                clicked => {
+                                                    root.subtitles-style = 3;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Alto contraste";
+                                                active: root.subtitles-style == 4;
+                                                interactive: !root.recording;
+                                                clicked => {
+                                                    root.subtitles-style = 4;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            height: 60px;
+                                            border-radius: Tokens.radius-md;
+                                            background: Tokens.bg-preview;
+                                            border-width: 1px;
+                                            border-color: Tokens.border-subtle;
+
+                                            VerticalLayout {
+                                                padding: Tokens.space-sm;
+                                                alignment: root.subtitles-position == 0 ? start
+                                                    : (root.subtitles-position == 1 ? center : end);
+
+                                                HorizontalLayout {
+                                                    alignment: center;
+
+                                                    Rectangle {
+                                                        border-radius: Tokens.radius-sm;
+                                                        background: root.subtitles-style == 1 ? Tokens.sub-box-bg
+                                                            : (root.subtitles-style == 4 ? Tokens.sub-contrast-bg : Tokens.transparent);
+
+                                                        HorizontalLayout {
+                                                            padding-left: Tokens.space-sm;
+                                                            padding-right: Tokens.space-sm;
+                                                            padding-top: 2px;
+                                                            padding-bottom: 2px;
+
+                                                            Text {
+                                                                text: "Exemplo de legenda";
+                                                                font-size: root.subtitles-style == 2 ? Tokens.font-title
+                                                                    : (root.subtitles-style == 3 ? Tokens.font-meta : Tokens.font-body);
+                                                                font-weight: root.subtitles-style == 3 ? 400 : 700;
+                                                                color: root.subtitles-style == 2 ? Tokens.sub-yellow-fg
+                                                                    : (root.subtitles-style == 3 ? Tokens.sub-minimal-fg
+                                                                    : (root.subtitles-style == 4 ? Tokens.sub-contrast-fg : Tokens.sub-classic-fg));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Divider {}
+
+                                    VerticalLayout {
+                                        spacing: Tokens.space-sm;
+
+                                        FieldLabel { text: "Animação de entrada"; }
+
+                                        HorizontalLayout {
+                                            height: 32px;
+                                            spacing: Tokens.space-sm;
+
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Nenhuma";
+                                                active: root.subtitles-enter-animation == 0;
+                                                interactive: !root.recording;
+                                                clicked => {
+                                                    root.subtitles-enter-animation = 0;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Fade";
+                                                active: root.subtitles-enter-animation == 1;
+                                                interactive: !root.recording;
+                                                clicked => {
+                                                    root.subtitles-enter-animation = 1;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Zoom";
+                                                active: root.subtitles-enter-animation == 2;
+                                                interactive: !root.recording;
+                                                clicked => {
+                                                    root.subtitles-enter-animation = 2;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Deslizar";
+                                                active: root.subtitles-enter-animation == 3;
+                                                interactive: !root.recording;
+                                                clicked => {
+                                                    root.subtitles-enter-animation = 3;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+                                        }
+
+                                        FieldLabel { text: "Animação de saída"; }
+
+                                        HorizontalLayout {
+                                            height: 32px;
+                                            spacing: Tokens.space-sm;
+
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Nenhuma";
+                                                active: root.subtitles-exit-animation == 0;
+                                                interactive: !root.recording;
+                                                clicked => {
+                                                    root.subtitles-exit-animation = 0;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Fade";
+                                                active: root.subtitles-exit-animation == 1;
+                                                interactive: !root.recording;
+                                                clicked => {
+                                                    root.subtitles-exit-animation = 1;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Zoom";
+                                                active: root.subtitles-exit-animation == 2;
+                                                interactive: !root.recording;
+                                                clicked => {
+                                                    root.subtitles-exit-animation = 2;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+
+                                            Chip {
+                                                horizontal-stretch: 1;
+                                                label: "Deslizar";
+                                                active: root.subtitles-exit-animation == 3;
+                                                interactive: !root.recording;
+                                                clicked => {
+                                                    root.subtitles-exit-animation = 3;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if !root.subtitles-burn-in : Text {
+                                        text: "Posição, estilo e animações são aplicados quando «Gravar legenda diretamente no vídeo» estiver ativo.";
+                                        color: Tokens.text-muted;
+                                        font-size: Tokens.font-micro;
+                                        wrap: word-wrap;
                                     }
                                 }
                             }

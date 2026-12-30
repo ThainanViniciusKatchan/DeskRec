@@ -5,7 +5,9 @@ use std::process::{Command, Stdio};
 
 use deskrec::audio::{AudioPcmChunk, AudioRole, AudioSource};
 use deskrec::encoder::{Container, VideoCodec};
-use deskrec::settings::{SubtitleAudioSource, SubtitleLanguageMode};
+use deskrec::settings::{
+    SubtitleAnimation, SubtitleAudioSource, SubtitleLanguageMode, SubtitlePosition, SubtitleStyle,
+};
 use deskrec::subtitles::{
     self, BurnInOptions, SrtLayout, SubtitleCue, SubtitleSession, SubtitleSessionConfig,
     SubtitleStatusEvent,
@@ -84,7 +86,7 @@ fn assert_has_video_and_audio(path: &Path) {
     assert!(streams.contains("audio"), "áudio ausente em {streams}");
 }
 
-fn count_bright_pixels_in_bottom_half(video: &Path, time_secs: f32) -> usize {
+fn extract_rgb_frame(video: &Path, time_secs: f32) -> Vec<u8> {
     let out = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error"])
         .args(["-ss", &format!("{time_secs:.2}")])
@@ -98,14 +100,38 @@ fn count_bright_pixels_in_bottom_half(video: &Path, time_secs: f32) -> usize {
         "extração de frame falhou: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let data = &out.stdout;
-    assert!(!data.is_empty(), "frame extraído vazio");
+    assert!(!out.stdout.is_empty(), "frame extraído vazio");
+    out.stdout
+}
+
+fn count_bright_pixels_in_bottom_half(video: &Path, time_secs: f32) -> usize {
+    let data = extract_rgb_frame(video, time_secs);
     let bottom_start = data.len() / 2;
     data[bottom_start..]
         .as_chunks::<3>()
         .0
         .iter()
         .filter(|px| px[0] > 180 && px[1] > 180 && px[2] > 180)
+        .count()
+}
+
+fn count_matching_in_third(
+    data: &[u8],
+    third_index: usize,
+    predicate: impl Fn(&[u8; 3]) -> bool,
+) -> usize {
+    let third = data.len() / 3;
+    let start = third_index * third;
+    let end = if third_index == 2 {
+        data.len()
+    } else {
+        start + third
+    };
+    data[start..end]
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|px| predicate(px))
         .count()
 }
 
@@ -137,14 +163,7 @@ fn burn_in_renders_subtitles_and_preserves_audio_mkv_and_mp4() {
         let bytes = subtitles::burn_subtitles_into_video(
             &video,
             &srt,
-            BurnInOptions {
-                codec: VideoCodec::H264,
-                container,
-                width: 1280,
-                height: 720,
-                is_vertical: false,
-                max_threads: Some(2),
-            },
+            BurnInOptions::simple(VideoCodec::H264, container, 1280, 720, false, Some(2)),
         )
         .expect("burn-in deve concluir com sucesso");
 
@@ -159,6 +178,147 @@ fn burn_in_renders_subtitles_and_preserves_audio_mkv_and_mp4() {
     }
 
     std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn burn_cues_applies_position_style_animations_and_words_per_line() {
+    if !tool_available("ffmpeg") || !tool_available("ffprobe") {
+        eprintln!("ffmpeg/ffprobe ausentes no PATH: teste ignorado");
+        return;
+    }
+
+    let dir = temp_dir("ass-options");
+    let cues = vec![SubtitleCue {
+        index: 1,
+        start_secs: 0.2,
+        end_secs: 2.8,
+        text: "Legenda de teste".to_string(),
+    }];
+
+    // 1) Posições: Top (terço 0), Center (terço 1) e Bottom (terço 2).
+    for (position, expected_third, tag) in [
+        (SubtitlePosition::Top, 0, "top"),
+        (SubtitlePosition::Center, 1, "center"),
+        (SubtitlePosition::Bottom, 2, "bottom"),
+    ] {
+        let video = dir.join(format!("pos-{tag}.mkv"));
+        create_synthetic_video(&video, 1280, 720, 3, Container::Mkv);
+        subtitles::burn_cues_into_video(
+            &video,
+            &cues,
+            BurnInOptions {
+                position,
+                ..BurnInOptions::simple(VideoCodec::H264, Container::Mkv, 1280, 720, false, Some(2))
+            },
+        )
+        .expect("burn_cues_into_video falhou na posição");
+        assert_has_video_and_audio(&video);
+
+        let frame = extract_rgb_frame(&video, 1.5);
+        let counts = [
+            count_matching_in_third(&frame, 0, |px| px[0] > 180 && px[1] > 180 && px[2] > 180),
+            count_matching_in_third(&frame, 1, |px| px[0] > 180 && px[1] > 180 && px[2] > 180),
+            count_matching_in_third(&frame, 2, |px| px[0] > 180 && px[1] > 180 && px[2] > 180),
+        ];
+        assert!(
+            counts[expected_third] > 200,
+            "posição {tag} deveria renderizar no terço {expected_third}, contagens={counts:?}"
+        );
+        for (idx, count) in counts.iter().enumerate() {
+            if idx != expected_third {
+                assert!(
+                    *count < counts[expected_third] / 4,
+                    "posição {tag} vazou para o terço {idx}, contagens={counts:?}"
+                );
+            }
+        }
+    }
+
+    // 2) Estilo BoldYellow + animações Fade + Slide em vídeo horizontal.
+    {
+        let video = dir.join("yellow-slide.mkv");
+        create_synthetic_video(&video, 1280, 720, 3, Container::Mkv);
+        subtitles::burn_cues_into_video(
+            &video,
+            &cues,
+            BurnInOptions {
+                position: SubtitlePosition::Bottom,
+                style: SubtitleStyle::BoldYellow,
+                enter_animation: SubtitleAnimation::Fade,
+                exit_animation: SubtitleAnimation::Slide,
+                ..BurnInOptions::simple(VideoCodec::H264, Container::Mkv, 1280, 720, false, Some(2))
+            },
+        )
+        .expect("burn_cues_into_video falhou com BoldYellow + Fade/Slide");
+        assert_has_video_and_audio(&video);
+        let frame = extract_rgb_frame(&video, 1.5);
+        let yellow_pixels =
+            count_matching_in_third(&frame, 2, |px| px[0] > 180 && px[1] > 150 && px[2] < 120);
+        assert!(
+            yellow_pixels > 200,
+            "esperava pixels amarelos do estilo BoldYellow, obtido {yellow_pixels}"
+        );
+    }
+
+    // 3) Estilo HighContrast + animações Zoom + Zoom em vídeo vertical (1080×1920) com words_per_line=2.
+    {
+        let words = vec![
+            tinyasr::Word {
+                text: "Um".into(),
+                start: 0.2,
+                end: 0.5,
+                join: false,
+            },
+            tinyasr::Word {
+                text: "dois".into(),
+                start: 0.5,
+                end: 0.8,
+                join: false,
+            },
+            tinyasr::Word {
+                text: "três".into(),
+                start: 0.8,
+                end: 1.2,
+                join: false,
+            },
+            tinyasr::Word {
+                text: "quatro".into(),
+                start: 1.2,
+                end: 2.6,
+                join: false,
+            },
+        ];
+        let v_cues = subtitles::build_cues(&words, SrtLayout::for_orientation(true, 2));
+        assert_eq!(v_cues.len(), 1);
+        for line in v_cues[0].text.lines() {
+            assert!(line.split_whitespace().count() <= 2);
+        }
+
+        let video = dir.join("vertical-contrast-zoom.mp4");
+        create_synthetic_video(&video, 1080, 1920, 3, Container::Mp4);
+        subtitles::burn_cues_into_video(
+            &video,
+            &v_cues,
+            BurnInOptions {
+                position: SubtitlePosition::Bottom,
+                style: SubtitleStyle::HighContrast,
+                enter_animation: SubtitleAnimation::Zoom,
+                exit_animation: SubtitleAnimation::Zoom,
+                ..BurnInOptions::simple(VideoCodec::H264, Container::Mp4, 1080, 1920, true, Some(2))
+            },
+        )
+        .expect("burn_cues_into_video falhou com HighContrast + Zoom vertical");
+        assert_has_video_and_audio(&video);
+        let frame = extract_rgb_frame(&video, 1.5);
+        let box_pixels =
+            count_matching_in_third(&frame, 2, |px| px[0] > 200 && px[1] > 200 && px[2] > 200);
+        assert!(
+            box_pixels > 2000,
+            "esperava caixa clara do estilo HighContrast em vídeo vertical, obtido {box_pixels}"
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[cfg(windows)]
@@ -300,19 +460,12 @@ fn live_tinyasr_manual_and_auto_end_to_end() {
         let video = dir.join("manual-pt.mkv");
         subtitles::write_srt_file(&srt, &cues).unwrap();
         create_synthetic_video(&video, 1280, 720, 6, Container::Mkv);
-        subtitles::burn_subtitles_into_video(
+        subtitles::burn_cues_into_video(
             &video,
-            &srt,
-            BurnInOptions {
-                codec: VideoCodec::H264,
-                container: Container::Mkv,
-                width: 1280,
-                height: 720,
-                is_vertical: false,
-                max_threads: Some(2),
-            },
+            &cues,
+            BurnInOptions::simple(VideoCodec::H264, Container::Mkv, 1280, 720, false, Some(2)),
         )
-        .expect("burn-in do .srt transcrito falhou");
+        .expect("burn-in das legendas transcritas falhou");
         assert_has_video_and_audio(&video);
         let mid_time = ((cues[0].start_secs + cues[0].end_secs) * 0.5) as f32;
         assert!(count_bright_pixels_in_bottom_half(&video, mid_time) > 100);

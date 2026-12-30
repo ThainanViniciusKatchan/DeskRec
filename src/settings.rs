@@ -509,6 +509,49 @@ pub enum SubtitleAudioSource {
     System,
 }
 
+/// Posição vertical da legenda gravada no vídeo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubtitlePosition {
+    Top,
+    Center,
+    #[default]
+    Bottom,
+}
+
+/// Animação de entrada ou saída da legenda no vídeo (renderizada via ASS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubtitleAnimation {
+    #[default]
+    None,
+    Fade,
+    Zoom,
+    Slide,
+}
+
+/// Estilo visual da legenda gravada no vídeo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubtitleStyle {
+    #[default]
+    Classic,
+    Box,
+    BoldYellow,
+    Minimal,
+    HighContrast,
+}
+
+/// Em quais vídeos aplicar as legendas durante gravação simultânea (Horizontal + Vertical).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubtitleTargetOrientation {
+    #[default]
+    Both,
+    HorizontalOnly,
+    VerticalOnly,
+}
+
 /// Preferências globais do sistema de legendas automáticas (`tinyasr`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -527,6 +570,18 @@ pub struct SubtitleSettings {
     pub last_detected_language: Option<String>,
     /// Qual fonte de áudio alimentar no reconhecimento quando ambas estão ativas.
     pub audio_source: SubtitleAudioSource,
+    /// Posição vertical da legenda gravada no vídeo.
+    pub position: SubtitlePosition,
+    /// Animação de entrada da legenda.
+    pub enter_animation: SubtitleAnimation,
+    /// Animação de saída da legenda.
+    pub exit_animation: SubtitleAnimation,
+    /// Limite de palavras por linha (`0` = automático por largura; `1..=12`).
+    pub words_per_line: u32,
+    /// Estilo visual da legenda.
+    pub style: SubtitleStyle,
+    /// Em quais vídeos aplicar legendas durante gravação simultânea (H + V).
+    pub target_orientation: SubtitleTargetOrientation,
 }
 
 fn default_manual_language() -> String {
@@ -543,11 +598,31 @@ impl Default for SubtitleSettings {
             manual_language: default_manual_language(),
             last_detected_language: None,
             audio_source: SubtitleAudioSource::default(),
+            position: SubtitlePosition::default(),
+            enter_animation: SubtitleAnimation::default(),
+            exit_animation: SubtitleAnimation::default(),
+            words_per_line: 0,
+            style: SubtitleStyle::default(),
+            target_orientation: SubtitleTargetOrientation::default(),
         }
     }
 }
 
 impl SubtitleSettings {
+    /// Indica se as legendas devem ser geradas/gravadas para o vídeo informado.
+    ///
+    /// Em gravação simples (`is_dual == false`), aplica sempre ao vídeo gravado.
+    pub fn applies_to_orientation(&self, is_dual: bool, is_vertical: bool) -> bool {
+        if !is_dual {
+            return true;
+        }
+        match self.target_orientation {
+            SubtitleTargetOrientation::Both => true,
+            SubtitleTargetOrientation::HorizontalOnly => !is_vertical,
+            SubtitleTargetOrientation::VerticalOnly => is_vertical,
+        }
+    }
+
     /// Normaliza códigos de idioma e garante ao menos uma saída ativa quando habilitado.
     pub fn sanitized(mut self) -> Self {
         self.manual_language = crate::subtitles::catalog::find_by_code(&self.manual_language)
@@ -560,6 +635,8 @@ impl SubtitleSettings {
                 .or_else(|| crate::subtitles::catalog::resolve_lid_code(code))
                 .map(|entry| entry.code.to_string())
         });
+
+        self.words_per_line = self.words_per_line.min(12);
 
         if self.enabled && !self.save_srt && !self.burn_in {
             self.save_srt = true;
@@ -865,6 +942,12 @@ mod tests {
                 manual_language: "en".to_string(),
                 last_detected_language: Some("pt".to_string()),
                 audio_source: SubtitleAudioSource::Microphone,
+                position: SubtitlePosition::Top,
+                enter_animation: SubtitleAnimation::Slide,
+                exit_animation: SubtitleAnimation::Fade,
+                words_per_line: 4,
+                style: SubtitleStyle::BoldYellow,
+                target_orientation: SubtitleTargetOrientation::VerticalOnly,
             },
             ..AppSettings::default()
         };
@@ -1158,6 +1241,8 @@ mod tests {
             manual_language: "xx-invalido".to_string(),
             last_detected_language: Some("yy".to_string()),
             audio_source: SubtitleAudioSource::Auto,
+            words_per_line: 99,
+            ..SubtitleSettings::default()
         }
         .sanitized();
 
@@ -1165,6 +1250,7 @@ mod tests {
         assert!(!invalid.burn_in);
         assert_eq!(invalid.manual_language, "pt");
         assert_eq!(invalid.last_detected_language, None);
+        assert_eq!(invalid.words_per_line, 12);
 
         let alias = SubtitleSettings {
             manual_language: "ZH".to_string(),
@@ -1178,6 +1264,49 @@ mod tests {
 
         let legacy: AppSettings = serde_json::from_str(r#"{"fps": 30}"#).unwrap();
         assert_eq!(legacy.subtitles, SubtitleSettings::default());
+
+        // Retrocompatibilidade com JSON v0.18.0 (sem os novos campos de aparência/orientação).
+        let legacy_sub: SubtitleSettings = serde_json::from_str(
+            r#"{"enabled": true, "save_srt": true, "burn_in": true, "manual_language": "pt"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_sub.position, SubtitlePosition::Bottom);
+        assert_eq!(legacy_sub.enter_animation, SubtitleAnimation::None);
+        assert_eq!(legacy_sub.exit_animation, SubtitleAnimation::None);
+        assert_eq!(legacy_sub.words_per_line, 0);
+        assert_eq!(legacy_sub.style, SubtitleStyle::Classic);
+        assert_eq!(
+            legacy_sub.target_orientation,
+            SubtitleTargetOrientation::Both
+        );
+    }
+
+    #[test]
+    fn subtitle_applies_to_orientation_respects_dual_mode() {
+        let mut settings = SubtitleSettings::default();
+
+        // Gravação simples ignora o filtro de orientação dual.
+        for target in [
+            SubtitleTargetOrientation::Both,
+            SubtitleTargetOrientation::HorizontalOnly,
+            SubtitleTargetOrientation::VerticalOnly,
+        ] {
+            settings.target_orientation = target;
+            assert!(settings.applies_to_orientation(false, false));
+            assert!(settings.applies_to_orientation(false, true));
+        }
+
+        settings.target_orientation = SubtitleTargetOrientation::Both;
+        assert!(settings.applies_to_orientation(true, false));
+        assert!(settings.applies_to_orientation(true, true));
+
+        settings.target_orientation = SubtitleTargetOrientation::HorizontalOnly;
+        assert!(settings.applies_to_orientation(true, false));
+        assert!(!settings.applies_to_orientation(true, true));
+
+        settings.target_orientation = SubtitleTargetOrientation::VerticalOnly;
+        assert!(!settings.applies_to_orientation(true, false));
+        assert!(settings.applies_to_orientation(true, true));
     }
 
     #[test]
