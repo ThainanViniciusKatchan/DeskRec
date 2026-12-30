@@ -89,6 +89,7 @@ fn system_loopback_records_aac() {
         system_volume: 1.0,
         session_start: None,
         offset_ms: 0,
+        subtitle_tap: None,
     };
 
     let session = audio::start(&request).expect("captura de áudio não iniciou");
@@ -169,6 +170,7 @@ fn both_sources_record_separate_files() {
         system_volume: 1.5,
         session_start: None,
         offset_ms: 0,
+        subtitle_tap: None,
     };
 
     eprintln!("microfone: {} · saída: {}", mics[0].name, outputs[0].name);

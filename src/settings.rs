@@ -485,6 +485,90 @@ impl RecordingLayout {
     }
 }
 
+/// Modo de definição do idioma para legendas automáticas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubtitleLanguageMode {
+    /// Detecta automaticamente o idioma falado com `tinylid`.
+    #[default]
+    Auto,
+    /// Fixa um idioma escolhido manualmente pelo usuário.
+    Manual,
+}
+
+/// Fonte de áudio enviada ao reconhecimento de legendas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubtitleAudioSource {
+    /// Mixa microfone e som do PC quando ambos estão ativos, ou usa a única fonte ativa.
+    #[default]
+    Auto,
+    /// Usa somente o microfone.
+    Microphone,
+    /// Usa somente o som do sistema (loopback).
+    System,
+}
+
+/// Preferências globais do sistema de legendas automáticas (`tinyasr`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubtitleSettings {
+    /// `true` = transcreve a fala durante a gravação.
+    pub enabled: bool,
+    /// `true` = salva arquivo de legenda `.srt` ao lado do vídeo.
+    pub save_srt: bool,
+    /// `true` = grava a legenda diretamente no vídeo via FFmpeg ao finalizar.
+    pub burn_in: bool,
+    /// Detecção automática ou idioma fixo manual.
+    pub language_mode: SubtitleLanguageMode,
+    /// Código do idioma fixo quando `language_mode == Manual`.
+    pub manual_language: String,
+    /// Último idioma identificado automaticamente (fallback em áudios curtos).
+    pub last_detected_language: Option<String>,
+    /// Qual fonte de áudio alimentar no reconhecimento quando ambas estão ativas.
+    pub audio_source: SubtitleAudioSource,
+}
+
+fn default_manual_language() -> String {
+    "pt".to_string()
+}
+
+impl Default for SubtitleSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            save_srt: true,
+            burn_in: false,
+            language_mode: SubtitleLanguageMode::default(),
+            manual_language: default_manual_language(),
+            last_detected_language: None,
+            audio_source: SubtitleAudioSource::default(),
+        }
+    }
+}
+
+impl SubtitleSettings {
+    /// Normaliza códigos de idioma e garante ao menos uma saída ativa quando habilitado.
+    pub fn sanitized(mut self) -> Self {
+        self.manual_language = crate::subtitles::catalog::find_by_code(&self.manual_language)
+            .or_else(|| crate::subtitles::catalog::resolve_lid_code(&self.manual_language))
+            .map(|entry| entry.code.to_string())
+            .unwrap_or_else(default_manual_language);
+
+        self.last_detected_language = self.last_detected_language.as_deref().and_then(|code| {
+            crate::subtitles::catalog::find_by_code(code)
+                .or_else(|| crate::subtitles::catalog::resolve_lid_code(code))
+                .map(|entry| entry.code.to_string())
+        });
+
+        if self.enabled && !self.save_srt && !self.burn_in {
+            self.save_srt = true;
+        }
+
+        self
+    }
+}
+
 /// Preferências que sobrevivem entre execuções.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -532,6 +616,8 @@ pub struct AppSettings {
     pub desktop_icons_view: DesktopIconViewMode,
     /// Preferências globais do modo de gravação vertical (9:16).
     pub vertical: VerticalSettings,
+    /// Preferências globais do sistema de legendas automáticas (`tinyasr`).
+    pub subtitles: SubtitleSettings,
 }
 
 impl Default for AppSettings {
@@ -564,6 +650,7 @@ impl Default for AppSettings {
             visible_desktop_icons: Vec::new(),
             desktop_icons_view: DesktopIconViewMode::List,
             vertical: VerticalSettings::default(),
+            subtitles: SubtitleSettings::default(),
         }
     }
 }
@@ -620,6 +707,7 @@ impl AppSettings {
         self.visible_desktop_icons =
             crate::shell::normalize_icon_names(&self.visible_desktop_icons);
         self.vertical = self.vertical.sanitized();
+        self.subtitles = self.subtitles.sanitized();
         self.mirror_from_active();
 
         self
@@ -769,6 +857,15 @@ mod tests {
                 split_image: Some(PathBuf::from(r"D:\imagens\banner.png")),
                 split_image_fit: VerticalSplitImageFit::Contain,
             },
+            subtitles: SubtitleSettings {
+                enabled: true,
+                save_srt: true,
+                burn_in: true,
+                language_mode: SubtitleLanguageMode::Manual,
+                manual_language: "en".to_string(),
+                last_detected_language: Some("pt".to_string()),
+                audio_source: SubtitleAudioSource::Microphone,
+            },
             ..AppSettings::default()
         };
 
@@ -845,6 +942,11 @@ mod tests {
             partial.vertical,
             VerticalSettings::default(),
             "modo vertical deve iniciar desligado com valores padrão"
+        );
+        assert_eq!(
+            partial.subtitles,
+            SubtitleSettings::default(),
+            "legendas automáticas devem iniciar desligadas com valores padrão"
         );
 
         // Volumes fora da faixa são limitados a 400%.
@@ -1044,6 +1146,38 @@ mod tests {
         let legacy: VerticalSettings = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
         assert_eq!(legacy.orientation(), RecordingOrientation::Vertical);
         assert!(!legacy.simultaneous);
+    }
+
+    #[test]
+    fn subtitle_settings_are_sanitized() {
+        let invalid = SubtitleSettings {
+            enabled: true,
+            save_srt: false,
+            burn_in: false,
+            language_mode: SubtitleLanguageMode::Manual,
+            manual_language: "xx-invalido".to_string(),
+            last_detected_language: Some("yy".to_string()),
+            audio_source: SubtitleAudioSource::Auto,
+        }
+        .sanitized();
+
+        assert!(invalid.save_srt, "habilitado precisa de ao menos uma saída");
+        assert!(!invalid.burn_in);
+        assert_eq!(invalid.manual_language, "pt");
+        assert_eq!(invalid.last_detected_language, None);
+
+        let alias = SubtitleSettings {
+            manual_language: "ZH".to_string(),
+            last_detected_language: Some("no".to_string()),
+            ..SubtitleSettings::default()
+        }
+        .sanitized();
+
+        assert_eq!(alias.manual_language, "zh-Hans");
+        assert_eq!(alias.last_detected_language.as_deref(), Some("no-Bokmål"));
+
+        let legacy: AppSettings = serde_json::from_str(r#"{"fps": 30}"#).unwrap();
+        assert_eq!(legacy.subtitles, SubtitleSettings::default());
     }
 
     #[test]

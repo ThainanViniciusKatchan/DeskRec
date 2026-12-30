@@ -43,6 +43,11 @@ fn timestamp_stem() -> String {
     )
 }
 
+/// Caminho do arquivo de legenda `.srt` associado ao vídeo.
+pub fn subtitle_path_for(video: &Path) -> PathBuf {
+    video.with_extension("srt")
+}
+
 /// Caminho final da gravação: `<dir>/deskrec-AAAAMMDD-HHMMSS.<ext>`, com sufixo
 /// numérico se o nome já existir (duas gravações no mesmo segundo).
 pub fn unique_output_path(dir: &Path, container: Container) -> PathBuf {
@@ -50,7 +55,7 @@ pub fn unique_output_path(dir: &Path, container: Container) -> PathBuf {
     let ext = container.extension();
     let mut path = dir.join(format!("{stem}.{ext}"));
     let mut suffix = 1;
-    while path.exists() {
+    while path.exists() || subtitle_path_for(&path).exists() {
         path = dir.join(format!("{stem}-{suffix}.{ext}"));
         suffix += 1;
     }
@@ -84,6 +89,9 @@ pub fn unique_dual_output_paths(dir: &Path, container: Container) -> DualOutputP
         if !horizontal.exists()
             && !vertical.exists()
             && !base.exists()
+            && !subtitle_path_for(&horizontal).exists()
+            && !subtitle_path_for(&vertical).exists()
+            && !subtitle_path_for(&base).exists()
             && !mic.exists()
             && !sys.exists()
         {

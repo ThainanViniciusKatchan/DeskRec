@@ -27,8 +27,8 @@ use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
 
 use super::{
-    AudioDevice, AudioHandle, AudioRequest, AudioRole, AudioSession, AudioSource, AudioSummary,
-    audio_path_for, wait_timeout,
+    AudioDevice, AudioHandle, AudioPcmChunk, AudioRequest, AudioRole, AudioSession, AudioSource,
+    AudioSummary, audio_path_for, wait_timeout,
 };
 use crate::encoder::ffmpeg::{ffmpeg_bin, ffmpeg_command};
 
@@ -151,6 +151,7 @@ pub fn start(request: &AudioRequest) -> Result<AudioSession> {
             gain,
             request.session_start,
             request.offset_ms,
+            request.subtitle_tap.clone(),
         ) {
             Ok(handle) => session.handles.push(handle),
             Err(err) => {
@@ -174,6 +175,7 @@ pub fn start(request: &AudioRequest) -> Result<AudioSession> {
     Ok(session)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_one(
     role: AudioRole,
     device_name: &str,
@@ -181,6 +183,7 @@ fn start_one(
     gain: f32,
     session_start: Option<Instant>,
     offset_ms: i32,
+    subtitle_tap: Option<Sender<AudioPcmChunk>>,
 ) -> Result<AudioHandle> {
     let source = match role {
         AudioRole::Microphone => AudioSource::Microphone,
@@ -234,6 +237,7 @@ fn start_one(
                 writer_end_at,
                 writer_stats,
                 gain,
+                subtitle_tap,
             )
         })
         .context("falha ao criar a thread de escrita de áudio")?;
@@ -453,9 +457,61 @@ fn write_silence_frames<W: Write>(
     Ok(written)
 }
 
+fn emit_silence_tap(
+    subtitle_tap: Option<&Sender<AudioPcmChunk>>,
+    role: AudioRole,
+    sample_rate: u32,
+    frame_offset: u64,
+    silence_frames: u64,
+) {
+    if let Some(tap) = subtitle_tap
+        && silence_frames > 0
+    {
+        let _ = tap.try_send(AudioPcmChunk {
+            role,
+            sample_rate,
+            frame_offset,
+            mono_samples: Vec::new(),
+            silence_frames,
+        });
+    }
+}
+
+fn emit_samples_tap(
+    subtitle_tap: Option<&Sender<AudioPcmChunk>>,
+    role: AudioRole,
+    spec: Spec,
+    frame_offset: u64,
+    slice: &[f32],
+    gain: f32,
+) {
+    let Some(tap) = subtitle_tap else {
+        return;
+    };
+    let channels = usize::from(spec.channels.max(1));
+    let frame_count = slice.len() / channels;
+    if frame_count == 0 {
+        return;
+    }
+    let inv_channels = 1.0 / channels as f32;
+    let mut mono = Vec::with_capacity(frame_count);
+    for frame in slice.chunks_exact(channels) {
+        let sum: f32 = frame.iter().copied().sum();
+        mono.push((sum * inv_channels * gain).clamp(-1.0, 1.0));
+    }
+    let _ = tap.try_send(AudioPcmChunk {
+        role,
+        sample_rate: spec.sample_rate,
+        frame_offset,
+        mono_samples: mono,
+        silence_frames: 0,
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pump_audio<W: Write>(
     writer: &mut W,
+    role: AudioRole,
     spec: Spec,
     blocks: &Receiver<AudioBlock>,
     recycle_tx: Option<&Sender<Vec<f32>>>,
@@ -464,6 +520,7 @@ fn pump_audio<W: Write>(
     end_at: &Mutex<Option<Instant>>,
     stats: &Stats,
     gain: f32,
+    subtitle_tap: Option<&Sender<AudioPcmChunk>>,
 ) -> Result<u64> {
     let mut bytes: Vec<u8> = Vec::with_capacity(4096);
     let mut silence: Vec<u8> = Vec::new();
@@ -485,8 +542,16 @@ fn pump_audio<W: Write>(
                     was_idle = false;
                     if target > frames_written as i64 {
                         let gap = target as u64 - frames_written;
-                        frames_written +=
+                        let written =
                             write_silence_frames(writer, &mut silence, gap, channels, rate, stats)?;
+                        emit_silence_tap(
+                            subtitle_tap,
+                            role,
+                            spec.sample_rate,
+                            frames_written,
+                            written,
+                        );
+                        frames_written += written;
                     } else if target < frames_written as i64 && frames_written == 0 {
                         frames_to_skip = (-target) as u64;
                     }
@@ -494,15 +559,31 @@ fn pump_audio<W: Write>(
                     was_idle = false;
                     if target > frames_written as i64 {
                         let gap = target as u64 - frames_written;
-                        frames_written +=
+                        let written =
                             write_silence_frames(writer, &mut silence, gap, channels, rate, stats)?;
+                        emit_silence_tap(
+                            subtitle_tap,
+                            role,
+                            spec.sample_rate,
+                            frames_written,
+                            written,
+                        );
+                        frames_written += written;
                     }
                 } else if target > (frames_written + rate / GAP_THRESHOLD_DIVISOR) as i64 {
                     // Lacuna real durante streaming contínuo (ex.: blocos descartados).
                     // Nunca compara `Instant::now()`, evitando silêncio espúrio por carga.
                     let gap = target as u64 - frames_written;
-                    frames_written +=
+                    let written =
                         write_silence_frames(writer, &mut silence, gap, channels, rate, stats)?;
+                    emit_silence_tap(
+                        subtitle_tap,
+                        role,
+                        spec.sample_rate,
+                        frames_written,
+                        written,
+                    );
+                    frames_written += written;
                 }
 
                 let total_frames = block.samples.len() as u64 / channels;
@@ -524,6 +605,7 @@ fn pump_audio<W: Write>(
                         .write_all(&bytes)
                         .context("falha ao enviar áudio para o ffmpeg")?;
 
+                    emit_samples_tap(subtitle_tap, role, spec, frames_written, slice, gain);
                     frames_written += slice.len() as u64 / channels;
                     stats
                         .written
@@ -543,8 +625,16 @@ fn pump_audio<W: Write>(
                 let safe_target = now_target - (rate / TIMEOUT_MARGIN_DIVISOR) as i64;
                 if safe_target > (frames_written + rate / GAP_THRESHOLD_DIVISOR) as i64 {
                     let gap = safe_target as u64 - frames_written;
-                    frames_written +=
+                    let written =
                         write_silence_frames(writer, &mut silence, gap, channels, rate, stats)?;
+                    emit_silence_tap(
+                        subtitle_tap,
+                        role,
+                        spec.sample_rate,
+                        frames_written,
+                        written,
+                    );
+                    frames_written += written;
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -560,7 +650,15 @@ fn pump_audio<W: Write>(
     let end_target = timeline_frames(stop_instant, anchor, offset_ms, rate);
     if end_target > frames_written as i64 {
         let tail = end_target as u64 - frames_written;
-        frames_written += write_silence_frames(writer, &mut silence, tail, channels, rate, stats)?;
+        let written = write_silence_frames(writer, &mut silence, tail, channels, rate, stats)?;
+        emit_silence_tap(
+            subtitle_tap,
+            role,
+            spec.sample_rate,
+            frames_written,
+            written,
+        );
+        frames_written += written;
     }
 
     Ok(frames_written)
@@ -579,6 +677,7 @@ fn write_aac(
     end_at: Arc<Mutex<Option<Instant>>>,
     stats: Arc<Stats>,
     gain: f32,
+    subtitle_tap: Option<Sender<AudioPcmChunk>>,
 ) -> Result<AudioSummary> {
     let mut child = ffmpeg_command()
         .args(["-hide_banner", "-loglevel", "error", "-y"])
@@ -613,6 +712,7 @@ fn write_aac(
 
     pump_audio(
         &mut stdin,
+        role,
         spec,
         &blocks,
         Some(&recycle_tx),
@@ -621,7 +721,9 @@ fn write_aac(
         &end_at,
         &stats,
         gain,
+        subtitle_tap.as_ref(),
     )?;
+    drop(subtitle_tap);
 
     let flush = stdin.flush();
     drop(stdin); // EOF: o ffmpeg fecha o .m4a
@@ -699,8 +801,20 @@ mod tests {
         let end_at = Mutex::new(Some(anchor + Duration::from_millis(100)));
         let stats = Stats::default();
         let mut out = Vec::new();
-        let frames =
-            pump_audio(&mut out, spec, &rx, None, anchor, 0, &end_at, &stats, 1.0).unwrap();
+        let frames = pump_audio(
+            &mut out,
+            AudioRole::Microphone,
+            spec,
+            &rx,
+            None,
+            anchor,
+            0,
+            &end_at,
+            &stats,
+            1.0,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(frames, 100, "nenhum silêncio espúrio deve ser inserido");
         let decoded = decode_f32le(&out);
@@ -727,8 +841,20 @@ mod tests {
         let end_at = Mutex::new(Some(anchor + Duration::from_millis(300)));
         let stats = Stats::default();
         let mut out = Vec::new();
-        let frames =
-            pump_audio(&mut out, spec, &rx, None, anchor, 0, &end_at, &stats, 1.0).unwrap();
+        let frames = pump_audio(
+            &mut out,
+            AudioRole::Microphone,
+            spec,
+            &rx,
+            None,
+            anchor,
+            0,
+            &end_at,
+            &stats,
+            1.0,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(frames, 300);
         let decoded = decode_f32le(&out);
@@ -759,7 +885,17 @@ mod tests {
         let stats = Stats::default();
         let mut out = Vec::new();
         let frames = pump_audio(
-            &mut out, spec, &rx, None, anchor, -100, &end_at, &stats, 1.0,
+            &mut out,
+            AudioRole::Microphone,
+            spec,
+            &rx,
+            None,
+            anchor,
+            -100,
+            &end_at,
+            &stats,
+            1.0,
+            None,
         )
         .unwrap();
 
@@ -787,13 +923,92 @@ mod tests {
         let end_at = Mutex::new(Some(anchor + Duration::from_millis(50)));
         let stats = Stats::default();
         let mut out = Vec::new();
-        let frames =
-            pump_audio(&mut out, spec, &rx, None, anchor, 100, &end_at, &stats, 1.0).unwrap();
+        let frames = pump_audio(
+            &mut out,
+            AudioRole::Microphone,
+            spec,
+            &rx,
+            None,
+            anchor,
+            100,
+            &end_at,
+            &stats,
+            1.0,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(frames, 150);
         let decoded = decode_f32le(&out);
         assert!(decoded[..100].iter().all(|&s| s == 0.0));
         assert!(decoded[100..150].iter().all(|&s| (s - 0.4).abs() < 1e-6));
+    }
+
+    #[test]
+    fn subtitle_tap_receives_aligned_mono_gain_and_silence() {
+        let spec = Spec {
+            sample_rate: 1000,
+            channels: 2,
+        };
+        let anchor = Instant::now();
+        let (tx, rx) = bounded(4);
+        let (tap_tx, tap_rx) = bounded(16);
+
+        // 20 quadros estéreo começando em t = 50 ms: L=0.2, R=0.6 -> mono 0.4 * ganho 2.0 = 0.8.
+        let mut samples = Vec::with_capacity(40);
+        for _ in 0..20 {
+            samples.push(0.2);
+            samples.push(0.6);
+        }
+        tx.send(AudioBlock {
+            samples,
+            captured_at: anchor + Duration::from_millis(50),
+        })
+        .unwrap();
+        drop(tx);
+
+        let end_at = Mutex::new(Some(anchor + Duration::from_millis(100)));
+        let stats = Stats::default();
+        let mut out = Vec::new();
+        let frames = pump_audio(
+            &mut out,
+            AudioRole::System,
+            spec,
+            &rx,
+            None,
+            anchor,
+            0,
+            &end_at,
+            &stats,
+            2.0,
+            Some(&tap_tx),
+        )
+        .unwrap();
+        drop(tap_tx);
+
+        assert_eq!(frames, 100);
+        let chunks: Vec<AudioPcmChunk> = tap_rx.iter().collect();
+        assert_eq!(chunks.len(), 3);
+
+        assert_eq!(chunks[0].role, AudioRole::System);
+        assert_eq!(chunks[0].sample_rate, 1000);
+        assert_eq!(chunks[0].frame_offset, 0);
+        assert!(chunks[0].mono_samples.is_empty());
+        assert_eq!(chunks[0].silence_frames, 50);
+
+        assert_eq!(chunks[1].frame_offset, 50);
+        assert_eq!(chunks[1].silence_frames, 0);
+        assert_eq!(chunks[1].mono_samples.len(), 20);
+        assert!(
+            chunks[1]
+                .mono_samples
+                .iter()
+                .all(|&s| (s - 0.8).abs() < 1e-6)
+        );
+
+        assert_eq!(chunks[2].frame_offset, 70);
+        assert!(chunks[2].mono_samples.is_empty());
+        assert_eq!(chunks[2].silence_frames, 30);
     }
 
     #[test]
@@ -813,8 +1028,20 @@ mod tests {
         let end_at = Mutex::new(Some(anchor + Duration::from_millis(200)));
         let stats = Stats::default();
         let mut out = Vec::new();
-        let frames =
-            pump_audio(&mut out, spec, &rx, None, anchor, 0, &end_at, &stats, 1.0).unwrap();
+        let frames = pump_audio(
+            &mut out,
+            AudioRole::Microphone,
+            spec,
+            &rx,
+            None,
+            anchor,
+            0,
+            &end_at,
+            &stats,
+            1.0,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(frames, 200);
         let decoded = decode_f32le(&out);

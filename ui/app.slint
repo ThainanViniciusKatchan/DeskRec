@@ -17,6 +17,13 @@ export struct DesktopIconItem {
     visible: bool,
 }
 
+export struct SubtitleLanguageItem {
+    code: string,
+    name: string,
+    details: string,
+    installed: bool,
+}
+
 // ---------- COMPONENTES BASE ----------
 
 component Card inherits Rectangle {
@@ -1414,7 +1421,7 @@ export component AppWindow inherits Window {
 
     // Navegação interna da tela de configurações (somente UI)
     private property <int> layout-section: 0;   // 0 = Vídeo, 1 = Áudio, 2 = Qualidade
-    private property <int> general-section: 0;  // 0 = Pasta de saída, 1 = Modo vertical, 2 = Durante a gravação
+    private property <int> general-section: 0;  // 0 = Pasta de saída, 1 = Modo vertical, 2 = Durante a gravação, 3 = Legendas automáticas
     private property <bool> bg-advanced-open: false;
     private property <bool> audio-advanced-open: false;
     private property <bool> quality-advanced-open: false;
@@ -1482,6 +1489,7 @@ export component AppWindow inherits Window {
     in-out property <string> output-dir: "";
     in-out property <string> elapsed-text: "00:00:00";
     in-out property <bool> recording: false;
+    in-out property <bool> finalizing: false;
     in-out property <string> status-text: "Pronto.";
     in-out property <int> dropped-frames: 0;
     in-out property <bool> hide-desktop-icons-on-record: false;
@@ -1516,6 +1524,22 @@ export component AppWindow inherits Window {
     // 0 = Preencher (cortar), 1 = Ajustar inteira
     in-out property <int> vertical-split-image-fit: 0;
 
+    // ---------- legendas automáticas (TinyASR) ----------
+    in-out property <bool> subtitles-enabled: false;
+    in-out property <bool> subtitles-save-srt: true;
+    in-out property <bool> subtitles-burn-in: false;
+    in-out property <bool> subtitles-auto-language: true;
+    in-out property <string> subtitles-manual-language: "pt";
+    in-out property <string> subtitles-manual-language-name: "Português";
+    // 0 = Mix (Mic + PC), 1 = Só microfone, 2 = Só som do PC
+    in-out property <int> subtitles-audio-source: 0;
+    in-out property <string> subtitles-language-search: "";
+    in-out property <[SubtitleLanguageItem]> subtitle-languages: [];
+    in-out property <string> subtitles-model-status: "";
+    in-out property <bool> subtitles-models-ready: false;
+    in-out property <bool> subtitles-downloading: false;
+    in-out property <string> subtitles-detected-badge: "";
+
     callback start-clicked();
     callback stop-clicked();
     callback browse-clicked();
@@ -1545,6 +1569,10 @@ export component AppWindow inherits Window {
     callback dual-preview-changed();
     callback vertical-split-image-browse-clicked();
     callback vertical-split-image-clear-clicked();
+    callback subtitles-settings-changed();
+    callback subtitles-language-selected(string);
+    callback subtitles-language-search-changed(string);
+    callback subtitles-download-models-clicked();
 
     VerticalLayout {
         padding: Tokens.space-lg;
@@ -1649,6 +1677,17 @@ export component AppWindow inherits Window {
                     }
                 }
 
+                if root.subtitles-enabled : ActionButton {
+                    text: "Legendas";
+                    variant: 3;
+                    height: 36px;
+                    clicked => {
+                        root.settings-tab = 1;
+                        root.general-section = 3;
+                        root.page = 1;
+                    }
+                }
+
                 ActionButton {
                     text: "Configurações";
                     height: 36px;
@@ -1748,6 +1787,18 @@ export component AppWindow inherits Window {
                                 root.settings-tab = 1;
                                 root.general-section = 1;
                                 root.page = 1;
+                            }
+                        }
+
+                        QuickToggle {
+                            horizontal-stretch: 1;
+                            label: "Legendas";
+                            icon-commands: "M 1.8 3.2 L 12.2 3.2 L 12.2 10.8 L 1.8 10.8 Z M 4 6.2 L 7.2 6.2 M 8.8 6.2 L 10 6.2 M 4 8.6 L 6 8.6 M 7.4 8.6 L 10 8.6";
+                            active: root.subtitles-enabled;
+                            interactive: !root.recording;
+                            clicked => {
+                                root.subtitles-enabled = !root.subtitles-enabled;
+                                root.subtitles-settings-changed();
                             }
                         }
                     }
@@ -1902,7 +1953,9 @@ export component AppWindow inherits Window {
                                 }
 
                                 Text {
-                                    text: root.recording ? "Parar gravação" : "Iniciar gravação";
+                                    text: root.finalizing
+                                        ? "Finalizando…"
+                                        : (root.recording ? "Parar gravação" : "Iniciar gravação");
                                     color: root.recording ? Tokens.danger-text : Tokens.on-accent;
                                     font-size: Tokens.font-title;
                                     font-weight: 600;
@@ -1911,7 +1964,8 @@ export component AppWindow inherits Window {
                             }
 
                             rec-ta := TouchArea {
-                                mouse-cursor: pointer;
+                                enabled: !root.finalizing;
+                                mouse-cursor: root.finalizing ? default : pointer;
                                 clicked => {
                                     if root.recording {
                                         root.stop-clicked();
@@ -2942,7 +2996,7 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // ========== ABA 1: GERAL E SAÍDA (3 CATEGORIAS CLARAS) ==========
+            // ========== ABA 1: GERAL E SAÍDA (4 CATEGORIAS CLARAS) ==========
             if root.settings-tab == 1 : HorizontalLayout {
                 vertical-stretch: 1;
                 spacing: Tokens.space-md;
@@ -2985,6 +3039,19 @@ export component AppWindow inherits Window {
                                     : parent.record-active-count + " opções ativas");
                             active: root.general-section == 2;
                             clicked => { root.general-section = 2; }
+                        }
+
+                        SidebarNavItem {
+                            title: "Legendas automáticas";
+                            subtitle: !root.subtitles-enabled
+                                ? "Desligado"
+                                : ((root.subtitles-auto-language ? "Auto" : root.subtitles-manual-language-name)
+                                    + " · "
+                                    + (root.subtitles-save-srt && root.subtitles-burn-in
+                                        ? ".srt + vídeo"
+                                        : (root.subtitles-burn-in ? "no vídeo" : ".srt")));
+                            active: root.general-section == 3;
+                            clicked => { root.general-section = 3; }
                         }
                     }
                 }
@@ -3789,6 +3856,278 @@ export component AppWindow inherits Window {
                                     checked <=> root.block-notifications-on-record;
                                     interactive: !root.recording;
                                     toggled => { root.notifications-block-toggled(); }
+                                }
+                            }
+                        }
+
+                        // ---------- CATEGORIA 3: LEGENDAS AUTOMÁTICAS ----------
+                        if root.general-section == 3 : VerticalLayout {
+                            spacing: Tokens.space-md;
+
+                            Card {
+                                VerticalLayout {
+                                    padding: Tokens.space-lg;
+                                    spacing: Tokens.space-md;
+
+                                    SectionTitle { text: "Legendas automáticas durante a gravação"; }
+
+                                    SettingToggleRow {
+                                        title: "Ativar legendas automáticas";
+                                        description: "Transcreve a fala em segundo plano usando o modelo local TinyASR.";
+                                        checked <=> root.subtitles-enabled;
+                                        interactive: !root.recording;
+                                        toggled => { root.subtitles-settings-changed(); }
+                                    }
+
+                                    if root.subtitles-enabled && root.audio-mode == 0 : WarningBanner {
+                                        message: "Nenhuma fonte de áudio ativa no layout. Ative Microfone ou Som do PC para transcrever.";
+                                    }
+
+                                    if root.subtitles-enabled : VerticalLayout {
+                                        spacing: Tokens.space-md;
+
+                                        Divider {}
+
+                                        SettingToggleRow {
+                                            title: "Salvar arquivo de legenda (.srt)";
+                                            description: "Gera um arquivo .srt sincronizado ao lado do vídeo gravado.";
+                                            checked <=> root.subtitles-save-srt;
+                                            interactive: !root.recording;
+                                            toggled => {
+                                                if !root.subtitles-save-srt && !root.subtitles-burn-in {
+                                                    root.subtitles-burn-in = true;
+                                                }
+                                                root.subtitles-settings-changed();
+                                            }
+                                        }
+
+                                        Divider {}
+
+                                        SettingToggleRow {
+                                            title: "Gravar legenda diretamente no vídeo";
+                                            description: "Aplica as legendas no vídeo via FFmpeg ao finalizar (re-codifica ao parar).";
+                                            checked <=> root.subtitles-burn-in;
+                                            interactive: !root.recording;
+                                            toggled => {
+                                                if !root.subtitles-burn-in && !root.subtitles-save-srt {
+                                                    root.subtitles-save-srt = true;
+                                                }
+                                                root.subtitles-settings-changed();
+                                            }
+                                        }
+
+                                        if root.audio-mode == 3 : VerticalLayout {
+                                            spacing: Tokens.space-sm;
+
+                                            Divider {}
+
+                                            FieldLabel { text: "Fonte de áudio para transcrição"; }
+
+                                            HorizontalLayout {
+                                                height: 32px;
+                                                spacing: Tokens.space-sm;
+
+                                                Chip {
+                                                    horizontal-stretch: 1;
+                                                    label: "Mix (Mic + PC)";
+                                                    active: root.subtitles-audio-source == 0;
+                                                    interactive: !root.recording;
+                                                    clicked => {
+                                                        root.subtitles-audio-source = 0;
+                                                        root.subtitles-settings-changed();
+                                                    }
+                                                }
+
+                                                Chip {
+                                                    horizontal-stretch: 1;
+                                                    label: "Só microfone";
+                                                    active: root.subtitles-audio-source == 1;
+                                                    interactive: !root.recording;
+                                                    clicked => {
+                                                        root.subtitles-audio-source = 1;
+                                                        root.subtitles-settings-changed();
+                                                    }
+                                                }
+
+                                                Chip {
+                                                    horizontal-stretch: 1;
+                                                    label: "Só som do PC";
+                                                    active: root.subtitles-audio-source == 2;
+                                                    interactive: !root.recording;
+                                                    clicked => {
+                                                        root.subtitles-audio-source = 2;
+                                                        root.subtitles-settings-changed();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.subtitles-enabled : Card {
+                                VerticalLayout {
+                                    padding: Tokens.space-lg;
+                                    spacing: Tokens.space-md;
+
+                                    SectionTitle { text: "Idioma"; }
+
+                                    HorizontalLayout {
+                                        height: 32px;
+                                        spacing: Tokens.space-sm;
+
+                                        Chip {
+                                            horizontal-stretch: 1;
+                                            label: "Automático (detectar)";
+                                            active: root.subtitles-auto-language;
+                                            interactive: !root.recording;
+                                            clicked => {
+                                                if !root.subtitles-auto-language {
+                                                    root.subtitles-auto-language = true;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+                                        }
+
+                                        Chip {
+                                            horizontal-stretch: 1;
+                                            label: "Idioma fixo";
+                                            active: !root.subtitles-auto-language;
+                                            interactive: !root.recording;
+                                            clicked => {
+                                                if root.subtitles-auto-language {
+                                                    root.subtitles-auto-language = false;
+                                                    root.subtitles-settings-changed();
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Text {
+                                        text: root.subtitles-auto-language
+                                            ? "Identifica automaticamente o idioma falado com tinylid e baixa o pacote correspondente sob demanda."
+                                            : ("Idioma fixo: " + root.subtitles-manual-language-name + " (" + root.subtitles-manual-language + ").");
+                                        color: Tokens.text-muted;
+                                        font-size: Tokens.font-micro;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if !root.subtitles-auto-language : VerticalLayout {
+                                        spacing: Tokens.space-sm;
+
+                                        HorizontalLayout {
+                                            height: 32px;
+                                            spacing: Tokens.space-sm;
+
+                                            LineEdit {
+                                                horizontal-stretch: 1;
+                                                text <=> root.subtitles-language-search;
+                                                placeholder-text: "Pesquisar idioma…";
+                                                enabled: !root.recording;
+                                                edited(text) => {
+                                                    sub-lang-sv.content-y = 0px;
+                                                    root.subtitles-language-search-changed(text);
+                                                }
+                                                key-pressed(event) => {
+                                                    if (event.text == Key.Escape && root.subtitles-language-search != "") {
+                                                        root.subtitles-language-search = "";
+                                                        sub-lang-sv.content-y = 0px;
+                                                        root.subtitles-language-search-changed("");
+                                                        return accept;
+                                                    }
+                                                    return reject;
+                                                }
+                                            }
+
+                                            if root.subtitles-language-search != "" : ActionButton {
+                                                text: "×";
+                                                variant: 3;
+                                                width: 32px;
+                                                height: 32px;
+                                                enabled: !root.recording;
+                                                clicked => {
+                                                    root.subtitles-language-search = "";
+                                                    sub-lang-sv.content-y = 0px;
+                                                    root.subtitles-language-search-changed("");
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            height: 168px;
+                                            border-radius: Tokens.radius-md;
+                                            border-width: 1px;
+                                            border-color: Tokens.border-subtle;
+                                            background: Tokens.bg-app;
+                                            clip: true;
+
+                                            sub-lang-sv := ScrollView {
+                                                x: Tokens.space-xs;
+                                                y: Tokens.space-xs;
+                                                width: parent.width - 8px;
+                                                height: parent.height - 8px;
+                                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                                                VerticalLayout {
+                                                    alignment: start;
+                                                    spacing: Tokens.space-xs;
+                                                    padding-right: Tokens.space-md;
+
+                                                    if root.subtitle-languages.length == 0 : Text {
+                                                        text: "Nenhum idioma encontrado.";
+                                                        color: Tokens.text-muted;
+                                                        font-size: Tokens.font-micro;
+                                                        height: 36px;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+
+                                                    for item in root.subtitle-languages : SourceRow {
+                                                        name: item.name;
+                                                        details: item.details;
+                                                        selected: item.code == root.subtitles-manual-language;
+                                                        interactive: !root.recording;
+                                                        clicked => {
+                                                            root.subtitles-language-selected(item.code);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.subtitles-enabled : Card {
+                                VerticalLayout {
+                                    padding: Tokens.space-lg;
+                                    spacing: Tokens.space-md;
+
+                                    SectionTitle { text: "Modelos de transcrição (TinyASR)"; }
+
+                                    Text {
+                                        text: root.subtitles-model-status;
+                                        color: root.subtitles-models-ready ? Tokens.live : Tokens.text-secondary;
+                                        font-size: Tokens.font-micro;
+                                        wrap: word-wrap;
+                                    }
+
+                                    HorizontalLayout {
+                                        height: 32px;
+                                        spacing: Tokens.space-sm;
+
+                                        ActionButton {
+                                            text: root.subtitles-downloading
+                                                ? "Baixando…"
+                                                : (root.subtitles-models-ready ? "Modelos prontos" : "Baixar modelos agora");
+                                            variant: root.subtitles-models-ready ? 0 : 1;
+                                            height: 32px;
+                                            enabled: !root.recording && !root.subtitles-downloading && !root.subtitles-models-ready;
+                                            clicked => { root.subtitles-download-models-clicked(); }
+                                        }
+
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
                                 }
                             }
                         }

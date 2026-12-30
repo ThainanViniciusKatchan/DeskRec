@@ -49,9 +49,14 @@ use deskrec::segmentation::{self, MatteSink, MatteStats, SegmentationConfig, Sha
 use deskrec::settings::{
     AppSettings, BackgroundRemoval, BackgroundRemovalMode, CameraCorner, CameraOverlay,
     CaptureSource, DesktopIconViewMode, RecordingLayout, RecordingOrientation, SegmentationQuality,
-    VerticalPipStyle, VerticalSettings, VerticalSplitImageFit, VerticalSplitSource,
+    SubtitleAudioSource, SubtitleLanguageMode, SubtitleSettings, VerticalPipStyle,
+    VerticalSettings, VerticalSplitImageFit, VerticalSplitSource,
 };
 use deskrec::shell::{self, DesktopIcons};
+use deskrec::subtitles::{
+    self, BurnInOptions, SrtLayout, SubtitleSession, SubtitleSessionConfig, SubtitleStatusEvent,
+    catalog as subtitle_catalog,
+};
 use deskrec::vertical::{
     self, CursorLocator, DualSink, SplitImageSlot, StaticImage, SystemCursorLocator, VerticalSink,
 };
@@ -62,7 +67,7 @@ use slint::{
 
 use crate::{
     AppWindow, BgRemovalPreviewWindow, DesktopIconItem, FloatingWidget, LayoutItem, MonitorItem,
-    TrayIcon,
+    SubtitleLanguageItem, TrayIcon,
 };
 
 /// Largura lógica configurada no `FloatingWidget` (`ui/app.slint`).
@@ -184,6 +189,46 @@ struct AudioSlot {
     stopped: bool,
 }
 
+/// Sessão ativa de legendas durante uma gravação.
+struct ActiveSubtitles {
+    session: SubtitleSession,
+    events: crossbeam_channel::Receiver<SubtitleStatusEvent>,
+    settings: SubtitleSettings,
+    codec: VideoCodec,
+    max_threads: Option<u32>,
+}
+
+/// Trabalho entregue para `finalize_recording_files` concluir as legendas.
+struct SubtitleJob {
+    session: SubtitleSession,
+    settings: SubtitleSettings,
+    codec: VideoCodec,
+    max_threads: Option<u32>,
+}
+
+/// Resultado da finalização de gravação (incluindo eventual idioma auto-detectado).
+struct FinalizeOutcome {
+    message: String,
+    error: Option<String>,
+    detected_language: Option<String>,
+}
+
+/// Último idioma identificado automaticamente pelo `tinylid` nesta execução.
+static LAST_DETECTED_SUBTITLE_LANG: Mutex<Option<String>> = Mutex::new(None);
+
+fn cached_last_detected_lang() -> Option<String> {
+    LAST_DETECTED_SUBTITLE_LANG
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+fn set_cached_last_detected_lang(lang: Option<String>) {
+    if let Ok(mut guard) = LAST_DETECTED_SUBTITLE_LANG.lock() {
+        *guard = lang;
+    }
+}
+
 pub fn run() -> Result<()> {
     let ui = AppWindow::new().context("falha ao criar a janela do Slint")?;
     let tray = TrayIcon::new().context("falha ao criar o ícone da bandeja do sistema")?;
@@ -268,6 +313,10 @@ pub fn run() -> Result<()> {
     ui.set_floating_widget_on_record(settings.floating_widget_on_record);
     ui.set_block_notifications_on_record(settings.block_notifications_on_record);
     ui.set_desktop_icons_view_mode(desktop_icons_view_index(settings.desktop_icons_view));
+    set_cached_last_detected_lang(settings.subtitles.last_detected_language.clone());
+    apply_subtitle_settings(&ui, &settings.subtitles);
+    refresh_subtitle_languages(&ui, "");
+    refresh_subtitle_model_status(&ui, settings.subtitles.last_detected_language.as_deref());
     let split_image_slot = SplitImageSlot::new();
     apply_vertical_settings(&ui, &settings.vertical);
     load_and_apply_split_image(
@@ -319,6 +368,7 @@ pub fn run() -> Result<()> {
     let recording_container = Rc::new(Cell::new(0));
     let recording_separate = Rc::new(Cell::new(true));
     let audio_slot: Rc<RefCell<Option<Arc<Mutex<AudioSlot>>>>> = Rc::new(RefCell::new(None));
+    let active_subtitles: Rc<RefCell<Option<ActiveSubtitles>>> = Rc::new(RefCell::new(None));
     let stats: Rc<RefCell<Option<SessionStats>>> = Rc::new(RefCell::new(None));
     // Origem do cronômetro; `None` quando não há gravação em andamento.
     let session_start: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
@@ -587,6 +637,7 @@ pub fn run() -> Result<()> {
         let system_devices = system_devices.clone();
         let session = session.clone();
         let audio_slot = audio_slot.clone();
+        let active_subtitles = active_subtitles.clone();
         let stats = stats.clone();
         let session_start = session_start.clone();
         let preview_client = preview_client.clone();
@@ -750,6 +801,9 @@ pub fn run() -> Result<()> {
                             RecordingSession::Single {
                                 handle,
                                 metrics: active_metrics.clone(),
+                                width: out_width,
+                                height: out_height,
+                                is_vertical: false,
                             },
                             clock,
                             session_stats,
@@ -847,6 +901,9 @@ pub fn run() -> Result<()> {
                             RecordingSession::Single {
                                 handle,
                                 metrics: active_metrics.clone(),
+                                width: vertical::VERTICAL_WIDTH,
+                                height: vertical::VERTICAL_HEIGHT,
+                                is_vertical: true,
                             },
                             clock,
                             session_stats,
@@ -1041,6 +1098,8 @@ pub fn run() -> Result<()> {
                                 horizontal: h_handle,
                                 vertical: v_handle,
                                 metrics: active_metrics.clone(),
+                                h_width,
+                                h_height,
                             },
                             shared_clock,
                             session_stats,
@@ -1171,6 +1230,47 @@ pub fn run() -> Result<()> {
             recording_separate.set(ui.get_audio_separate());
 
             let source = audio_source_from_index(ui.get_audio_mode());
+            let last_detected = cached_last_detected_lang();
+            let subtitle_settings = subtitle_settings_from_ui(&ui, last_detected.as_deref());
+            let mut subtitle_start_note = String::new();
+            let subtitle_audio_tap = if subtitle_settings.enabled && source.is_enabled() {
+                let sub_config = SubtitleSessionConfig {
+                    language_mode: subtitle_settings.language_mode,
+                    manual_language: subtitle_settings.manual_language.clone(),
+                    last_detected_language: subtitle_settings.last_detected_language.clone(),
+                    audio_source: subtitle_settings.audio_source,
+                    active_audio_source: source,
+                    threads: 2,
+                };
+                match SubtitleSession::start(sub_config) {
+                    Ok((sub_session, sub_tx, sub_events)) => {
+                        let max_threads = if orientation == RecordingOrientation::Both {
+                            Some(dual_software_threads())
+                        } else {
+                            None
+                        };
+                        *active_subtitles.borrow_mut() = Some(ActiveSubtitles {
+                            session: sub_session,
+                            events: sub_events,
+                            settings: subtitle_settings.clone(),
+                            codec,
+                            max_threads,
+                        });
+                        subtitle_start_note = " · legenda: iniciando…".to_string();
+                        Some(sub_tx)
+                    }
+                    Err(err) => {
+                        log::warn!("falha ao iniciar legendas automáticas: {err}");
+                        subtitle_start_note = format!(" · legenda indisponível: {err}");
+                        None
+                    }
+                }
+            } else {
+                if subtitle_settings.enabled && !source.is_enabled() {
+                    subtitle_start_note = " · legenda ignorada (áudio desligado)".to_string();
+                }
+                None
+            };
             let audio_channel = if source.is_enabled() {
                 Some(mpsc::channel::<Option<Instant>>())
             } else {
@@ -1227,6 +1327,9 @@ pub fn run() -> Result<()> {
                     if let Some(handle) = session.borrow_mut().take() {
                         let _ = handle.abort();
                     }
+                    if let Some(sub) = active_subtitles.borrow_mut().take() {
+                        sub.session.abort();
+                    }
                     *stats.borrow_mut() = None;
                     *session_start.borrow_mut() = None;
                     ui.set_preview_loading(false);
@@ -1280,6 +1383,7 @@ pub fn run() -> Result<()> {
                     system_volume: ui.get_sys_volume() / 100.0,
                     session_start: None,
                     offset_ms: ui.get_audio_offset_ms().round().clamp(-500.0, 500.0) as i32,
+                    subtitle_tap: subtitle_audio_tap,
                 };
 
                 let slot = Arc::new(Mutex::new(AudioSlot::default()));
@@ -1360,7 +1464,7 @@ pub fn run() -> Result<()> {
             }
             ui.set_status_text(
                 format!(
-                    "Gravando {}{vertical_note}{overlay_note}{floating_note}",
+                    "Gravando {}{vertical_note}{overlay_note}{floating_note}{subtitle_start_note}",
                     target.label(),
                 )
                 .into(),
@@ -1374,6 +1478,7 @@ pub fn run() -> Result<()> {
                 let session = session.clone();
                 let capture_worker = capture_worker.clone();
                 let audio_slot = audio_slot.clone();
+                let active_subtitles = active_subtitles.clone();
                 let session_start = session_start.clone();
                 let stats = stats.clone();
                 let capture_events = capture_events.clone();
@@ -1416,6 +1521,47 @@ pub fn run() -> Result<()> {
 
                     if let Some(stats) = stats.borrow().as_ref() {
                         ui.set_dropped_frames(stats.dropped() as i32);
+                    }
+
+                    let mut sub_events = Vec::new();
+                    if let Ok(guard) = active_subtitles.try_borrow()
+                        && let Some(sub) = guard.as_ref()
+                    {
+                        while let Ok(ev) = sub.events.try_recv() {
+                            sub_events.push(ev);
+                        }
+                    }
+                    for ev in sub_events {
+                        match ev {
+                            SubtitleStatusEvent::LoadingModels(msg) => {
+                                update_subtitle_status_note(&ui, &msg);
+                            }
+                            SubtitleStatusEvent::DetectingLanguage => {
+                                update_subtitle_status_note(&ui, "detectando idioma…");
+                            }
+                            SubtitleStatusEvent::LanguageSelected {
+                                code,
+                                label,
+                                automatic,
+                                confidence,
+                            } => {
+                                if automatic {
+                                    set_cached_last_detected_lang(Some(code));
+                                }
+                                let note = match (automatic, confidence) {
+                                    (true, Some(p)) => {
+                                        format!("{label} (auto, {:.0}%)", p * 100.0)
+                                    }
+                                    (true, None) => format!("{label} (auto)"),
+                                    (false, _) => label,
+                                };
+                                update_subtitle_status_note(&ui, &note);
+                            }
+                            SubtitleStatusEvent::Warning(msg) => {
+                                update_subtitle_status_note(&ui, &msg);
+                            }
+                            SubtitleStatusEvent::LiveText(_) => {}
+                        }
                     }
 
                     let mut events_list = Vec::new();
@@ -1463,6 +1609,7 @@ pub fn run() -> Result<()> {
                                 }
                                 let worker = capture_worker.borrow_mut().take();
                                 let audio = take_audio_for_stop(&audio_slot, Instant::now());
+                                let sub_abort = active_subtitles.borrow_mut().take();
                                 ui.set_status_text("Cancelando captura…".into());
 
                                 let weak_ui = ui.as_weak();
@@ -1489,6 +1636,9 @@ pub fn run() -> Result<()> {
                                     }
                                     if let Some(audio) = audio {
                                         audio.abort();
+                                    }
+                                    if let Some(sub) = sub_abort {
+                                        sub.session.abort();
                                     }
                                     let _ = handle.abort();
 
@@ -1571,6 +1721,10 @@ pub fn run() -> Result<()> {
         let recording_separate = recording_separate.clone();
         let session = session.clone();
         let audio_slot = audio_slot.clone();
+        let active_subtitles = active_subtitles.clone();
+        let layouts = layouts.clone();
+        let active = active.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
         let stats = stats.clone();
         let session_start = session_start.clone();
         let preview_dirty = preview_dirty.clone();
@@ -1604,6 +1758,12 @@ pub fn run() -> Result<()> {
             // A thread de captura fecha a fonte e a câmera antes do arquivo.
             let capture_worker = capture_worker.borrow_mut().take();
             let audio_session = take_audio_for_stop(&audio_slot, stop_at);
+            let subtitle_job = active_subtitles.borrow_mut().take().map(|sub| SubtitleJob {
+                session: sub.session,
+                settings: sub.settings,
+                codec: sub.codec,
+                max_threads: sub.max_threads,
+            });
             // Formato escolhido no início: o layout pode ter sido trocado depois.
             let separate = recording_separate.get();
             let container = if recording_container.get() == 1 {
@@ -1616,6 +1776,7 @@ pub fn run() -> Result<()> {
             *session_start.borrow_mut() = None;
             *stats.borrow_mut() = None;
 
+            ui.set_finalizing(true);
             ui.set_status_text("Finalizando gravação (fechando os arquivos)…".into());
 
             // Fechar stdin/wait do ffmpeg e o mux podem levar centenas de ms:
@@ -1628,8 +1789,11 @@ pub fn run() -> Result<()> {
             let floating_visible = floating_visible.clone();
             let desktop_icons = Arc::clone(&desktop_icons);
             let stopping = stopping.clone();
+            let settings_snapshot =
+                settings_from_ui(&ui, &layouts, active.get(), &desktop_icon_entries);
             std::thread::spawn(move || {
-                let (message, error) = finalize_recording_files(
+                let progress_ui = weak_ui.clone();
+                let outcome = finalize_recording_files(
                     capture_worker,
                     &desktop_icons,
                     audio_session,
@@ -1637,7 +1801,28 @@ pub fn run() -> Result<()> {
                     separate,
                     container,
                     stop_at,
+                    subtitle_job,
+                    &move |msg| {
+                        let text = msg.to_string();
+                        let target_ui = progress_ui.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = target_ui.upgrade() {
+                                ui.set_status_text(text.into());
+                            }
+                        });
+                    },
                 );
+
+                if let Some(lang) = outcome.detected_language.as_deref()
+                    && let Some(mut snapshot) = settings_snapshot
+                {
+                    snapshot.subtitles.last_detected_language = Some(lang.to_string());
+                    snapshot = snapshot.sanitized();
+                    let _guard = SAVE_LOCK.lock();
+                    if let Err(err) = snapshot.save() {
+                        log::warn!("falha ao salvar idioma detectado: {err}");
+                    }
+                }
 
                 let _ = slint::invoke_from_event_loop(move || {
                     stopping.store(false, Ordering::Release);
@@ -1670,14 +1855,20 @@ pub fn run() -> Result<()> {
                     }
 
                     let Some(ui) = weak_ui.upgrade() else { return };
+                    ui.set_finalizing(false);
                     ui.set_recording(false);
 
-                    if let Some(error) = error {
+                    if let Some(lang) = outcome.detected_language {
+                        set_cached_last_detected_lang(Some(lang.clone()));
+                        refresh_subtitle_model_status(&ui, Some(&lang));
+                    }
+
+                    if let Some(error) = outcome.error {
                         ui.set_status_text(error.into());
                         return;
                     }
 
-                    ui.set_status_text(message.into());
+                    ui.set_status_text(outcome.message.into());
                 });
 
                 // Depois de fechar os arquivos o preview volta a rodar sozinho.
@@ -2755,6 +2946,108 @@ pub fn run() -> Result<()> {
         }
     });
 
+    ui.on_subtitles_settings_changed({
+        let weak = ui.as_weak();
+        let layouts = layouts.clone();
+        let active = active.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
+
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_recording() {
+                return;
+            }
+            let last_detected = cached_last_detected_lang();
+            let sanitized = subtitle_settings_from_ui(&ui, last_detected.as_deref());
+            apply_subtitle_settings(&ui, &sanitized);
+            refresh_subtitle_model_status(&ui, last_detected.as_deref());
+            persist(&ui, &layouts, active.get(), &desktop_icon_entries);
+        }
+    });
+
+    ui.on_subtitles_language_selected({
+        let weak = ui.as_weak();
+        let layouts = layouts.clone();
+        let active = active.clone();
+        let desktop_icon_entries = desktop_icon_entries.clone();
+
+        move |code| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_recording() {
+                return;
+            }
+            let code_str = code.to_string();
+            if let Some(entry) = subtitle_catalog::find_by_code(&code_str) {
+                ui.set_subtitles_manual_language(entry.code.into());
+                ui.set_subtitles_manual_language_name(entry.label_pt.into());
+                refresh_subtitle_languages(&ui, ui.get_subtitles_language_search().as_str());
+                let last_detected = cached_last_detected_lang();
+                refresh_subtitle_model_status(&ui, last_detected.as_deref());
+                persist(&ui, &layouts, active.get(), &desktop_icon_entries);
+            }
+        }
+    });
+
+    ui.on_subtitles_language_search_changed({
+        let weak = ui.as_weak();
+        move |query| {
+            let Some(ui) = weak.upgrade() else { return };
+            refresh_subtitle_languages(&ui, query.as_str());
+        }
+    });
+
+    ui.on_subtitles_download_models_clicked({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_recording() || ui.get_subtitles_downloading() {
+                return;
+            }
+            let last_detected = cached_last_detected_lang();
+            let settings = subtitle_settings_from_ui(&ui, last_detected.as_deref());
+            ui.set_subtitles_downloading(true);
+            ui.set_subtitles_model_status("Preparando download dos modelos…".into());
+
+            let weak_ui = ui.as_weak();
+            std::thread::Builder::new()
+                .name("deskrec-sub-download".into())
+                .spawn(move || {
+                    let progress_ui = weak_ui.clone();
+                    let result = subtitles::ensure_models_for_settings(&settings, move |msg| {
+                        let text = msg.to_string();
+                        let target_ui = progress_ui.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = target_ui.upgrade() {
+                                ui.set_subtitles_model_status(text.into());
+                            }
+                        });
+                    });
+
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(ui) = weak_ui.upgrade() else { return };
+                        ui.set_subtitles_downloading(false);
+                        match result {
+                            Ok(info) => {
+                                ui.set_subtitles_models_ready(info.ready);
+                                ui.set_subtitles_model_status(info.summary.into());
+                                refresh_subtitle_languages(
+                                    &ui,
+                                    ui.get_subtitles_language_search().as_str(),
+                                );
+                            }
+                            Err(err) => {
+                                ui.set_subtitles_models_ready(false);
+                                ui.set_subtitles_model_status(
+                                    format!("Falha no download: {err}").into(),
+                                );
+                            }
+                        }
+                    });
+                })
+                .ok();
+        }
+    });
+
     ui.on_bg_removal_toggled({
         let weak = ui.as_weak();
         let weak_tray = tray.as_weak();
@@ -3235,6 +3528,12 @@ pub fn run() -> Result<()> {
     let stop_at = Instant::now();
     let worker = capture_worker.borrow_mut().take();
     let audio = take_audio_for_stop(&audio_slot, stop_at);
+    let subtitle_job = active_subtitles.borrow_mut().take().map(|sub| SubtitleJob {
+        session: sub.session,
+        settings: sub.settings,
+        codec: sub.codec,
+        max_threads: sub.max_threads,
+    });
     if let Some(handle) = session.borrow_mut().take() {
         handle.mark_end_at(stop_at);
         let separate = recording_separate.get();
@@ -3251,8 +3550,13 @@ pub fn run() -> Result<()> {
             separate,
             container,
             stop_at,
+            subtitle_job,
+            &|_| {},
         );
     } else {
+        if let Some(sub) = subtitle_job {
+            sub.session.abort();
+        }
         if let Some(worker) = worker {
             worker.stop_and_wait();
         }
@@ -3888,11 +4192,16 @@ enum RecordingSession {
     Single {
         handle: RecordingHandle,
         metrics: ActiveMetrics,
+        width: u32,
+        height: u32,
+        is_vertical: bool,
     },
     Dual {
         horizontal: RecordingHandle,
         vertical: RecordingHandle,
         metrics: ActiveMetrics,
+        h_width: u32,
+        h_height: u32,
     },
 }
 
@@ -3913,7 +4222,9 @@ impl RecordingSession {
 
     fn abort(self) -> Result<()> {
         match self {
-            Self::Single { handle, metrics } => {
+            Self::Single {
+                handle, metrics, ..
+            } => {
                 let res = handle.abort();
                 metrics.finish();
                 res
@@ -3922,6 +4233,7 @@ impl RecordingSession {
                 horizontal,
                 vertical,
                 metrics,
+                ..
             } => {
                 let h = horizontal.abort();
                 let v = vertical.abort();
@@ -3958,6 +4270,130 @@ impl SessionStats {
     }
 }
 
+fn apply_subtitle_job(
+    subtitle_job: SubtitleJob,
+    videos: &[(&Path, bool, u32, u32)],
+    container: Container,
+    on_progress: &dyn Fn(&str),
+) -> (String, Option<String>) {
+    on_progress("Finalizando legendas (transcrevendo áudio restante)…");
+    let transcript = match subtitle_job.session.finish() {
+        Ok(t) => t,
+        Err(err) => {
+            log::warn!("falha ao concluir transcrição de legendas: {err}");
+            return (format!(" · legenda com erro: {err}"), None);
+        }
+    };
+
+    let detected_language = if transcript.language_detected_auto {
+        Some(transcript.language_code.clone())
+    } else {
+        None
+    };
+
+    if transcript.words.is_empty() {
+        return (
+            " · legenda: nenhuma fala detectada".to_string(),
+            detected_language,
+        );
+    }
+
+    let settings = &subtitle_job.settings;
+    let mut srt_saved = 0usize;
+    let mut burn_ok = 0usize;
+    let mut notes = Vec::new();
+    for warn in &transcript.notes {
+        notes.push(warn.clone());
+    }
+
+    for &(video_path, is_vertical, width, height) in videos {
+        let layout = if is_vertical {
+            SrtLayout::vertical()
+        } else {
+            SrtLayout::horizontal()
+        };
+        let cues = subtitles::build_cues(&transcript.words, layout);
+        if cues.is_empty() {
+            continue;
+        }
+
+        let permanent_srt = config::subtitle_path_for(video_path);
+        let temp_srt = video_path.with_extension("tmp.srt");
+        let srt_path = if settings.save_srt {
+            &permanent_srt
+        } else {
+            &temp_srt
+        };
+
+        if let Err(err) = subtitles::write_srt_file(srt_path, &cues) {
+            log::warn!("falha ao gravar legenda {}: {err}", srt_path.display());
+            notes.push(format!("erro ao salvar .srt: {err}"));
+            continue;
+        }
+
+        if settings.save_srt {
+            srt_saved += 1;
+        }
+
+        if settings.burn_in {
+            on_progress("Gravando legendas diretamente no vídeo…");
+            let opts = BurnInOptions {
+                codec: subtitle_job.codec,
+                container,
+                width,
+                height,
+                is_vertical,
+                max_threads: subtitle_job.max_threads,
+            };
+            match subtitles::burn_subtitles_into_video(video_path, srt_path, opts) {
+                Ok(_) => {
+                    burn_ok += 1;
+                    if !settings.save_srt {
+                        let _ = std::fs::remove_file(&temp_srt);
+                    }
+                }
+                Err(err) => {
+                    log::warn!("falha no burn-in de legenda: {err}");
+                    if !settings.save_srt {
+                        let _ = std::fs::rename(&temp_srt, &permanent_srt);
+                        notes.push(format!(
+                            "erro ao gravar no vídeo ({err}); legenda preservada em {}",
+                            permanent_srt.display()
+                        ));
+                    } else {
+                        notes.push(format!("erro ao gravar no vídeo ({err})"));
+                    }
+                }
+            }
+        }
+    }
+
+    let lang_note = if transcript.language_detected_auto {
+        format!("{} (auto)", transcript.language_label)
+    } else {
+        transcript.language_label
+    };
+    let mut parts = vec![format!("legenda: {lang_note}")];
+    if srt_saved > 0 {
+        parts.push(if srt_saved == 1 {
+            ".srt salvo".to_string()
+        } else {
+            format!("{srt_saved} arquivos .srt salvos")
+        });
+    }
+    if burn_ok > 0 {
+        parts.push(if burn_ok == 1 {
+            "gravada no vídeo".to_string()
+        } else {
+            format!("gravada em {burn_ok} vídeos")
+        });
+    }
+    parts.extend(notes);
+
+    (format!(" · {}", parts.join(" · ")), detected_language)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn finalize_recording_files(
     capture_worker: Option<CaptureWorker>,
     desktop_icons: &DesktopIcons,
@@ -3966,7 +4402,9 @@ fn finalize_recording_files(
     separate: bool,
     container: Container,
     stop_at: Instant,
-) -> (String, Option<String>) {
+    subtitle_job: Option<SubtitleJob>,
+    on_progress: &dyn Fn(&str),
+) -> FinalizeOutcome {
     if let Some(worker) = capture_worker {
         worker.stop_and_wait();
     }
@@ -3990,7 +4428,13 @@ fn finalize_recording_files(
     let audio_result = audio_session.map(|session| session.stop_at(Some(stop_at)));
 
     match session {
-        RecordingSession::Single { handle, metrics } => {
+        RecordingSession::Single {
+            handle,
+            metrics,
+            width,
+            height,
+            is_vertical,
+        } => {
             let res = handle.finish();
             metrics.finish();
             match res {
@@ -4022,7 +4466,17 @@ fn finalize_recording_files(
                         None => {}
                     }
 
-                    // Tamanho final (muda quando o áudio é juntado).
+                    let detected_language = if let Some(job) = subtitle_job {
+                        let targets = [(output.as_path(), is_vertical, width, height)];
+                        let (sub_note, detected) =
+                            apply_subtitle_job(job, &targets, container, on_progress);
+                        note.push_str(&sub_note);
+                        detected
+                    } else {
+                        None
+                    };
+
+                    // Tamanho final (muda quando o áudio é juntado ou legenda é gravada).
                     let bytes = std::fs::metadata(&output)
                         .map(|meta| meta.len())
                         .unwrap_or(summary.encoder.bytes);
@@ -4034,18 +4488,30 @@ fn finalize_recording_files(
                         bytes as f64 / 1_048_576.0,
                         summary.frames_dropped
                     );
-                    (message, None)
+                    FinalizeOutcome {
+                        message,
+                        error: None,
+                        detected_language,
+                    }
                 }
-                Err(err) => (
-                    String::new(),
-                    Some(format!("Falha ao finalizar a gravação: {err}")),
-                ),
+                Err(err) => {
+                    if let Some(job) = subtitle_job {
+                        job.session.abort();
+                    }
+                    FinalizeOutcome {
+                        message: String::new(),
+                        error: Some(format!("Falha ao finalizar a gravação: {err}")),
+                        detected_language: None,
+                    }
+                }
             }
         }
         RecordingSession::Dual {
             horizontal,
             vertical,
             metrics,
+            h_width,
+            h_height,
         } => {
             // Finaliza os dois encoders FFmpeg em paralelo para reduzir a espera ao parar.
             let (h_result, v_result) = std::thread::scope(|scope| {
@@ -4060,25 +4526,35 @@ fn finalize_recording_files(
             });
             metrics.finish();
 
-            let mut saved: Vec<(&'static str, RecordingSummary)> = Vec::new();
+            let mut saved: Vec<(&'static str, RecordingSummary, bool, u32, u32)> = Vec::new();
             let mut failures: Vec<String> = Vec::new();
             match h_result {
-                Ok(summary) => saved.push(("horizontal", summary)),
+                Ok(summary) => saved.push(("horizontal", summary, false, h_width, h_height)),
                 Err(err) => failures.push(format!("horizontal: {err}")),
             }
             match v_result {
-                Ok(summary) => saved.push(("vertical", summary)),
+                Ok(summary) => saved.push((
+                    "vertical",
+                    summary,
+                    true,
+                    vertical::VERTICAL_WIDTH,
+                    vertical::VERTICAL_HEIGHT,
+                )),
                 Err(err) => failures.push(format!("vertical: {err}")),
             }
 
             if saved.is_empty() {
-                return (
-                    String::new(),
-                    Some(format!(
+                if let Some(job) = subtitle_job {
+                    job.session.abort();
+                }
+                return FinalizeOutcome {
+                    message: String::new(),
+                    error: Some(format!(
                         "Falha ao finalizar a gravação simultânea ({})",
                         failures.join("; ")
                     )),
-                );
+                    detected_language: None,
+                };
             }
 
             let mut note = String::new();
@@ -4097,7 +4573,7 @@ fn finalize_recording_files(
                     } else {
                         let targets: Vec<&Path> = saved
                             .iter()
-                            .map(|(_, summary)| summary.encoder.output.as_path())
+                            .map(|(_, summary, _, _, _)| summary.encoder.output.as_path())
                             .collect();
                         match audio::mux_into_videos(&targets, &paths, container) {
                             Ok(()) => {
@@ -4116,13 +4592,28 @@ fn finalize_recording_files(
                 None => {}
             }
 
+            let detected_language = if let Some(job) = subtitle_job {
+                let targets: Vec<(&Path, bool, u32, u32)> = saved
+                    .iter()
+                    .map(|(_, summary, is_v, w, h)| {
+                        (summary.encoder.output.as_path(), *is_v, *w, *h)
+                    })
+                    .collect();
+                let (sub_note, detected) =
+                    apply_subtitle_job(job, &targets, container, on_progress);
+                note.push_str(&sub_note);
+                detected
+            } else {
+                None
+            };
+
             if !failures.is_empty() {
                 note.push_str(&format!(" · falha em {}", failures.join("; ")));
             }
 
             let mut parts: Vec<String> = Vec::with_capacity(saved.len());
             let mut total_dropped: u64 = 0;
-            for (_, summary) in &saved {
+            for (_, summary, _, _, _) in &saved {
                 total_dropped = total_dropped.saturating_add(summary.frames_dropped);
                 let output = &summary.encoder.output;
                 let bytes = std::fs::metadata(output)
@@ -4146,7 +4637,11 @@ fn finalize_recording_files(
                 "Salvos{dir_hint}: {} · {total_dropped} descartados{note}",
                 parts.join(" e ")
             );
-            (message, None)
+            FinalizeOutcome {
+                message,
+                error: None,
+                detected_language,
+            }
         }
     }
 }
@@ -6658,6 +7153,99 @@ fn apply_vertical_settings(ui: &AppWindow, vertical: &VerticalSettings) {
     );
 }
 
+fn subtitle_audio_source_index(source: SubtitleAudioSource) -> i32 {
+    match source {
+        SubtitleAudioSource::Auto => 0,
+        SubtitleAudioSource::Microphone => 1,
+        SubtitleAudioSource::System => 2,
+    }
+}
+
+fn subtitle_audio_source_from_index(index: i32) -> SubtitleAudioSource {
+    match index {
+        1 => SubtitleAudioSource::Microphone,
+        2 => SubtitleAudioSource::System,
+        _ => SubtitleAudioSource::Auto,
+    }
+}
+
+fn apply_subtitle_settings(ui: &AppWindow, subtitles: &SubtitleSettings) {
+    ui.set_subtitles_enabled(subtitles.enabled);
+    ui.set_subtitles_save_srt(subtitles.save_srt);
+    ui.set_subtitles_burn_in(subtitles.burn_in);
+    ui.set_subtitles_auto_language(subtitles.language_mode == SubtitleLanguageMode::Auto);
+    let entry = subtitle_catalog::find_by_code(&subtitles.manual_language)
+        .or_else(|| subtitle_catalog::resolve_lid_code(&subtitles.manual_language));
+    let code = entry.map(|e| e.code).unwrap_or("pt");
+    let label = entry.map(|e| e.label_pt).unwrap_or("Português");
+    ui.set_subtitles_manual_language(code.into());
+    ui.set_subtitles_manual_language_name(label.into());
+    ui.set_subtitles_audio_source(subtitle_audio_source_index(subtitles.audio_source));
+}
+
+fn subtitle_settings_from_ui(ui: &AppWindow, last_detected: Option<&str>) -> SubtitleSettings {
+    SubtitleSettings {
+        enabled: ui.get_subtitles_enabled(),
+        save_srt: ui.get_subtitles_save_srt(),
+        burn_in: ui.get_subtitles_burn_in(),
+        language_mode: if ui.get_subtitles_auto_language() {
+            SubtitleLanguageMode::Auto
+        } else {
+            SubtitleLanguageMode::Manual
+        },
+        manual_language: ui.get_subtitles_manual_language().to_string(),
+        last_detected_language: last_detected.map(ToString::to_string),
+        audio_source: subtitle_audio_source_from_index(ui.get_subtitles_audio_source()),
+    }
+    .sanitized()
+}
+
+fn refresh_subtitle_languages(ui: &AppWindow, query: &str) {
+    let dir = subtitles::models_dir();
+    let installed = subtitles::models::installed_asr_files(&dir);
+    let items: Vec<SubtitleLanguageItem> = subtitle_catalog::filter_languages(query)
+        .into_iter()
+        .map(|entry| {
+            let is_installed = installed
+                .iter()
+                .any(|file| file.eq_ignore_ascii_case(entry.model_file));
+            let status = if is_installed {
+                "Instalado"
+            } else {
+                "Baixar sob demanda"
+            };
+            SubtitleLanguageItem {
+                code: entry.code.into(),
+                name: entry.label_pt.into(),
+                details: format!(
+                    "{} · {} ({:.1} MiB) · {status}",
+                    entry.code, entry.model_file, entry.download_mb
+                )
+                .into(),
+                installed: is_installed,
+            }
+        })
+        .collect();
+    ui.set_subtitle_languages(ModelRc::new(VecModel::from(items)));
+}
+
+fn refresh_subtitle_model_status(ui: &AppWindow, last_detected: Option<&str>) {
+    let settings = subtitle_settings_from_ui(ui, last_detected);
+    let info = subtitles::model_status_summary(&settings);
+    ui.set_subtitles_models_ready(info.ready);
+    ui.set_subtitles_model_status(info.summary.into());
+}
+
+fn update_subtitle_status_note(ui: &AppWindow, note: &str) {
+    let current = ui.get_status_text().to_string();
+    let base = current
+        .split(" · legenda")
+        .next()
+        .unwrap_or(&current)
+        .trim_end();
+    ui.set_status_text(format!("{base} · legenda: {note}").into());
+}
+
 fn vertical_settings_from_ui(ui: &AppWindow) -> VerticalSettings {
     let raw_image = ui.get_vertical_split_image_path().to_string();
     let split_image = if raw_image.trim().is_empty() {
@@ -6986,6 +7574,7 @@ fn settings_from_ui(
         visible_desktop_icons: selected_visible_icons(&desktop_icons.borrow()),
         desktop_icons_view: desktop_icons_view_from_index(ui.get_desktop_icons_view_mode()),
         vertical: vertical_settings_from_ui(ui),
+        subtitles: subtitle_settings_from_ui(ui, cached_last_detected_lang().as_deref()),
     })
 }
 

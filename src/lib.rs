@@ -18,4 +18,5 @@ pub mod preview;
 pub mod segmentation;
 pub mod settings;
 pub mod shell;
+pub mod subtitles;
 pub mod vertical;

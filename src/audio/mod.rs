@@ -107,6 +107,19 @@ pub struct AudioSummary {
     pub dropped_blocks: u64,
 }
 
+/// Bloco de áudio mono sincronizado enviado ao motor de legendas.
+#[derive(Debug, Clone)]
+pub struct AudioPcmChunk {
+    pub role: AudioRole,
+    pub sample_rate: u32,
+    /// Posição em quadros (na taxa `sample_rate`) a partir de `t = 0` do vídeo.
+    pub frame_offset: u64,
+    /// Amostras mono já com ganho aplicado (`[-1.0, 1.0]`). Vazio quando for silêncio puro.
+    pub mono_samples: Vec<f32>,
+    /// Quantidade de quadros silenciosos (usado quando `mono_samples` está vazio).
+    pub silence_frames: u64,
+}
+
 /// O que a UI pediu para gravar: fontes, dispositivos e volumes.
 #[derive(Debug, Clone)]
 pub struct AudioRequest {
@@ -122,6 +135,8 @@ pub struct AudioRequest {
     pub session_start: Option<Instant>,
     /// Ajuste manual de sincronia em ms (-500..=500). Positivo atrasa o áudio.
     pub offset_ms: i32,
+    /// Tap opcional sem bloqueio para transcrição de legendas ao vivo.
+    pub subtitle_tap: Option<Sender<AudioPcmChunk>>,
 }
 
 impl AudioRequest {

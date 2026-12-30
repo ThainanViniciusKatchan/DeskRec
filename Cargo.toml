@@ -1,6 +1,6 @@
 [package]
 name = "deskrec"
-version = "0.17.1"
+version = "0.18.0"
 edition = "2024"
 rust-version = "1.95"          # MSRV real: slint 1.19
 description = "Gravador de tela nativo (Windows/Linux), Rust puro + Slint + FFmpeg via stdin"
@@ -22,6 +22,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 tract-onnx = { version = "0.23.11", default-features = false } # inferência ONNX em Rust puro para o MediaPipe Selfie Segmentation (base bgmatte)
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84" } # ASR multilíngue local + tinylid + Silero VAD em Rust puro
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] } # descompressão streaming dos modelos .gz do tinyasr
 
 # ---------- Windows: Windows.Graphics.Capture ----------
 [target.'cfg(windows)'.dependencies]
@@ -82,6 +84,9 @@ opt-level = 3
 [profile.dev.package.ndarray]
 opt-level = 3
 [profile.dev.package.matrixmultiply]
+opt-level = 3
+
+[profile.dev.package.tinyasr]
 opt-level = 3
 
 [profile.release]

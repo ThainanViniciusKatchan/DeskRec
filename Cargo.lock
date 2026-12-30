@@ -1218,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "deskrec"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -1226,6 +1226,7 @@ dependencies = [
  "crossbeam-channel",
  "dirs",
  "env_logger",
+ "flate2",
  "image",
  "log",
  "pipewire",
@@ -1237,6 +1238,7 @@ dependencies = [
  "slint-build",
  "thiserror 2.0.21",
  "time",
+ "tinyasr",
  "tokio",
  "tract-onnx",
  "windows 0.62.2",
@@ -5349,6 +5351,11 @@ dependencies = [
  "pkg-config",
  "tracing",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
+source = "git+https://github.com/dkaraush/tinyasr?rev=c2e03f26442ab2e4b9e14c3919a85eede2f86d84#c2e03f26442ab2e4b9e14c3919a85eede2f86d84"
 
 [[package]]
 name = "tinystr"

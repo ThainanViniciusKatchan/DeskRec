@@ -232,6 +232,29 @@ pub fn warm_up_hardware_encoders() {
     let _ = H265_ENCODER.get_or_init(|| probe_hardware_encoder(VideoCodec::H265));
 }
 
+/// Argumentos de codificação de vídeo para burn-in de legendas reaproveitando
+/// o cache de encoders de hardware (NVENC/QSV/AMF).
+pub(crate) fn burn_in_video_encoder_args(
+    codec: VideoCodec,
+    width: u32,
+    height: u32,
+    max_threads: Option<u32>,
+) -> (bool, Vec<String>) {
+    let spec = VideoSpec {
+        width,
+        height,
+        fps: 30,
+        format: super::PixelFormat::Bgra8,
+        codec,
+        container: Container::Mkv,
+        fast_preset: false,
+        max_threads,
+    };
+    let backend = resolve_encoder(spec);
+    let args = encoder_args(codec, backend, false, max_threads);
+    (backend == HardwareEncoder::Software, args)
+}
+
 /// Permite apontar para um binário específico sem depender do PATH.
 pub fn ffmpeg_bin() -> String {
     std::env::var("DESKREC_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string())
@@ -248,7 +271,7 @@ fn ffmpeg_creation_flags(low_priority: bool) -> u32 {
     }
 }
 
-fn ffmpeg_command_with_priority(low_priority: bool) -> Command {
+pub(crate) fn ffmpeg_command_with_priority(low_priority: bool) -> Command {
     let mut cmd = Command::new(ffmpeg_bin());
     #[cfg(windows)]
     {
