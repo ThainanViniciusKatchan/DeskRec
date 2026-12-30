@@ -20,6 +20,7 @@ use image::ImageDecoder;
 
 use crate::capture::{CaptureTarget, Frame, FrameSink, SharedFrame, TargetCursorTracker};
 use crate::face_tracker::{AsyncFaceTracker, FaceTrackSource};
+use crate::metrics::{Branch, SessionMetrics};
 use crate::overlay::{CameraSlot, OverlayRect, blit_bgra_rounded_with_x_map, corner_radius};
 use crate::settings::{
     CameraOverlay, VerticalPipStyle, VerticalSettings, VerticalSplitImageFit, VerticalSplitSource,
@@ -1349,7 +1350,7 @@ impl VerticalSink {
             let (sy, py, dy) = match vertical.pip_style {
                 VerticalPipStyle::SplitScreenTop => (0, sh, sh),
                 VerticalPipStyle::SplitCameraTop => (ph, 0, ph),
-                VerticalPipStyle::Floating => unreachable!(),
+                VerticalPipStyle::Floating => (0, self.out_h, 0),
             };
             (sy, sh, py, ph, dy)
         } else {
@@ -1844,6 +1845,7 @@ pub struct DualSink {
     closing: Arc<AtomicBool>,
     drop_frames: bool,
     vertical_dropped: Arc<AtomicU64>,
+    metrics: Option<Arc<SessionMetrics>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -1855,6 +1857,25 @@ impl DualSink {
         vertical_screen: Box<dyn FrameSink>,
         vertical_camera: Box<dyn FrameSink>,
         drop_frames: bool,
+    ) -> Result<Arc<Self>> {
+        Self::new_with_metrics(
+            horizontal_screen,
+            horizontal_camera,
+            vertical_screen,
+            vertical_camera,
+            drop_frames,
+            None,
+        )
+    }
+
+    /// Variante de [`Self::new`] que também reporta descartes verticais em `metrics`.
+    pub fn new_with_metrics(
+        horizontal_screen: Box<dyn FrameSink>,
+        horizontal_camera: Box<dyn FrameSink>,
+        vertical_screen: Box<dyn FrameSink>,
+        vertical_camera: Box<dyn FrameSink>,
+        drop_frames: bool,
+        metrics: Option<Arc<SessionMetrics>>,
     ) -> Result<Arc<Self>> {
         let vertical_screen: Arc<dyn FrameSink> = Arc::from(vertical_screen);
         let vertical_camera: Arc<dyn FrameSink> = Arc::from(vertical_camera);
@@ -1891,6 +1912,7 @@ impl DualSink {
             closing,
             drop_frames,
             vertical_dropped: Arc::new(AtomicU64::new(0)),
+            metrics,
             worker: Mutex::new(Some(worker)),
         }))
     }
@@ -1931,6 +1953,9 @@ impl DualSink {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
                     self.vertical_dropped.fetch_add(1, Ordering::Relaxed);
+                    if let Some(metrics) = &self.metrics {
+                        metrics.inc_frames_dropped(Branch::Vertical);
+                    }
                 }
             }
         } else {
@@ -2736,12 +2761,14 @@ mod tests {
         });
         let v_cam = Arc::new(Collector::default());
 
-        let dual = DualSink::new(
+        let metrics = SessionMetrics::new(Duration::from_secs(2)).with_log_enabled(false);
+        let dual = DualSink::new_with_metrics(
             Box::new(h_screen.clone()),
             Box::new(h_cam.clone()),
             Box::new(v_screen.clone()),
             Box::new(v_cam.clone()),
             true,
+            Some(metrics.clone()),
         )
         .expect("dual sink");
         let screen = dual.screen_handle();
@@ -2776,6 +2803,11 @@ mod tests {
             dual.vertical_dropped(),
             3,
             "os 3 quadros excedentes devem ser descartados na entrada do worker vertical"
+        );
+        assert_eq!(
+            metrics.snapshot().counters.frames_dropped_v,
+            3,
+            "SessionMetrics deve contabilizar os descartes da fila vertical do DualSink"
         );
 
         // Libera o worker vertical e aguarda drenar os 4 quadros em voo antes

@@ -222,6 +222,7 @@ fn gpu_direct_dual_capture_produces_synced_h_and_v_videos() {
         overlay_config: Arc::new(RwLock::new(CameraOverlay::default())),
         preview_buffer: PreviewBuffer::new(),
         preview_interval: Duration::from_millis(50),
+        memory_budget: None,
     };
 
     let started_gpu = capturer
@@ -544,6 +545,7 @@ fn run_gpu_dual_session(
         overlay_config: Arc::new(RwLock::new(CameraOverlay::default())),
         preview_buffer: preview_buffer.clone(),
         preview_interval: deskrec::preview::DUAL_MIN_INTERVAL,
+        memory_budget: None,
     };
 
     let started_gpu = capturer
@@ -733,6 +735,7 @@ fn cpu_fallback_dual_capture_worker() {
         overlay_config: Arc::new(RwLock::new(CameraOverlay::default())),
         preview_buffer: PreviewBuffer::new(),
         preview_interval: Duration::from_millis(50),
+        memory_budget: None,
     };
     let gpu_started = capturer
         .start_gpu_direct(capture::CaptureTarget::Display(target.id), 30, probe_plan)

@@ -231,6 +231,7 @@ pub struct GpuRecordingPlan {
     pub overlay_config: Arc<RwLock<crate::settings::CameraOverlay>>,
     pub preview_buffer: Arc<crate::preview::PreviewBuffer>,
     pub preview_interval: Duration,
+    pub memory_budget: Option<Arc<crate::memory::MemoryBudget>>,
 }
 
 /// Destino dos frames de uma sessão (implementado pelo pipeline).

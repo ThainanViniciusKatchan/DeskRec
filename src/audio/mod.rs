@@ -14,6 +14,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -137,6 +138,8 @@ pub struct AudioRequest {
     pub offset_ms: i32,
     /// Tap opcional sem bloqueio para transcrição de legendas ao vivo.
     pub subtitle_tap: Option<Sender<AudioPcmChunk>>,
+    /// Contador compartilhado opcional de blocos descartados no `subtitle_tap`.
+    pub subtitle_dropped_chunks: Option<Arc<AtomicU64>>,
 }
 
 impl AudioRequest {

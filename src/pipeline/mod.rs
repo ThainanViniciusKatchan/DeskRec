@@ -14,7 +14,7 @@
 //!   fecha o canal e junta a thread mesmo assim.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -28,6 +28,7 @@ use crate::encoder::{
     Container, EncoderSummary, FfmpegWriter, FrameView, PixelFormat, VideoCodec, VideoSpec,
     bgra_to_nv12, nv12_frame_bytes,
 };
+use crate::memory::{MemoryBudget, MemoryKind, MemoryPool};
 use crate::metrics::{Branch, MetricStage, SessionMetrics};
 
 enum PipelineItem {
@@ -99,6 +100,10 @@ impl PipelineItem {
         }
     }
 
+    fn byte_len(&self) -> u64 {
+        self.data().len() as u64
+    }
+
     fn recycle_into(self, recycle_tx: &Sender<Vec<u8>>, min_len: usize) {
         let buf = match self {
             Self::Owned(f) => Some(f.data),
@@ -114,6 +119,46 @@ impl PipelineItem {
             && buf.len() >= min_len
         {
             let _ = recycle_tx.try_send(buf);
+        }
+    }
+}
+
+/// Item na fila captura → encoder com contabilização RAII no [`MemoryBudget`].
+struct QueuedItem {
+    item: Option<PipelineItem>,
+    charged_bytes: u64,
+    budget: Option<Arc<MemoryBudget>>,
+}
+
+impl QueuedItem {
+    fn new(item: PipelineItem, budget: Option<&Arc<MemoryBudget>>) -> Self {
+        let charged_bytes = if budget.is_some() { item.byte_len() } else { 0 };
+        if let Some(b) = budget {
+            b.charge_raw(MemoryKind::CpuRam, MemoryPool::EncoderQueue, charged_bytes);
+        }
+        Self {
+            item: Some(item),
+            charged_bytes,
+            budget: budget.cloned(),
+        }
+    }
+
+    fn into_item(mut self) -> Option<PipelineItem> {
+        self.item.take()
+    }
+}
+
+impl Drop for QueuedItem {
+    fn drop(&mut self) {
+        if let Some(budget) = &self.budget
+            && self.charged_bytes > 0
+        {
+            budget.release_raw(
+                MemoryKind::CpuRam,
+                MemoryPool::EncoderQueue,
+                self.charged_bytes,
+            );
+            self.charged_bytes = 0;
         }
     }
 }
@@ -279,6 +324,8 @@ pub struct RecordingConfig {
     /// Tamanho da fila captura → encoder. Padrão: dimensionado pela memória
     /// (~128 MiB), entre 3 e 12 frames, para absorver o jitter do encoder.
     pub queue_capacity: usize,
+    /// Orçamento global opcional (CPU RAM/VRAM) para a sessão.
+    pub memory_budget: Option<Arc<MemoryBudget>>,
 }
 
 impl RecordingConfig {
@@ -318,7 +365,13 @@ impl RecordingConfig {
             max_threads: None,
             encode_nv12,
             queue_capacity,
+            memory_budget: None,
         }
+    }
+
+    pub fn with_memory_budget(mut self, budget: Arc<MemoryBudget>) -> Self {
+        self.memory_budget = Some(budget);
+        self
     }
 }
 
@@ -327,6 +380,8 @@ impl RecordingConfig {
 pub struct PipelineStats {
     written: AtomicU64,
     dropped: AtomicU64,
+    backpressure_waits: AtomicU64,
+    overloaded: AtomicBool,
 }
 
 impl PipelineStats {
@@ -337,12 +392,22 @@ impl PipelineStats {
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
+
+    /// Quantas vezes `drop_frames = false` precisou bloquear por fila cheia.
+    pub fn backpressure_waits(&self) -> u64 {
+        self.backpressure_waits.load(Ordering::Relaxed)
+    }
+
+    /// `true` quando a fila atingiu capacidade (descarte ou espera explícita).
+    pub fn is_overloaded(&self) -> bool {
+        self.overloaded.load(Ordering::Acquire)
+    }
 }
 
 /// Lado de envio do pipeline, entregue ao backend de captura.
 #[derive(Clone)]
 pub struct PipelineSink {
-    frames: Option<Sender<PipelineItem>>,
+    frames: Option<Sender<QueuedItem>>,
     recycled: Receiver<Vec<u8>>,
     /// Devolve ao encoder os buffers de frames que não entraram na fila.
     recycle_tx: Sender<Vec<u8>>,
@@ -356,6 +421,7 @@ pub struct PipelineSink {
     stats: Arc<PipelineStats>,
     metrics: Option<Arc<SessionMetrics>>,
     branch: Branch,
+    memory_budget: Option<Arc<MemoryBudget>>,
 }
 
 impl PipelineSink {
@@ -388,13 +454,35 @@ impl PipelineSink {
         let pts = Duration::from_nanos(raw_ns.max(prev_ns));
         item.set_pts(pts);
 
+        let queued = QueuedItem::new(item, self.memory_budget.as_ref());
+
         if !self.drop_when_full {
-            // Sem descarte: a captura para até o encoder abrir espaço. Se o
-            // encoder morreu o canal devolve o frame e a captura apenas segue.
-            return match tx.send(item) {
+            // Tenta sem bloquear primeiro para detectar e contabilizar backpressure
+            // explícito antes de aguardar o encoder liberar espaço.
+            return match tx.try_send(queued) {
                 Ok(()) => true,
-                Err(err) => {
-                    err.0.recycle_into(&self.recycle_tx, 0);
+                Err(TrySendError::Full(queued)) => {
+                    self.stats
+                        .backpressure_waits
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.stats.overloaded.store(true, Ordering::Release);
+                    match tx.send(queued) {
+                        Ok(()) => true,
+                        Err(err) => {
+                            if let Some(item) = err.0.into_item() {
+                                item.recycle_into(&self.recycle_tx, 0);
+                            }
+                            if let Some(metrics) = &self.metrics {
+                                metrics.inc_frames_dropped(self.branch);
+                            }
+                            false
+                        }
+                    }
+                }
+                Err(TrySendError::Disconnected(queued)) => {
+                    if let Some(item) = queued.into_item() {
+                        item.recycle_into(&self.recycle_tx, 0);
+                    }
                     if let Some(metrics) = &self.metrics {
                         metrics.inc_frames_dropped(self.branch);
                     }
@@ -403,10 +491,13 @@ impl PipelineSink {
             };
         }
 
-        match tx.try_send(item) {
+        match tx.try_send(queued) {
             Ok(()) => true,
-            Err(TrySendError::Full(item)) | Err(TrySendError::Disconnected(item)) => {
-                item.recycle_into(&self.recycle_tx, 0);
+            Err(TrySendError::Full(queued)) | Err(TrySendError::Disconnected(queued)) => {
+                if let Some(item) = queued.into_item() {
+                    item.recycle_into(&self.recycle_tx, 0);
+                }
+                self.stats.overloaded.store(true, Ordering::Release);
                 self.stats.dropped.fetch_add(1, Ordering::Relaxed);
                 if let Some(metrics) = &self.metrics {
                     metrics.inc_frames_dropped(self.branch);
@@ -631,8 +722,24 @@ pub fn start_with_clock_and_metrics(
     let output_for_thread = output.clone();
     let mut writer = FfmpegWriter::spawn_with_metrics(spec, &output, metrics.clone(), branch)?;
 
-    let capacity = config.queue_capacity.max(1);
-    let (frame_tx, frame_rx) = bounded::<PipelineItem>(capacity);
+    let buffer_len = Frame::frame_bytes(config.width, config.height);
+    let nv12_len = nv12_frame_bytes(config.width, config.height);
+    let memory_budget = config.memory_budget.clone();
+    let capacity = {
+        let base = config.queue_capacity.max(1);
+        if let Some(budget) = &memory_budget {
+            let est_bytes = buffer_len.max(1) as u64;
+            let allowed = (budget.available_bytes(MemoryKind::CpuRam) / est_bytes) as usize;
+            if base <= 3 {
+                base
+            } else {
+                allowed.clamp(3, base)
+            }
+        } else {
+            base
+        }
+    };
+    let (frame_tx, frame_rx) = bounded::<QueuedItem>(capacity);
     let (recycle_tx, recycle_rx) = bounded::<Vec<u8>>(capacity);
     let thread_recycle_tx = recycle_tx.clone();
 
@@ -642,8 +749,7 @@ pub fn start_with_clock_and_metrics(
     let thread_stats = stats.clone();
     let thread_clock = clock.clone();
     let thread_metrics = metrics.clone();
-    let buffer_len = Frame::frame_bytes(config.width, config.height);
-    let nv12_len = nv12_frame_bytes(config.width, config.height);
+    let thread_budget = memory_budget.clone();
     let fps = config.fps;
 
     let handle = thread::Builder::new()
@@ -667,10 +773,22 @@ pub fn start_with_clock_and_metrics(
             } else {
                 Vec::new()
             };
+            let _nv12_scratch_lease = thread_budget.as_ref().and_then(|b| {
+                use_nv12.then(|| {
+                    b.reserve(
+                        MemoryKind::CpuRam,
+                        MemoryPool::Nv12Pool,
+                        (nv12_len as u64).saturating_mul(2),
+                    )
+                })
+            });
             let mut last_nv12_shared: Option<Arc<Vec<u8>>> = None;
             let mut last_nv12_is_shared = false;
 
-            while let Ok(item) = frame_rx.recv() {
+            while let Ok(queued) = frame_rx.recv() {
+                let Some(item) = queued.into_item() else {
+                    continue;
+                };
                 if let Some(m) = &thread_metrics {
                     m.maybe_emit_periodic_report();
                 }
@@ -716,44 +834,34 @@ pub fn start_with_clock_and_metrics(
                     continue;
                 }
 
-                let has_last = if use_nv12 {
+                let prev_data = if use_nv12 {
                     if last_nv12_is_shared {
                         last_nv12_shared
                             .as_ref()
-                            .is_some_and(|arc| arc.len() >= nv12_len)
+                            .and_then(|arc| arc.get(..nv12_len))
+                            .or_else(|| last_nv12.get(..nv12_len))
                     } else {
-                        last_nv12.len() >= nv12_len
+                        last_nv12.get(..nv12_len)
                     }
                 } else {
-                    last.as_ref().is_some_and(|src| src.len() >= buffer_len)
+                    last.as_ref()
+                        .filter(|src| src.len() >= buffer_len)
+                        .map(LastSource::bytes)
                 };
 
                 // O intervalo sem frames novos (tela parada, descarte da fila
                 // ou troca de fonte) vira repetição do último frame conhecido;
                 // o frame atual fecha o intervalo. Sem isso o tempo perdido
                 // desaparece do arquivo e o vídeo sai acelerado.
-                if fill > 1 && has_last {
-                    let prev_data = if use_nv12 {
-                        if last_nv12_is_shared {
-                            if let Some(arc) = last_nv12_shared.as_ref() {
-                                &arc[..nv12_len]
-                            } else {
-                                &last_nv12[..nv12_len]
-                            }
-                        } else {
-                            &last_nv12[..nv12_len]
-                        }
-                    } else if let Some(prev) = last.as_ref() {
-                        prev.bytes()
-                    } else {
-                        unreachable!()
-                    };
+                if fill > 1
+                    && let Some(prev_bytes) = prev_data
+                {
                     let previous = FrameView {
                         width: spec.width,
                         height: spec.height,
                         stride: spec.row_bytes(),
                         format: spec.format,
-                        data: prev_data,
+                        data: prev_bytes,
                     };
 
                     write_repeated(
@@ -771,8 +879,16 @@ pub fn start_with_clock_and_metrics(
 
                 if use_nv12 {
                     if item_is_nv12 {
-                        let PipelineItem::Shared(sf) = item else {
-                            unreachable!("NV12 entra exclusivamente como SharedFrame");
+                        let shared_opt = match item {
+                            PipelineItem::Shared(sf) => Some(sf),
+                            PipelineItem::Owned(_) => None,
+                        };
+                        let Some(sf) = shared_opt else {
+                            thread_stats.dropped.fetch_add(1, Ordering::Relaxed);
+                            if let Some(m) = &thread_metrics {
+                                m.inc_frames_dropped(branch);
+                            }
+                            continue;
                         };
                         let view = FrameView {
                             width: spec.width,
@@ -967,6 +1083,7 @@ pub fn start_with_clock_and_metrics(
             stats,
             metrics,
             branch,
+            memory_budget,
         },
         writer: Some(handle),
         output,
@@ -1098,6 +1215,7 @@ mod tests {
             stats: Arc::new(PipelineStats::default()),
             metrics: None,
             branch: Branch::Single,
+            memory_budget: None,
         };
 
         assert!(sink.push_frame(Frame::new(1, 1, Duration::ZERO, vec![1u8; 4])));
@@ -1108,7 +1226,12 @@ mod tests {
             vec![2u8; 4]
         );
         assert_eq!(
-            frames_rx.try_recv().expect("frame na fila").data(),
+            frames_rx
+                .try_recv()
+                .expect("frame na fila")
+                .into_item()
+                .expect("item")
+                .data(),
             &[1u8; 4]
         );
     }
@@ -1128,13 +1251,18 @@ mod tests {
             stats: Arc::new(PipelineStats::default()),
             metrics: None,
             branch: Branch::Single,
+            memory_budget: None,
         };
 
         let frame =
             Frame::new(1, 1, Duration::ZERO, vec![1u8; 4]).with_latency(Duration::from_millis(120));
         assert!(sink.push_frame(frame));
 
-        let pushed = frames_rx.try_recv().expect("frame na fila");
+        let pushed = frames_rx
+            .try_recv()
+            .expect("frame na fila")
+            .into_item()
+            .expect("item");
         assert!(
             pushed.pts() >= Duration::from_millis(350)
                 && pushed.pts() <= Duration::from_millis(450),
@@ -1161,6 +1289,7 @@ mod tests {
                 stats: Arc::new(PipelineStats::default()),
                 metrics: None,
                 branch: Branch::Single,
+                memory_budget: None,
             },
             writer: None,
             output: std::path::PathBuf::from("teste.mkv"),
@@ -1197,6 +1326,7 @@ mod tests {
             stats: Arc::new(PipelineStats::default()),
             metrics: None,
             branch: Branch::Single,
+            memory_budget: None,
         };
 
         let anchored_at = Instant::now();
@@ -1208,7 +1338,11 @@ mod tests {
         );
 
         assert!(sink.push_frame(Frame::new(1, 1, Duration::ZERO, vec![1u8; 4])));
-        let pushed = frames_rx.try_recv().expect("frame na fila");
+        let pushed = frames_rx
+            .try_recv()
+            .expect("frame na fila")
+            .into_item()
+            .expect("item");
         assert!(
             pushed.pts() < Duration::from_millis(100),
             "pts deve começar perto de zero após ancorar, obtido {:?}",
@@ -1309,6 +1443,7 @@ mod tests {
             stats: Arc::new(PipelineStats::default()),
             metrics: None,
             branch: Branch::Single,
+            memory_budget: None,
         };
 
         let first =
@@ -1320,8 +1455,16 @@ mod tests {
             Frame::new(1, 1, Duration::ZERO, vec![2u8; 4]).with_latency(Duration::from_millis(250));
         assert!(sink.push_frame(second));
 
-        let pushed1 = frames_rx.try_recv().expect("primeiro frame");
-        let pushed2 = frames_rx.try_recv().expect("segundo frame");
+        let pushed1 = frames_rx
+            .try_recv()
+            .expect("primeiro frame")
+            .into_item()
+            .expect("item");
+        let pushed2 = frames_rx
+            .try_recv()
+            .expect("segundo frame")
+            .into_item()
+            .expect("item");
         assert!(
             pushed2.pts() >= pushed1.pts(),
             "PTS deve ser monotônico: {:?} < {:?}",
@@ -1434,5 +1577,78 @@ mod tests {
         assert_eq!(snap.counters.frames_dropped_single, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backpressure_and_memory_budget_are_tracked_on_full_queue() {
+        use crate::memory::{MemoryBudget, MemoryPool};
+
+        let budget = MemoryBudget::new(1024, 1024);
+        let (frames_tx, frames_rx) = bounded(1);
+        let (recycle_tx, recycle_rx) = bounded(1);
+        let stats = Arc::new(PipelineStats::default());
+        let sink = PipelineSink {
+            frames: Some(frames_tx),
+            recycled: recycle_rx,
+            recycle_tx,
+            buffer_len: 4,
+            drop_when_full: true,
+            clock: SessionClock::new(Instant::now()),
+            last_pts_ns: Arc::new(AtomicU64::new(0)),
+            stats: stats.clone(),
+            metrics: None,
+            branch: Branch::Single,
+            memory_budget: Some(budget.clone()),
+        };
+
+        assert!(sink.push_frame(Frame::new(1, 1, Duration::ZERO, vec![1u8; 4])));
+        assert_eq!(budget.ram_used_bytes(), 4);
+        assert!(!stats.is_overloaded());
+
+        // Fila cheia com drop_frames = true marca overloaded e devolve a reserva.
+        assert!(!sink.push_frame(Frame::new(1, 1, Duration::ZERO, vec![2u8; 4])));
+        assert_eq!(budget.ram_used_bytes(), 4);
+        assert!(stats.is_overloaded());
+        assert_eq!(stats.dropped(), 1);
+
+        drop(frames_rx.try_recv().expect("frame"));
+        assert_eq!(budget.ram_used_bytes(), 0);
+        assert_eq!(
+            budget
+                .snapshot()
+                .pool(MemoryPool::EncoderQueue)
+                .ram_peak_bytes,
+            8
+        );
+
+        // Sem descarte (drop_frames = false): detecta fila cheia, incrementa
+        // backpressure_waits e desbloqueia quando o consumidor lê um item.
+        let (bp_tx, bp_rx) = bounded(1);
+        let (bp_rec_tx, bp_rec_rx) = bounded(1);
+        let bp_stats = Arc::new(PipelineStats::default());
+        let bp_sink = PipelineSink {
+            frames: Some(bp_tx),
+            recycled: bp_rec_rx,
+            recycle_tx: bp_rec_tx,
+            buffer_len: 4,
+            drop_when_full: false,
+            clock: SessionClock::new(Instant::now()),
+            last_pts_ns: Arc::new(AtomicU64::new(0)),
+            stats: bp_stats.clone(),
+            metrics: None,
+            branch: Branch::Single,
+            memory_budget: Some(budget.clone()),
+        };
+        assert!(bp_sink.push_frame(Frame::new(1, 1, Duration::ZERO, vec![3u8; 4])));
+        let consumer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            let _ = bp_rx.recv();
+            let _ = bp_rx.recv();
+        });
+        assert!(bp_sink.push_frame(Frame::new(1, 1, Duration::ZERO, vec![4u8; 4])));
+        consumer.join().expect("consumer");
+        assert_eq!(bp_stats.backpressure_waits(), 1);
+        assert!(bp_stats.is_overloaded());
+        assert_eq!(budget.ram_used_bytes(), 0);
     }
 }

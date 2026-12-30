@@ -39,6 +39,7 @@ const LID_THRESHOLDS: &[(f32, f32)] = &[(1.0, 0.85), (2.0, 0.75), (5.0, 0.60), (
 /// Alça da sessão de legendas em execução durante uma gravação.
 pub struct SubtitleSession {
     cancel: Arc<AtomicBool>,
+    dropped_chunks: Arc<AtomicU64>,
     join: Option<JoinHandle<Result<SubtitleTranscript, SubtitleError>>>,
 }
 
@@ -50,11 +51,13 @@ impl SubtitleSession {
         let (audio_tx, audio_rx) = bounded::<AudioPcmChunk>(AUDIO_QUEUE_CAPACITY);
         let (events_tx, events_rx) = bounded::<SubtitleStatusEvent>(EVENT_QUEUE_CAPACITY);
         let cancel = Arc::new(AtomicBool::new(false));
+        let dropped_chunks = Arc::new(AtomicU64::new(0));
         let worker_cancel = cancel.clone();
+        let worker_dropped = dropped_chunks.clone();
 
         let join = thread::Builder::new()
             .name("deskrec-subtitles".to_string())
-            .spawn(move || run_worker(config, audio_rx, events_tx, worker_cancel))
+            .spawn(move || run_worker(config, audio_rx, events_tx, worker_cancel, worker_dropped))
             .map_err(|err| {
                 SubtitleError::Io(format!(
                     "não foi possível iniciar a thread de legendas: {err}"
@@ -64,11 +67,17 @@ impl SubtitleSession {
         Ok((
             Self {
                 cancel,
+                dropped_chunks,
                 join: Some(join),
             },
             audio_tx,
             events_rx,
         ))
+    }
+
+    /// Contador compartilhado de blocos de áudio descartados no `subtitle_tap`.
+    pub fn dropped_chunks_counter(&self) -> Arc<AtomicU64> {
+        self.dropped_chunks.clone()
     }
 
     /// Aguarda a drenagem do áudio restante e fecha a transcrição final.
@@ -613,19 +622,28 @@ fn run_worker(
     audio_rx: Receiver<AudioPcmChunk>,
     events_tx: Sender<SubtitleStatusEvent>,
     cancel: Arc<AtomicBool>,
+    dropped_counter: Arc<AtomicU64>,
 ) -> Result<SubtitleTranscript, SubtitleError> {
     let threads = config.threads.max(1);
     let mut mixer = AudioMixer16k::new(config.audio_source, config.active_audio_source);
     let notes = Vec::new();
 
-    match config.language_mode {
+    let mut transcript = match config.language_mode {
         SubtitleLanguageMode::Manual => run_manual_mode(
             config, threads, &mut mixer, audio_rx, events_tx, cancel, notes,
         ),
         SubtitleLanguageMode::Auto => run_auto_mode(
             config, threads, &mut mixer, audio_rx, events_tx, cancel, notes,
         ),
+    }?;
+    let dropped = dropped_counter.load(Ordering::Relaxed);
+    transcript.dropped_chunks = dropped;
+    if dropped > 0 {
+        transcript.notes.push(format!(
+            "{dropped} blocos de áudio descartados na fila de legendas"
+        ));
     }
+    Ok(transcript)
 }
 
 enum StreamingOutcome {
@@ -735,6 +753,7 @@ fn run_streaming_with_models(
     let mut next_recheck_at_samples = TARGET_SAMPLE_RATE as usize * LID_RECHECK_START_SECS;
     let max_recheck_samples = TARGET_SAMPLE_RATE as usize * LID_RECHECK_MAX_WAIT_SECS;
     let mut stream_buf = Vec::with_capacity(STREAM_BATCH_SAMPLES * 2);
+    let mut batch_buf = Vec::with_capacity(STREAM_BATCH_SAMPLES);
 
     while !*input_closed {
         if cancel.load(Ordering::Acquire) {
@@ -792,8 +811,10 @@ fn run_streaming_with_models(
         }
 
         while stream_buf.len() >= STREAM_BATCH_SAMPLES {
-            let batch: Vec<f32> = stream_buf.drain(..STREAM_BATCH_SAMPLES).collect();
-            apply_events(sess.push(&batch), &mut committed, events_tx);
+            batch_buf.clear();
+            batch_buf.extend_from_slice(&stream_buf[..STREAM_BATCH_SAMPLES]);
+            stream_buf.drain(..STREAM_BATCH_SAMPLES);
+            apply_events(sess.push(&batch_buf), &mut committed, events_tx);
         }
     }
 

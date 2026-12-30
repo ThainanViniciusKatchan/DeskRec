@@ -33,6 +33,8 @@ pub use segmenter::{ModelShape, OnnxSegmenter, Segmenter, warm_up_models};
 const MATTE_PREVIEW_INTERVAL: Duration = Duration::from_millis(33);
 /// Tempo máximo de espera pela primeira máscara (inclui eventual carga fria).
 const FIRST_MASK_WAIT: Duration = Duration::from_secs(2);
+/// Idade máxima de uma máscara assíncrona antes de ser descartada como obsoleta.
+const MAX_MASK_AGE: Duration = Duration::from_millis(750);
 
 /// Erros da camada de segmentação e remoção de fundo.
 #[derive(Debug, Error)]
@@ -288,6 +290,7 @@ struct InferJob {
     height: u32,
     quality: SegmentationQuality,
     timestamp: Duration,
+    captured_at: Instant,
     y4: Vec<f32>,
     r4: Vec<f32>,
     g4: Vec<f32>,
@@ -301,6 +304,7 @@ impl InferJob {
             height: 0,
             quality: SegmentationQuality::Auto,
             timestamp: Duration::ZERO,
+            captured_at: Instant::now(),
             y4: Vec::new(),
             r4: Vec::new(),
             g4: Vec::new(),
@@ -648,6 +652,7 @@ fn run_inference_worker(
                                 );
                                 eng.set_level(next_level);
                             }
+                            mask_out.captured_at = job.captured_at;
                             publish_mask = Some(mask_out);
                         }
                         Err(err) => {
@@ -880,6 +885,7 @@ fn run_compose_worker(
                 job.height = frame.height;
                 job.quality = cfg.quality;
                 job.timestamp = session_start.elapsed();
+                job.captured_at = Instant::now();
                 pipe.copy_quarter_into(&mut job.y4, &mut job.r4, &mut job.g4, &mut job.b4);
 
                 let (lock, cvar) = &*infer_slot;
@@ -989,7 +995,8 @@ fn pull_latest_mask(
     }
     *infer_stats = guard.stats.clone();
     if let Some(mask) = guard.latest.take() {
-        if pipe.apply_external_mask(&mask) {
+        let stale = *has_valid_mask && mask.captured_at.elapsed() > MAX_MASK_AGE;
+        if !stale && pipe.apply_external_mask(&mask) {
             *has_valid_mask = true;
         }
         guard.recycled = Some(mask);

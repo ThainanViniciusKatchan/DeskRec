@@ -43,6 +43,7 @@ use super::{
     ScreenCapturer, SharedFrame, WindowCaptureStatus, WindowId, WindowInfo,
     normalize_point_in_rect, resample_bgra,
 };
+use crate::memory::{MemoryBudget, MemoryKind, MemoryPool};
 use crate::metrics::{Branch, MetricStage, SessionMetrics};
 use crate::overlay::CameraFrame;
 use crate::settings::{CameraOverlay, VerticalPipStyle, VerticalSettings, VerticalSplitSource};
@@ -509,11 +510,49 @@ impl WindowFrameCache {
     fn retain_matching(&mut self, keep: impl Fn(WindowId, u32) -> bool) {
         self.entries.retain(|entry| keep(entry.id, entry.pid));
     }
+
+    fn evict_oldest(&mut self) -> bool {
+        if self.entries.is_empty() {
+            false
+        } else {
+            self.entries.remove(0);
+            true
+        }
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.entries.iter().map(|e| e.data.len() as u64).sum()
+    }
 }
 
 fn frame_cache() -> &'static Mutex<WindowFrameCache> {
     static CACHE: OnceLock<Mutex<WindowFrameCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(WindowFrameCache::default()))
+}
+
+fn cache_total_bytes() -> u64 {
+    frame_cache()
+        .lock()
+        .ok()
+        .map_or(0, |cache| cache.total_bytes())
+}
+
+fn cache_trim_under_pressure(keep_at_most: usize) {
+    if let Ok(mut cache) = frame_cache().lock() {
+        while cache.entries.len() > keep_at_most {
+            if !cache.evict_oldest() {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn cache_clear_all() {
+    if let Ok(mut cache) = frame_cache().lock() {
+        cache.entries.clear();
+    }
 }
 
 fn cache_store(id: WindowId, pid: u32, width: u32, height: u32, data: &[u8]) {
@@ -590,6 +629,7 @@ struct HandlerFlags {
     height: u32,
     fps: u32,
     sink: Arc<dyn FrameSink>,
+    metrics: Option<Arc<SessionMetrics>>,
 }
 
 struct WindowsHandler {
@@ -603,6 +643,7 @@ struct WindowsHandler {
     scratch: Vec<u8>,
     /// Último frame compartilhado na geometria da sessão (`Arc` evita cópia no pacer).
     last: Arc<Vec<u8>>,
+    metrics: Option<Arc<SessionMetrics>>,
 }
 
 impl GraphicsCaptureApiHandler for WindowsHandler {
@@ -621,6 +662,7 @@ impl GraphicsCaptureApiHandler for WindowsHandler {
             generation: 0,
             scratch: Vec::new(),
             last: Arc::new(Vec::new()),
+            metrics: flags.metrics,
         })
     }
 
@@ -629,6 +671,7 @@ impl GraphicsCaptureApiHandler for WindowsHandler {
         frame: &mut WgcFrame<'_>,
         _control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
+        let cb_t0 = self.metrics.as_ref().map(|_| Instant::now());
         let (src_w, src_h) = (frame.width(), frame.height());
         if src_w == 0 || src_h == 0 {
             return Err(WindowsCaptureError::Geometry {
@@ -668,6 +711,9 @@ impl GraphicsCaptureApiHandler for WindowsHandler {
             }
         };
         self.scratch = scratch;
+        if let (Some(metrics), Some(started)) = (&self.metrics, cb_t0) {
+            metrics.record_since(MetricStage::WgcCallback, started);
+        }
 
         result
     }
@@ -896,6 +942,7 @@ struct WindowHandlerFlags {
     hwnd_raw: usize,
     generation: u64,
     shared: Arc<Mutex<WindowShared>>,
+    metrics: Option<Arc<SessionMetrics>>,
 }
 
 struct WindowWgcHandler {
@@ -903,6 +950,7 @@ struct WindowWgcHandler {
     generation: u64,
     shared: Arc<Mutex<WindowShared>>,
     scratch: Vec<u8>,
+    metrics: Option<Arc<SessionMetrics>>,
 }
 
 impl GraphicsCaptureApiHandler for WindowWgcHandler {
@@ -915,6 +963,7 @@ impl GraphicsCaptureApiHandler for WindowWgcHandler {
             generation: ctx.flags.generation,
             shared: ctx.flags.shared,
             scratch: Vec::new(),
+            metrics: ctx.flags.metrics,
         })
     }
 
@@ -923,6 +972,7 @@ impl GraphicsCaptureApiHandler for WindowWgcHandler {
         frame: &mut WgcFrame<'_>,
         _control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
+        let cb_t0 = self.metrics.as_ref().map(|_| Instant::now());
         let (src_w, src_h) = (frame.width(), frame.height());
         if src_w == 0 || src_h == 0 {
             return Ok(());
@@ -946,15 +996,24 @@ impl GraphicsCaptureApiHandler for WindowWgcHandler {
                 let slice = &data[..src_bytes];
                 // Superfície D3D11 recém-criada vazia (`[0,0,0,0]`) em transições
                 // de retorno do systray ou restauração não deve substituir o frame.
-                let pending_emit = if !is_all_zero_bgra(slice)
-                    && let Ok(mut shared) = self.shared.lock()
-                    && shared.active_generation == self.generation
-                    && !shared.suppress_frames
-                {
-                    let needs_immediate_emit = !shared.has_captured_frame || shared.emitted == 0;
-                    shared.store(slice, src_w, src_h);
-                    if needs_immediate_emit {
-                        shared.next_shared_frame().map(|f| (shared.sink.clone(), f))
+                let pending_emit = if !is_all_zero_bgra(slice) {
+                    let lock_t0 = self.metrics.as_ref().map(|_| Instant::now());
+                    let locked = self.shared.lock();
+                    if let (Some(metrics), Some(started)) = (&self.metrics, lock_t0) {
+                        metrics.record_since(MetricStage::WgcLockWait, started);
+                    }
+                    if let Ok(mut shared) = locked
+                        && shared.active_generation == self.generation
+                        && !shared.suppress_frames
+                    {
+                        let needs_immediate_emit =
+                            !shared.has_captured_frame || shared.emitted == 0;
+                        shared.store(slice, src_w, src_h);
+                        if needs_immediate_emit {
+                            shared.next_shared_frame().map(|f| (shared.sink.clone(), f))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -967,6 +1026,9 @@ impl GraphicsCaptureApiHandler for WindowWgcHandler {
             }
         }
         self.scratch = scratch;
+        if let (Some(metrics), Some(started)) = (&self.metrics, cb_t0) {
+            metrics.record_since(MetricStage::WgcCallback, started);
+        }
 
         Ok(())
     }
@@ -977,6 +1039,7 @@ fn start_window_wgc(
     fps: u32,
     generation: u64,
     shared: Arc<Mutex<WindowShared>>,
+    metrics: Option<Arc<SessionMetrics>>,
 ) -> Result<CaptureControl<WindowWgcHandler, WindowsCaptureError>> {
     let window = Window::from_raw_hwnd(hwnd);
     let settings = Settings::new(
@@ -991,6 +1054,7 @@ fn start_window_wgc(
             hwnd_raw: hwnd as usize,
             generation,
             shared,
+            metrics,
         },
     );
 
@@ -1014,6 +1078,7 @@ impl WindowSession {
         fps: u32,
         sink: Box<dyn FrameSink>,
         blank_when_hidden: bool,
+        metrics: Option<Arc<SessionMetrics>>,
     ) -> Result<Self> {
         let hwnd = target.0 as usize as *mut c_void;
         let initial_state = win32::window_state(hwnd);
@@ -1047,7 +1112,7 @@ impl WindowSession {
 
         let (initial_control, initial_status) = match initial_state {
             WindowState::Visible => {
-                let control = start_window_wgc(hwnd, fps, 1, shared.clone())
+                let control = start_window_wgc(hwnd, fps, 1, shared.clone(), metrics.clone())
                     .with_context(|| label.clone())?;
                 (Some(control), WindowCaptureStatus::Live)
             }
@@ -1072,7 +1137,10 @@ impl WindowSession {
                 }
                 (None, status)
             }
-            WindowState::Hidden | WindowState::Closed => unreachable!(),
+            WindowState::Hidden | WindowState::Closed => {
+                cache_remove(target);
+                anyhow::bail!("a janela selecionada está fechada ou oculta na bandeja do sistema");
+            }
         };
 
         let halt = Arc::new(AtomicBool::new(false));
@@ -1100,6 +1168,7 @@ impl WindowSession {
                     thread_halt,
                     thread_finished,
                     thread_status,
+                    metrics,
                 );
             })
             .context("falha ao criar a thread de monitoramento da janela")?;
@@ -1146,6 +1215,7 @@ fn run_window_pacer(
     halt: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     status: Arc<AtomicU8>,
+    metrics: Option<Arc<SessionMetrics>>,
 ) {
     let hwnd = hwnd_raw as *mut c_void;
     let mut generation: u64 = 1;
@@ -1199,7 +1269,13 @@ fn run_window_pacer(
                             guard.active_generation = generation;
                             guard.suppress_frames = false;
                         }
-                        match start_window_wgc(hwnd, fps, generation, shared.clone()) {
+                        match start_window_wgc(
+                            hwnd,
+                            fps,
+                            generation,
+                            shared.clone(),
+                            metrics.clone(),
+                        ) {
                             Ok(control) => {
                                 wgc_control = Some(control);
                                 last_wgc_retry = None;
@@ -1696,14 +1772,27 @@ fn render_gpu_tick(shared: &Arc<Mutex<GpuRuntimeState>>, sinks: &GpuSinks) -> Gp
     let mut preview_nv12 = None;
     if want_v_preview || want_h_preview {
         let now = Instant::now();
+        let budget_pressure = sinks
+            .memory_budget
+            .as_ref()
+            .is_some_and(|b| b.is_under_pressure());
+        let ring_pressure = out.h_still_drawing
+            || out.v_still_drawing
+            || out.h_occupied >= STAGING_RING_LEN - 1
+            || out.v_occupied >= STAGING_RING_LEN - 1;
+        let effective_interval = if budget_pressure || ring_pressure {
+            preview_interval.max(crate::preview::DUAL_CONSERVATIVE_INTERVAL)
+        } else {
+            preview_interval
+        };
         let preview_due = guard
             .last_preview_at
-            .is_none_or(|prev| now.duration_since(prev) >= preview_interval);
+            .is_none_or(|prev| now.duration_since(prev) >= effective_interval);
         if preview_due {
-            let under_pressure = out.h_still_drawing
-                || out.v_still_drawing
-                || out.h_occupied >= STAGING_RING_LEN - 1
-                || out.v_occupied >= STAGING_RING_LEN - 1;
+            let under_pressure = ring_pressure || budget_pressure;
+            if budget_pressure {
+                cache_trim_under_pressure(1);
+            }
             if preview_buf.has_unread() {
                 if let Some(m) = &sinks.metrics {
                     m.inc_preview_skipped_unread();
@@ -1828,6 +1917,9 @@ fn drain_gpu_session(shared: &Arc<Mutex<GpuRuntimeState>>, sinks: &GpuSinks) {
     if let Some(m) = &sinks.metrics {
         m.emit_final_report();
     }
+    if let Some(b) = &sinks.memory_budget {
+        log::info!("[memory] {}", b.snapshot().format_summary());
+    }
 }
 
 struct GpuSinks {
@@ -1836,6 +1928,8 @@ struct GpuSinks {
     preview_buf: Arc<crate::preview::PreviewBuffer>,
     ingestor: Arc<GpuSourceIngestor>,
     metrics: Option<Arc<SessionMetrics>>,
+    memory_budget: Option<Arc<MemoryBudget>>,
+    _cache_lease: Option<crate::memory::BudgetLease>,
     suppress_frames: AtomicBool,
     active_generation: AtomicU64,
     init_failed: AtomicBool,
@@ -1859,6 +1953,10 @@ fn split_gpu_sinks(plan: &mut GpuRecordingPlan, metrics: Option<Arc<SessionMetri
     }
 
     plan.preview_buffer.set_metrics(metrics.clone());
+    let memory_budget = plan.memory_budget.clone();
+    let _cache_lease = memory_budget
+        .as_ref()
+        .map(|b| b.reserve(MemoryKind::CpuRam, MemoryPool::Cache, cache_total_bytes()));
     let h_out = plan.horizontal.as_mut().map(|h| {
         let prev = std::mem::replace(&mut h.sink, Box::new(ArcSinkProxy(Arc::new(NoopSink))));
         let arc: Arc<dyn FrameSink> = Arc::from(prev);
@@ -1878,8 +1976,10 @@ fn split_gpu_sinks(plan: &mut GpuRecordingPlan, metrics: Option<Arc<SessionMetri
         h_out,
         v_out,
         preview_buf: plan.preview_buffer.clone(),
-        ingestor: Arc::new(GpuSourceIngestor::new(1)),
+        ingestor: Arc::new(GpuSourceIngestor::new_with_budget(1, memory_budget.clone())),
         metrics,
+        memory_budget,
+        _cache_lease,
         suppress_frames: AtomicBool::new(false),
         active_generation: AtomicU64::new(1),
         init_failed: AtomicBool::new(false),
@@ -1948,10 +2048,11 @@ impl GraphicsCaptureApiHandler for GpuDisplayHandler {
                 return Ok(());
             }
             if guard.compositor.is_none() {
-                match D3D11GpuCompositor::new_with_ingestor(
+                match D3D11GpuCompositor::new_with_ingestor_and_budget(
                     frame.device().clone(),
                     frame.device_context().clone(),
                     self.sinks.ingestor.clone(),
+                    self.sinks.memory_budget.clone(),
                 ) {
                     Ok(comp) => guard.compositor = Some(comp),
                     Err(err) => {
@@ -2076,10 +2177,11 @@ impl GraphicsCaptureApiHandler for GpuWindowWgcHandler {
                 return Ok(());
             }
             if guard.compositor.is_none() {
-                match D3D11GpuCompositor::new_with_ingestor(
+                match D3D11GpuCompositor::new_with_ingestor_and_budget(
                     frame.device().clone(),
                     frame.device_context().clone(),
                     self.sinks.ingestor.clone(),
+                    self.sinks.memory_budget.clone(),
                 ) {
                     Ok(comp) => guard.compositor = Some(comp),
                     Err(err) => {
@@ -2623,6 +2725,7 @@ impl WindowsCapturer {
                 height,
                 fps,
                 sink: shared_sink.clone(),
+                metrics: self.metrics.clone(),
             },
         );
 
@@ -2749,7 +2852,13 @@ impl ScreenCapturer for WindowsCapturer {
             }
 
             CaptureTarget::Window(target) => {
-                let session = WindowSession::start(target, fps, sink, self.blank_when_hidden)?;
+                let session = WindowSession::start(
+                    target,
+                    fps,
+                    sink,
+                    self.blank_when_hidden,
+                    self.metrics.clone(),
+                )?;
                 self.session = Some(ActiveSession::Window(session));
             }
         }
@@ -3447,6 +3556,7 @@ mod tests {
             })),
             preview_buffer: preview_buf.clone(),
             preview_interval: Duration::ZERO,
+            memory_budget: None,
         };
 
         let sinks = Arc::new(split_gpu_sinks(&mut plan, Some(metrics.clone())));

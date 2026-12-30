@@ -182,4 +182,7 @@ pub struct EncoderSummary {
     pub frames_written: u64,
     pub output: PathBuf,
     pub bytes: u64,
+    pub bytes_written: u64,
+    pub encoder_name: &'static str,
+    pub used_software_fallback: bool,
 }

@@ -38,6 +38,7 @@ use deskrec::config;
 use deskrec::encoder::{self, Container, PixelFormat, VideoCodec};
 use deskrec::face_tracker::{AsyncFaceTracker, SharedMaskFaceTracker};
 use deskrec::hotkeys::{self, CaptureOutcome, HotkeyFailure, HotkeyManager, Shortcut};
+use deskrec::memory::MemoryBudget;
 use deskrec::metrics::{Branch, SessionMetrics};
 use deskrec::overlay::{CameraSlot, CameraTap, OverlaySink};
 use deskrec::pipeline::{
@@ -712,6 +713,7 @@ pub fn run() -> Result<()> {
                 || (!drop_frames && fps >= 60);
 
             let buffer = preview_client.buffer.clone();
+            let memory_budget = MemoryBudget::default_for_recording();
             let session_metrics = SessionMetrics::new(Duration::from_secs(2));
             let metrics_gpu_reported = Arc::new(AtomicBool::new(false));
             buffer.set_metrics(Some(session_metrics.clone()));
@@ -745,7 +747,8 @@ pub fn run() -> Result<()> {
                             out_height,
                             fps,
                             PixelFormat::Bgra8,
-                        );
+                        )
+                        .with_memory_budget(memory_budget.clone());
                         recording.codec = codec;
                         recording.container = container;
                         recording.drop_frames = drop_frames;
@@ -770,11 +773,14 @@ pub fn run() -> Result<()> {
                         let clock = handle.clock();
                         let session_stats = SessionStats::Single(handle.stats());
                         let h_pipeline_sink = handle.sink();
-                        let preview_tap: Box<dyn FrameSink> = Box::new(PreviewTap::with_enabled(
-                            Some(Box::new(handle.sink())),
-                            buffer.clone(),
-                            preview_enabled.clone(),
-                        ));
+                        let preview_tap: Box<dyn FrameSink> =
+                            Box::new(PreviewTap::with_enabled_interval_and_metrics(
+                                Some(Box::new(handle.sink())),
+                                buffer.clone(),
+                                preview_enabled.clone(),
+                                PREVIEW_TICK,
+                                Some(session_metrics.clone()),
+                            ));
                         let overlay_sink: Box<dyn FrameSink> = Box::new(OverlaySink::shared(
                             Some(preview_tap),
                             slot.clone(),
@@ -797,6 +803,7 @@ pub fn run() -> Result<()> {
                             overlay_config: shared_overlay.clone(),
                             preview_buffer: buffer.clone(),
                             preview_interval: PREVIEW_TICK,
+                            memory_budget: Some(memory_budget.clone()),
                         });
                         (
                             RecordingSession::Single {
@@ -821,7 +828,8 @@ pub fn run() -> Result<()> {
                             vertical::VERTICAL_HEIGHT,
                             fps,
                             PixelFormat::Bgra8,
-                        );
+                        )
+                        .with_memory_budget(memory_budget.clone());
                         recording.codec = codec;
                         recording.container = container;
                         recording.drop_frames = drop_frames;
@@ -846,11 +854,14 @@ pub fn run() -> Result<()> {
                         let clock = handle.clock();
                         let session_stats = SessionStats::Single(handle.stats());
                         let v_pipeline_sink = handle.sink();
-                        let preview_tap: Box<dyn FrameSink> = Box::new(PreviewTap::with_enabled(
-                            Some(Box::new(handle.sink())),
-                            buffer.clone(),
-                            preview_enabled.clone(),
-                        ));
+                        let preview_tap: Box<dyn FrameSink> =
+                            Box::new(PreviewTap::with_enabled_interval_and_metrics(
+                                Some(Box::new(handle.sink())),
+                                buffer.clone(),
+                                preview_enabled.clone(),
+                                PREVIEW_TICK,
+                                Some(session_metrics.clone()),
+                            ));
                         let initial_target = match &target {
                             RecordingTarget::Screen { target, .. } => Some(*target),
                             RecordingTarget::Camera { .. } => None,
@@ -897,6 +908,7 @@ pub fn run() -> Result<()> {
                             overlay_config: shared_overlay.clone(),
                             preview_buffer: buffer.clone(),
                             preview_interval: PREVIEW_TICK,
+                            memory_budget: Some(memory_budget.clone()),
                         });
                         (
                             RecordingSession::Single {
@@ -929,7 +941,8 @@ pub fn run() -> Result<()> {
                             h_height,
                             fps,
                             PixelFormat::Bgra8,
-                        );
+                        )
+                        .with_memory_budget(memory_budget.clone());
                         h_recording.codec = codec;
                         h_recording.container = container;
                         h_recording.drop_frames = drop_frames;
@@ -943,7 +956,8 @@ pub fn run() -> Result<()> {
                             vertical::VERTICAL_HEIGHT,
                             fps,
                             PixelFormat::Bgra8,
-                        );
+                        )
+                        .with_memory_budget(memory_budget.clone());
                         v_recording.codec = codec;
                         v_recording.container = container;
                         v_recording.drop_frames = drop_frames;
@@ -994,11 +1008,12 @@ pub fn run() -> Result<()> {
                         let h_pipeline_sink = h_handle.sink();
                         let v_pipeline_sink = v_handle.sink();
                         let h_preview_tap: Box<dyn FrameSink> =
-                            Box::new(PreviewTap::with_enabled_and_interval(
+                            Box::new(PreviewTap::with_enabled_interval_and_metrics(
                                 Some(Box::new(h_handle.sink())),
                                 buffer.clone(),
                                 preview_horizontal_enabled.clone(),
                                 deskrec::preview::DUAL_MIN_INTERVAL,
+                                Some(session_metrics.clone()),
                             ));
                         let h_overlay: Box<dyn FrameSink> = Box::new(OverlaySink::shared(
                             Some(h_preview_tap),
@@ -1008,11 +1023,12 @@ pub fn run() -> Result<()> {
                         let h_switch = SwitchSink::new(h_overlay, h_width, h_height);
 
                         let v_preview_tap: Box<dyn FrameSink> =
-                            Box::new(PreviewTap::with_enabled_and_interval(
+                            Box::new(PreviewTap::with_enabled_interval_and_metrics(
                                 Some(Box::new(v_handle.sink())),
                                 buffer.clone(),
                                 preview_vertical_enabled.clone(),
                                 deskrec::preview::DUAL_MIN_INTERVAL,
+                                Some(session_metrics.clone()),
                             ));
                         let initial_target = match &target {
                             RecordingTarget::Screen { target, .. } => Some(*target),
@@ -1042,12 +1058,13 @@ pub fn run() -> Result<()> {
                             face_tracker,
                         );
 
-                        let dual_sink = match DualSink::new(
+                        let dual_sink = match DualSink::new_with_metrics(
                             h_switch.handle(),
                             h_switch.handle(),
                             vsink.screen_handle(),
                             vsink.camera_main_handle(),
                             drop_frames,
+                            Some(session_metrics.clone()),
                         ) {
                             Ok(dual) => dual,
                             Err(err) => {
@@ -1093,6 +1110,7 @@ pub fn run() -> Result<()> {
                             overlay_config: shared_overlay.clone(),
                             preview_buffer: buffer.clone(),
                             preview_interval: deskrec::preview::DUAL_MIN_INTERVAL,
+                            memory_budget: Some(memory_budget.clone()),
                         });
                         (
                             RecordingSession::Dual {
@@ -1234,6 +1252,7 @@ pub fn run() -> Result<()> {
             let last_detected = cached_last_detected_lang();
             let subtitle_settings = subtitle_settings_from_ui(&ui, last_detected.as_deref());
             let mut subtitle_start_note = String::new();
+            let mut subtitle_dropped_chunks = None;
             let subtitle_audio_tap = if subtitle_settings.enabled && source.is_enabled() {
                 let sub_config = SubtitleSessionConfig {
                     language_mode: subtitle_settings.language_mode,
@@ -1245,6 +1264,7 @@ pub fn run() -> Result<()> {
                 };
                 match SubtitleSession::start(sub_config) {
                     Ok((sub_session, sub_tx, sub_events)) => {
+                        subtitle_dropped_chunks = Some(sub_session.dropped_chunks_counter());
                         let max_threads = if orientation == RecordingOrientation::Both {
                             Some(dual_software_threads())
                         } else {
@@ -1385,6 +1405,7 @@ pub fn run() -> Result<()> {
                     session_start: None,
                     offset_ms: ui.get_audio_offset_ms().round().clamp(-500.0, 500.0) as i32,
                     subtitle_tap: subtitle_audio_tap,
+                    subtitle_dropped_chunks,
                 };
 
                 let slot = Arc::new(Mutex::new(AudioSlot::default()));
@@ -1471,6 +1492,7 @@ pub fn run() -> Result<()> {
                 .into(),
             );
 
+            let overload_warned = Cell::new(false);
             ticker.start(TimerMode::Repeated, Duration::from_millis(200), {
                 let weak = weak.clone();
                 let weak_tray = weak_tray.clone();
@@ -1522,6 +1544,16 @@ pub fn run() -> Result<()> {
 
                     if let Some(stats) = stats.borrow().as_ref() {
                         ui.set_dropped_frames(stats.dropped() as i32);
+                        let bp_waits = stats.backpressure_waits();
+                        if !overload_warned.get() && bp_waits > 0 {
+                            overload_warned.set(true);
+                            let current = ui.get_status_text().to_string();
+                            if !current.contains("sobrecarga") {
+                                ui.set_status_text(
+                                    format!("{current} · sobrecarga no encoder ({bp_waits} esperas)").into(),
+                                );
+                            }
+                        }
                     }
 
                     let mut sub_events = Vec::new();
@@ -4269,6 +4301,19 @@ impl SessionStats {
                 .saturating_add(vertical_worker_dropped.load(Ordering::Relaxed)),
         }
     }
+
+    fn backpressure_waits(&self) -> u64 {
+        match self {
+            Self::Single(stats) => stats.backpressure_waits(),
+            Self::Dual {
+                horizontal,
+                vertical,
+                ..
+            } => horizontal
+                .backpressure_waits()
+                .saturating_add(vertical.backpressure_waits()),
+        }
+    }
 }
 
 fn apply_subtitle_job(
@@ -4486,6 +4531,12 @@ fn finalize_recording_files(
                     let bytes = std::fs::metadata(&output)
                         .map(|meta| meta.len())
                         .unwrap_or(summary.encoder.bytes);
+                    if summary.encoder.used_software_fallback {
+                        note.push_str(&format!(
+                            " · encoder fallback: {}",
+                            summary.encoder.encoder_name
+                        ));
+                    }
 
                     let message = format!(
                         "Salvo em {} · {} frames · {:.1} MB · {} descartados{note}",
@@ -4619,8 +4670,14 @@ fn finalize_recording_files(
 
             let mut parts: Vec<String> = Vec::with_capacity(saved.len());
             let mut total_dropped: u64 = 0;
-            for (_, summary, _, _, _) in &saved {
+            for (label, summary, _, _, _) in &saved {
                 total_dropped = total_dropped.saturating_add(summary.frames_dropped);
+                if summary.encoder.used_software_fallback {
+                    note.push_str(&format!(
+                        " · fallback {label}: {}",
+                        summary.encoder.encoder_name
+                    ));
+                }
                 let output = &summary.encoder.output;
                 let bytes = std::fs::metadata(output)
                     .map(|meta| meta.len())
@@ -5079,6 +5136,7 @@ struct GpuPlanFactory {
     overlay_config: Arc<RwLock<CameraOverlay>>,
     preview_buffer: Arc<PreviewBuffer>,
     preview_interval: Duration,
+    memory_budget: Option<Arc<MemoryBudget>>,
 }
 
 impl GpuPlanFactory {
@@ -5115,6 +5173,7 @@ impl GpuPlanFactory {
             overlay_config: self.overlay_config.clone(),
             preview_buffer: self.preview_buffer.clone(),
             preview_interval: self.preview_interval,
+            memory_budget: self.memory_budget.clone(),
         }
     }
 }

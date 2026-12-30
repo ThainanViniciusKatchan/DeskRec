@@ -6,7 +6,7 @@
 //! movimento, classificação em blocos 4×4 e composição (recorte via alpha no
 //! canal A ou desfoque gaussiano do fundo).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::SegmentationError;
 use super::guided::GuidedFilter;
@@ -66,6 +66,7 @@ pub(crate) struct MaskUpdate {
     pub(crate) w4: usize,
     pub(crate) h4: usize,
     pub(crate) level: Level,
+    pub(crate) captured_at: Instant,
     pub(crate) a4: Vec<f32>,
     pub(crate) b4_coef: Vec<f32>,
     pub(crate) cells: Vec<u8>,
@@ -78,6 +79,7 @@ impl MaskUpdate {
             w4,
             h4,
             level,
+            captured_at: Instant::now(),
             a4: vec![0.0; n4],
             b4_coef: vec![0.0; n4],
             cells: vec![MIXED; n4],

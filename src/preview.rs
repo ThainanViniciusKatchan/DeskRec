@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::capture::{Frame, FrameSink, SharedFrame};
-use crate::metrics::SessionMetrics;
+use crate::metrics::{MetricStage, SessionMetrics};
 
 /// Tamanho máximo da imagem de preview na janela principal.
 pub const MAX_WIDTH: u32 = 480;
@@ -354,6 +354,7 @@ pub struct PreviewTap {
     min_interval: Duration,
     /// Quando `false`, pula a conversão/cópia do preview (janela oculta ou minimizada).
     enabled: Arc<AtomicBool>,
+    metrics: Option<Arc<SessionMetrics>>,
     /// Buffers reaproveitados quando não há sink de gravação por trás.
     pool: Mutex<Vec<Vec<u8>>>,
 }
@@ -382,18 +383,35 @@ impl PreviewTap {
         enabled: Arc<AtomicBool>,
         min_interval: Duration,
     ) -> Self {
+        Self::with_enabled_interval_and_metrics(inner, buffer, enabled, min_interval, None)
+    }
+
+    pub fn with_enabled_interval_and_metrics(
+        inner: Option<Box<dyn FrameSink>>,
+        buffer: Arc<PreviewBuffer>,
+        enabled: Arc<AtomicBool>,
+        min_interval: Duration,
+        metrics: Option<Arc<SessionMetrics>>,
+    ) -> Self {
         Self {
             inner,
             buffer,
             last_update: Mutex::new(None),
             min_interval,
             enabled,
+            metrics,
             pool: Mutex::new(Vec::new()),
         }
     }
 
     fn tap_slice(&self, width: u32, height: u32, data: &[u8]) {
-        if !self.enabled.load(Ordering::Relaxed) || self.buffer.has_unread() {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        if self.buffer.has_unread() {
+            if let Some(m) = &self.metrics {
+                m.inc_preview_skipped_unread();
+            }
             return;
         }
         let now = Instant::now();
@@ -413,7 +431,12 @@ impl PreviewTap {
         };
 
         if due {
+            let started = self.metrics.as_ref().map(|_| Instant::now());
             self.buffer.update(width, height, data);
+            if let (Some(m), Some(t0)) = (&self.metrics, started) {
+                m.record_since(MetricStage::PreviewUpdate, t0);
+                m.inc_preview_updated();
+            }
         }
     }
 }

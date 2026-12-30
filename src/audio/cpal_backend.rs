@@ -152,6 +152,7 @@ pub fn start(request: &AudioRequest) -> Result<AudioSession> {
             request.session_start,
             request.offset_ms,
             request.subtitle_tap.clone(),
+            request.subtitle_dropped_chunks.clone(),
         ) {
             Ok(handle) => session.handles.push(handle),
             Err(err) => {
@@ -184,6 +185,7 @@ fn start_one(
     session_start: Option<Instant>,
     offset_ms: i32,
     subtitle_tap: Option<Sender<AudioPcmChunk>>,
+    subtitle_dropped_chunks: Option<Arc<AtomicU64>>,
 ) -> Result<AudioHandle> {
     let source = match role {
         AudioRole::Microphone => AudioSource::Microphone,
@@ -238,6 +240,7 @@ fn start_one(
                 writer_stats,
                 gain,
                 subtitle_tap,
+                subtitle_dropped_chunks,
             )
         })
         .context("falha ao criar a thread de escrita de áudio")?;
@@ -459,6 +462,7 @@ fn write_silence_frames<W: Write>(
 
 fn emit_silence_tap(
     subtitle_tap: Option<&Sender<AudioPcmChunk>>,
+    dropped_chunks: Option<&AtomicU64>,
     role: AudioRole,
     sample_rate: u32,
     frame_offset: u64,
@@ -466,19 +470,24 @@ fn emit_silence_tap(
 ) {
     if let Some(tap) = subtitle_tap
         && silence_frames > 0
+        && tap
+            .try_send(AudioPcmChunk {
+                role,
+                sample_rate,
+                frame_offset,
+                mono_samples: Vec::new(),
+                silence_frames,
+            })
+            .is_err()
+        && let Some(counter) = dropped_chunks
     {
-        let _ = tap.try_send(AudioPcmChunk {
-            role,
-            sample_rate,
-            frame_offset,
-            mono_samples: Vec::new(),
-            silence_frames,
-        });
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 fn emit_samples_tap(
     subtitle_tap: Option<&Sender<AudioPcmChunk>>,
+    dropped_chunks: Option<&AtomicU64>,
     role: AudioRole,
     spec: Spec,
     frame_offset: u64,
@@ -499,13 +508,19 @@ fn emit_samples_tap(
         let sum: f32 = frame.iter().copied().sum();
         mono.push((sum * inv_channels * gain).clamp(-1.0, 1.0));
     }
-    let _ = tap.try_send(AudioPcmChunk {
-        role,
-        sample_rate: spec.sample_rate,
-        frame_offset,
-        mono_samples: mono,
-        silence_frames: 0,
-    });
+    if tap
+        .try_send(AudioPcmChunk {
+            role,
+            sample_rate: spec.sample_rate,
+            frame_offset,
+            mono_samples: mono,
+            silence_frames: 0,
+        })
+        .is_err()
+        && let Some(counter) = dropped_chunks
+    {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -521,6 +536,7 @@ fn pump_audio<W: Write>(
     stats: &Stats,
     gain: f32,
     subtitle_tap: Option<&Sender<AudioPcmChunk>>,
+    subtitle_dropped_chunks: Option<&AtomicU64>,
 ) -> Result<u64> {
     let mut bytes: Vec<u8> = Vec::with_capacity(4096);
     let mut silence: Vec<u8> = Vec::new();
@@ -546,6 +562,7 @@ fn pump_audio<W: Write>(
                             write_silence_frames(writer, &mut silence, gap, channels, rate, stats)?;
                         emit_silence_tap(
                             subtitle_tap,
+                            subtitle_dropped_chunks,
                             role,
                             spec.sample_rate,
                             frames_written,
@@ -563,6 +580,7 @@ fn pump_audio<W: Write>(
                             write_silence_frames(writer, &mut silence, gap, channels, rate, stats)?;
                         emit_silence_tap(
                             subtitle_tap,
+                            subtitle_dropped_chunks,
                             role,
                             spec.sample_rate,
                             frames_written,
@@ -578,6 +596,7 @@ fn pump_audio<W: Write>(
                         write_silence_frames(writer, &mut silence, gap, channels, rate, stats)?;
                     emit_silence_tap(
                         subtitle_tap,
+                        subtitle_dropped_chunks,
                         role,
                         spec.sample_rate,
                         frames_written,
@@ -605,7 +624,15 @@ fn pump_audio<W: Write>(
                         .write_all(&bytes)
                         .context("falha ao enviar áudio para o ffmpeg")?;
 
-                    emit_samples_tap(subtitle_tap, role, spec, frames_written, slice, gain);
+                    emit_samples_tap(
+                        subtitle_tap,
+                        subtitle_dropped_chunks,
+                        role,
+                        spec,
+                        frames_written,
+                        slice,
+                        gain,
+                    );
                     frames_written += slice.len() as u64 / channels;
                     stats
                         .written
@@ -629,6 +656,7 @@ fn pump_audio<W: Write>(
                         write_silence_frames(writer, &mut silence, gap, channels, rate, stats)?;
                     emit_silence_tap(
                         subtitle_tap,
+                        subtitle_dropped_chunks,
                         role,
                         spec.sample_rate,
                         frames_written,
@@ -653,6 +681,7 @@ fn pump_audio<W: Write>(
         let written = write_silence_frames(writer, &mut silence, tail, channels, rate, stats)?;
         emit_silence_tap(
             subtitle_tap,
+            subtitle_dropped_chunks,
             role,
             spec.sample_rate,
             frames_written,
@@ -678,6 +707,7 @@ fn write_aac(
     stats: Arc<Stats>,
     gain: f32,
     subtitle_tap: Option<Sender<AudioPcmChunk>>,
+    subtitle_dropped_chunks: Option<Arc<AtomicU64>>,
 ) -> Result<AudioSummary> {
     let mut child = ffmpeg_command()
         .args(["-hide_banner", "-loglevel", "error", "-y"])
@@ -722,6 +752,7 @@ fn write_aac(
         &stats,
         gain,
         subtitle_tap.as_ref(),
+        subtitle_dropped_chunks.as_deref(),
     )?;
     drop(subtitle_tap);
 
@@ -813,6 +844,7 @@ mod tests {
             &stats,
             1.0,
             None,
+            None,
         )
         .unwrap();
 
@@ -852,6 +884,7 @@ mod tests {
             &end_at,
             &stats,
             1.0,
+            None,
             None,
         )
         .unwrap();
@@ -896,6 +929,7 @@ mod tests {
             &stats,
             1.0,
             None,
+            None,
         )
         .unwrap();
 
@@ -934,6 +968,7 @@ mod tests {
             &end_at,
             &stats,
             1.0,
+            None,
             None,
         )
         .unwrap();
@@ -982,6 +1017,7 @@ mod tests {
             &stats,
             2.0,
             Some(&tap_tx),
+            None,
         )
         .unwrap();
         drop(tap_tx);
@@ -1040,11 +1076,53 @@ mod tests {
             &stats,
             1.0,
             None,
+            None,
         )
         .unwrap();
 
         assert_eq!(frames, 200);
         let decoded = decode_f32le(&out);
         assert!(decoded.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn subtitle_tap_counts_dropped_chunks_when_channel_is_full() {
+        let spec = Spec {
+            sample_rate: 1000,
+            channels: 1,
+        };
+        let anchor = Instant::now();
+        let (tx, rx) = bounded(4);
+        let (tap_tx, _tap_rx) = bounded(1);
+        let dropped = Arc::new(AtomicU64::new(0));
+
+        tx.send(AudioBlock {
+            samples: vec![0.3; 20],
+            captured_at: anchor + Duration::from_millis(50),
+        })
+        .unwrap();
+        drop(tx);
+
+        let end_at = Mutex::new(Some(anchor + Duration::from_millis(100)));
+        let stats = Stats::default();
+        let mut out = Vec::new();
+        let frames = pump_audio(
+            &mut out,
+            AudioRole::Microphone,
+            spec,
+            &rx,
+            None,
+            anchor,
+            0,
+            &end_at,
+            &stats,
+            1.0,
+            Some(&tap_tx),
+            Some(&dropped),
+        )
+        .unwrap();
+
+        assert_eq!(frames, 100);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
     }
 }

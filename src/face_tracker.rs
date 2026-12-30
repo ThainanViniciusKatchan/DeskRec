@@ -15,6 +15,8 @@ use crate::segmentation::{ModelShape, OnnxSegmenter, Segmenter, SharedPersonMask
 /// Idade máxima de uma máscara compartilhada do `MatteSink` antes de recorrer
 /// ao `AsyncFaceTracker` próprio (usada como fallback quando `active == false`).
 const SHARED_MASK_MAX_AGE: Duration = Duration::from_millis(1500);
+/// Idade máxima de uma detecção facial assíncrona antes de ser considerada obsoleta.
+const MAX_FACE_DETECTION_AGE: Duration = Duration::from_millis(750);
 
 /// Intervalo mínimo entre inferências de rastreamento de rosto (~15 Hz).
 const TRACK_INTERVAL: Duration = Duration::from_millis(66);
@@ -675,6 +677,7 @@ impl DetectionFilter {
 struct FaceJob {
     src_w: u32,
     src_h: u32,
+    captured_at: Instant,
     rgb: Vec<f32>,
 }
 
@@ -716,6 +719,8 @@ struct LazyWorker {
     min_interval: Duration,
 }
 
+type TimedCenter = (Instant, (f32, f32));
+
 /// Rastreador facial assíncrono com inicialização preguiçosa (*lazy*).
 ///
 /// Nenhuma thread nem modelo ONNX é iniciado enquanto [`Self::submit_bgra`] não
@@ -723,7 +728,7 @@ struct LazyWorker {
 pub struct AsyncFaceTracker {
     mw: usize,
     mh: usize,
-    latest: Arc<Mutex<Option<(f32, f32)>>>,
+    latest: Arc<Mutex<Option<TimedCenter>>>,
     filter: Arc<Mutex<DetectionFilter>>,
     inner: Mutex<LazyWorker>,
 }
@@ -841,6 +846,7 @@ impl FaceTrackSource for AsyncFaceTracker {
             guard.pending = Some(FaceJob {
                 src_w: width,
                 src_h: height,
+                captured_at: Instant::now(),
                 rgb,
             });
             cvar.notify_one();
@@ -851,7 +857,8 @@ impl FaceTrackSource for AsyncFaceTracker {
     }
 
     fn latest(&self) -> Option<(f32, f32)> {
-        self.latest.lock().ok().and_then(|guard| *guard)
+        let (captured_at, pos) = self.latest.lock().ok().and_then(|guard| *guard)?;
+        (captured_at.elapsed() <= MAX_FACE_DETECTION_AGE).then_some(pos)
     }
 
     fn reset(&self) {
@@ -958,7 +965,7 @@ fn run_face_worker(
     mh: usize,
     factory: DetectorFactory,
     slot: Arc<(Mutex<JobSlot>, Condvar)>,
-    latest: Arc<Mutex<Option<(f32, f32)>>>,
+    latest: Arc<Mutex<Option<TimedCenter>>>,
     filter: Arc<Mutex<DetectionFilter>>,
 ) {
     let mut detector: Option<Box<dyn FaceDetector>> = None;
@@ -996,10 +1003,13 @@ fn run_face_worker(
             if let Some(det) = detector.as_mut()
                 && let Some(rgb) = job_rgb.as_deref()
             {
+                if job.captured_at.elapsed() > MAX_FACE_DETECTION_AGE {
+                    return;
+                }
                 let raw = det.detect_planar_rgb(mw, mh, job.src_w, job.src_h, rgb);
                 let filtered = filter.lock().ok().map(|mut f| f.update(raw)).unwrap_or(raw);
                 if let Ok(mut out) = latest.lock() {
-                    *out = filtered;
+                    *out = filtered.map(|pos| (job.captured_at, pos));
                 }
             }
         }));
@@ -1263,6 +1273,22 @@ mod tests {
 
         tracker.reset();
         assert_eq!(tracker.latest(), None);
+    }
+
+    #[test]
+    fn async_face_tracker_discards_stale_detection() {
+        let tracker = AsyncFaceTracker::with_factory(Duration::ZERO, || None);
+        if let Ok(mut guard) = tracker.latest.lock() {
+            *guard = Some((
+                Instant::now() - MAX_FACE_DETECTION_AGE - Duration::from_millis(50),
+                (0.3, 0.4),
+            ));
+        }
+        assert_eq!(tracker.latest(), None);
+        if let Ok(mut guard) = tracker.latest.lock() {
+            *guard = Some((Instant::now(), (0.3, 0.4)));
+        }
+        assert_eq!(tracker.latest(), Some((0.3, 0.4)));
     }
 
     #[test]

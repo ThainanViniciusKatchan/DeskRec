@@ -424,11 +424,143 @@ pub struct FfmpegWriter {
     stderr: Option<JoinHandle<String>>,
     spec: VideoSpec,
     output: PathBuf,
+    backend: HardwareEncoder,
+    used_software_fallback: bool,
     bytes_written: u64,
     frames_written: u64,
     metrics: Option<Arc<SessionMetrics>>,
     branch: Branch,
     child_reaped: bool,
+}
+
+fn spawn_ffmpeg_process(
+    spec: VideoSpec,
+    output: &Path,
+    backend: HardwareEncoder,
+) -> Result<(Child, PipeStdin, Option<JoinHandle<String>>)> {
+    let enc_args = encoder_args(spec.codec, backend, spec.fast_preset, spec.max_threads);
+
+    // Keyframe a cada 2 s garante limpeza do GOP e gravação rápida em MP4
+    // fragmentado (+frag_keyframe) mesmo quando a fonte entrega frames irregulares.
+    // Em software (`libx264`/`libx265`), inicia o processo com prioridade abaixo
+    // do normal para não disputar CPU com jogos/aplicativos gravados.
+    let gop_size = spec.fps.saturating_mul(2).max(1).to_string();
+    let mut cmd = ffmpeg_command_with_priority(backend == HardwareEncoder::Software);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "rawvideo", "-pixel_format", spec.format.ffmpeg_name()]);
+
+    if spec.format == super::PixelFormat::Nv12 {
+        // O buffer NV12 já chega convertido em BT.709 limited range (GPU ou CPU);
+        // sinalizar a entrada impede reconversão 601→709 pelo swscale (yuv420p).
+        cmd.args([
+            "-color_range",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+        ]);
+    }
+
+    cmd.args(["-video_size", &format!("{}x{}", spec.width, spec.height)])
+        .args(["-framerate", &spec.fps.to_string()])
+        .args(["-i", "-", "-an"])
+        .args(&enc_args)
+        .args([
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+        ])
+        .args(["-g", &gop_size]);
+
+    // Fallback RGB (dimensões ímpares ou BGRA/RGBA direto) força dimensões pares
+    // e matriz BT.709 limited range para paridade com o caminho NV12.
+    if spec.format != super::PixelFormat::Nv12 {
+        cmd.args([
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv",
+        ]);
+    } else if !spec.width.is_multiple_of(2) || !spec.height.is_multiple_of(2) {
+        cmd.args(["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]);
+    }
+
+    if spec.codec == VideoCodec::H265 && spec.container == Container::Mp4 {
+        // Sem a tag hvc1, players da Apple se recusam a abrir HEVC em MP4.
+        cmd.args(["-tag:v", "hvc1"]);
+    }
+
+    if spec.container == Container::Mp4 {
+        // MP4 **fragmentado**: cada fragmento é autônomo, então o arquivo
+        // continua reproduzível mesmo se a gravação for interrompida
+        // (queda de energia, travamento). `+faststart` reescrevia o arquivo
+        // inteiro depois de fechar o stdin — em gravações longas passava do
+        // prazo de espera e o MP4 ficava sem índice.
+        cmd.args(["-movflags", "+frag_keyframe+empty_moov+default_base_moof"]);
+    }
+
+    cmd.args(["-f", spec.container.ffmpeg_format()])
+        .arg(output)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().with_context(|| {
+        format!(
+            "falha ao executar `{}` — o ffmpeg precisa estar no PATH",
+            ffmpeg_bin()
+        )
+    })?;
+
+    let raw_stdin = child.stdin.take().context("stdin do ffmpeg indisponível")?;
+    let pipe_stdin = PipeStdin::from_env(spec.format, raw_stdin);
+
+    log::info!(
+        "encoder selecionado: {} ({}x{} @ {} fps, pipe={}, mode={}, threads={:?})",
+        encoder_name(spec.codec, backend),
+        spec.width,
+        spec.height,
+        spec.fps,
+        spec.format.ffmpeg_name(),
+        pipe_stdin.strategy_name(),
+        spec.max_threads
+    );
+
+    // Drena o stderr para não travar o processo e poder reportar o motivo
+    // real caso a codificação falhe.
+    let stderr = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = pipe.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    Ok((child, pipe_stdin, stderr))
+}
+
+fn write_frame_bytes(
+    stdin: &mut PipeStdin,
+    frame: &FrameView<'_>,
+    row_bytes: usize,
+    needed: usize,
+) -> std::io::Result<()> {
+    if frame.format == super::PixelFormat::Nv12 || frame.stride == row_bytes {
+        // Caminho rápido: frame empacotado (BGRA/RGBA ou NV12), uma única escrita.
+        return stdin.write_all(&frame.data[..needed]);
+    }
+    // Backend com padding por linha (ex.: Pitch do D3D11).
+    for y in 0..frame.height as usize {
+        let start = y * frame.stride;
+        stdin.write_all(&frame.data[start..start + row_bytes])?;
+    }
+    Ok(())
 }
 
 impl FfmpegWriter {
@@ -453,110 +585,20 @@ impl FfmpegWriter {
             bail!("fps inválido para o encoder: 0");
         }
 
-        let backend = resolve_encoder(spec);
-        let enc_args = encoder_args(spec.codec, backend, spec.fast_preset, spec.max_threads);
-
-        // Keyframe a cada 2 s garante limpeza do GOP e gravação rápida em MP4
-        // fragmentado (+frag_keyframe) mesmo quando a fonte entrega frames irregulares.
-        // Em software (`libx264`/`libx265`), inicia o processo com prioridade abaixo
-        // do normal para não disputar CPU com jogos/aplicativos gravados.
-        let gop_size = spec.fps.saturating_mul(2).max(1).to_string();
-        let mut cmd = ffmpeg_command_with_priority(backend == HardwareEncoder::Software);
-        cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
-            .args(["-f", "rawvideo", "-pixel_format", spec.format.ffmpeg_name()]);
-
-        if spec.format == super::PixelFormat::Nv12 {
-            // O buffer NV12 já chega convertido em BT.709 limited range (GPU ou CPU);
-            // sinalizar a entrada impede reconversão 601→709 pelo swscale (yuv420p).
-            cmd.args([
-                "-color_range",
-                "tv",
-                "-colorspace",
-                "bt709",
-                "-color_primaries",
-                "bt709",
-                "-color_trc",
-                "bt709",
-            ]);
-        }
-
-        cmd.args(["-video_size", &format!("{}x{}", spec.width, spec.height)])
-            .args(["-framerate", &spec.fps.to_string()])
-            .args(["-i", "-", "-an"])
-            .args(&enc_args)
-            .args([
-                "-colorspace",
-                "bt709",
-                "-color_primaries",
-                "bt709",
-                "-color_trc",
-                "bt709",
-                "-color_range",
-                "tv",
-            ])
-            .args(["-g", &gop_size]);
-
-        // Fallback RGB (dimensões ímpares ou BGRA/RGBA direto) força dimensões pares
-        // e matriz BT.709 limited range para paridade com o caminho NV12.
-        if spec.format != super::PixelFormat::Nv12 {
-            cmd.args([
-                "-vf",
-                "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv",
-            ]);
-        } else if !spec.width.is_multiple_of(2) || !spec.height.is_multiple_of(2) {
-            cmd.args(["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]);
-        }
-
-        if spec.codec == VideoCodec::H265 && spec.container == Container::Mp4 {
-            // Sem a tag hvc1, players da Apple se recusam a abrir HEVC em MP4.
-            cmd.args(["-tag:v", "hvc1"]);
-        }
-
-        if spec.container == Container::Mp4 {
-            // MP4 **fragmentado**: cada fragmento é autônomo, então o arquivo
-            // continua reproduzível mesmo se a gravação for interrompida
-            // (queda de energia, travamento). `+faststart` reescrevia o arquivo
-            // inteiro depois de fechar o stdin — em gravações longas passava do
-            // prazo de espera e o MP4 ficava sem índice.
-            cmd.args(["-movflags", "+frag_keyframe+empty_moov+default_base_moof"]);
-        }
-
-        cmd.args(["-f", spec.container.ffmpeg_format()])
-            .arg(output)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd.spawn().with_context(|| {
-            format!(
-                "falha ao executar `{}` — o ffmpeg precisa estar no PATH",
-                ffmpeg_bin()
-            )
-        })?;
-
-        let raw_stdin = child.stdin.take().context("stdin do ffmpeg indisponível")?;
-        let pipe_stdin = PipeStdin::from_env(spec.format, raw_stdin);
-
-        log::info!(
-            "encoder selecionado: {} ({}x{} @ {} fps, pipe={}, mode={}, threads={:?})",
-            encoder_name(spec.codec, backend),
-            spec.width,
-            spec.height,
-            spec.fps,
-            spec.format.ffmpeg_name(),
-            pipe_stdin.strategy_name(),
-            spec.max_threads
-        );
-
-        // Drena o stderr para não travar o processo e poder reportar o motivo
-        // real caso a codificação falhe.
-        let stderr = child.stderr.take().map(|mut pipe| {
-            thread::spawn(move || {
-                let mut buf = String::new();
-                let _ = pipe.read_to_string(&mut buf);
-                buf
-            })
-        });
+        let initial_backend = resolve_encoder(spec);
+        let (backend, used_software_fallback, child, pipe_stdin, stderr) =
+            match spawn_ffmpeg_process(spec, output, initial_backend) {
+                Ok((c, p, s)) => (initial_backend, false, c, p, s),
+                Err(hw_err) if initial_backend != HardwareEncoder::Software => {
+                    log::warn!(
+                        "falha ao iniciar encoder de hardware {} ({hw_err:#}); tentando fallback em software",
+                        encoder_name(spec.codec, initial_backend)
+                    );
+                    let (c, p, s) = spawn_ffmpeg_process(spec, output, HardwareEncoder::Software)?;
+                    (HardwareEncoder::Software, true, c, p, s)
+                }
+                Err(err) => return Err(err),
+            };
 
         Ok(Self {
             child,
@@ -564,6 +606,8 @@ impl FfmpegWriter {
             stderr,
             spec,
             output: output.to_path_buf(),
+            backend,
+            used_software_fallback,
             bytes_written: 0,
             frames_written: 0,
             metrics,
@@ -581,8 +625,47 @@ impl FfmpegWriter {
         self.spec
     }
 
+    pub fn encoder_name(&self) -> &'static str {
+        encoder_name(self.spec.codec, self.backend)
+    }
+
+    pub fn used_software_fallback(&self) -> bool {
+        self.used_software_fallback
+    }
+
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+
     pub fn frames_written(&self) -> u64 {
         self.frames_written
+    }
+
+    fn try_switch_to_software_on_first_frame(&mut self, reason: &str) -> Result<bool> {
+        if self.frames_written > 0 || self.backend == HardwareEncoder::Software {
+            return Ok(false);
+        }
+        if !self.child_reaped {
+            drop(self.stdin.take());
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = self.take_stderr();
+            self.child_reaped = true;
+        }
+        let prev_name = self.encoder_name();
+        log::warn!(
+            "encoder de hardware {prev_name} falhou no primeiro frame ({reason}); alternando para fallback em software {}",
+            encoder_name(self.spec.codec, HardwareEncoder::Software)
+        );
+        let (child, pipe_stdin, stderr) =
+            spawn_ffmpeg_process(self.spec, &self.output, HardwareEncoder::Software)?;
+        self.child = child;
+        self.stdin = Some(pipe_stdin);
+        self.stderr = stderr;
+        self.backend = HardwareEncoder::Software;
+        self.used_software_fallback = true;
+        self.child_reaped = false;
+        Ok(true)
     }
 
     fn take_stderr(&mut self) -> String {
@@ -655,25 +738,29 @@ impl FfmpegWriter {
         let write_started = self.metrics.as_ref().map(|_| Instant::now());
         let write_res = {
             let stdin = self.stdin.as_mut().context("encoder já finalizado")?;
-            if frame.format == super::PixelFormat::Nv12 || frame.stride == row_bytes {
-                // Caminho rápido: frame empacotado (BGRA/RGBA ou NV12), uma única escrita.
-                stdin.write_all(&frame.data[..needed])
-            } else {
-                // Backend com padding por linha (ex.: Pitch do D3D11).
-                let mut res = Ok(());
-                for y in 0..frame.height as usize {
-                    let start = y * frame.stride;
-                    if let Err(err) = stdin.write_all(&frame.data[start..start + row_bytes]) {
-                        res = Err(err);
-                        break;
-                    }
-                }
-                res
-            }
+            write_frame_bytes(stdin, frame, row_bytes, needed)
         };
 
         if let Err(err) = write_res {
-            return Err(self.handle_write_error(err));
+            let formatted = self.handle_write_error(err);
+            let reason = format!("{formatted:#}");
+            if self.try_switch_to_software_on_first_frame(&reason)? {
+                let retry_started = self.metrics.as_ref().map(|_| Instant::now());
+                let retry_res = {
+                    let stdin = self.stdin.as_mut().context("encoder já finalizado")?;
+                    write_frame_bytes(stdin, frame, row_bytes, needed)
+                };
+                if let Err(retry_err) = retry_res {
+                    return Err(self.handle_write_error(retry_err));
+                }
+                if let (Some(metrics), Some(started)) = (&self.metrics, retry_started) {
+                    metrics.record_since(MetricStage::ffmpeg_write(self.branch), started);
+                }
+                self.bytes_written += needed as u64;
+                self.frames_written += 1;
+                return Ok(());
+            }
+            return Err(formatted);
         }
 
         if let (Some(metrics), Some(started)) = (&self.metrics, write_started) {
@@ -747,6 +834,9 @@ impl FfmpegWriter {
             frames_written: self.frames_written,
             output: self.output.clone(),
             bytes,
+            bytes_written: self.bytes_written,
+            encoder_name: encoder_name(self.spec.codec, self.backend),
+            used_software_fallback: self.used_software_fallback,
         })
     }
 }
@@ -1131,6 +1221,8 @@ mod tests {
 
         let summary = writer.finish().unwrap();
         assert_eq!(summary.frames_written, 6);
+        assert_eq!(summary.bytes_written, frame_bytes as u64 * 6);
+        assert!(!summary.encoder_name.is_empty());
         assert!(summary.bytes > 0);
 
         let _ = std::fs::remove_file(&out);

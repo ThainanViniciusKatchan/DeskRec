@@ -39,6 +39,7 @@ use windows::core::{Interface, s};
 
 use super::Frame;
 use crate::encoder::nv12_frame_bytes;
+use crate::memory::{BudgetLease, MemoryBudget, MemoryKind, MemoryPool};
 use crate::overlay::{CameraFrame, OverlayRect, corner_radius};
 use crate::settings::{CameraOverlay, VerticalPipStyle, VerticalSettings, VerticalSplitImageFit};
 use crate::vertical::{
@@ -850,6 +851,7 @@ struct GpuTexture2dSrv {
     height: u32,
     tex: ID3D11Texture2D,
     srv: ID3D11ShaderResourceView,
+    _vram_lease: Option<BudgetLease>,
 }
 
 impl GpuTexture2dSrv {
@@ -859,6 +861,26 @@ impl GpuTexture2dSrv {
         height: u32,
         format: DXGI_FORMAT,
         initial: Option<&[u8]>,
+    ) -> Result<Self> {
+        Self::new_with_budget(
+            device,
+            width,
+            height,
+            format,
+            initial,
+            None,
+            MemoryPool::Compositor,
+        )
+    }
+
+    fn new_with_budget(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        initial: Option<&[u8]>,
+        budget: Option<&Arc<MemoryBudget>>,
+        pool: MemoryPool,
     ) -> Result<Self> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
@@ -900,13 +922,29 @@ impl GpuTexture2dSrv {
                 .context("CreateShaderResourceView")?;
         }
         let srv = srv.ok_or_else(|| anyhow!("CreateShaderResourceView retornou None"))?;
+        let vram_bytes = texture_bytes_estimate(width, height, format);
+        let _vram_lease = budget.map(|b| b.reserve(MemoryKind::GpuVram, pool, vram_bytes));
         Ok(Self {
             width,
             height,
             tex,
             srv,
+            _vram_lease,
         })
     }
+}
+
+fn texture_bytes_estimate(width: u32, height: u32, format: DXGI_FORMAT) -> u64 {
+    let bpp = if format == DXGI_FORMAT_R8_UNORM {
+        1u64
+    } else if format == DXGI_FORMAT_R8G8_UNORM {
+        2u64
+    } else {
+        4u64
+    };
+    u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(bpp)
 }
 
 /// Estratégia de filtragem no downscale na GPU (N5).
@@ -1043,6 +1081,7 @@ struct GpuTexture2dUavSrv {
     _tex: ID3D11Texture2D,
     uav: ID3D11UnorderedAccessView,
     srv: ID3D11ShaderResourceView,
+    _vram_lease: Option<BudgetLease>,
 }
 
 #[derive(Clone, Debug)]
@@ -1075,10 +1114,15 @@ struct SourceIngestorState {
 /// pelo pacer (`pacer_pinned_idx`).
 pub(crate) struct GpuSourceIngestor {
     inner: Mutex<SourceIngestorState>,
+    budget: Option<Arc<MemoryBudget>>,
 }
 
 impl GpuSourceIngestor {
     pub(crate) fn new(session_gen: u64) -> Self {
+        Self::new_with_budget(session_gen, None)
+    }
+
+    pub(crate) fn new_with_budget(session_gen: u64, budget: Option<Arc<MemoryBudget>>) -> Self {
         Self {
             inner: Mutex::new(SourceIngestorState {
                 slots: [None, None, None],
@@ -1092,10 +1136,10 @@ impl GpuSourceIngestor {
                 width: 0,
                 height: 0,
             }),
+            budget,
         }
     }
 
-    #[allow(dead_code)] // Consumido por windows.rs no M5.
     pub(crate) fn reset(&self, new_session_gen: u64) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
@@ -1112,7 +1156,6 @@ impl GpuSourceIngestor {
         inner.height = 0;
     }
 
-    #[allow(dead_code)] // Consumido por windows.rs no M5.
     pub(crate) fn has_source(&self) -> bool {
         self.inner
             .lock()
@@ -1202,12 +1245,14 @@ impl GpuSourceIngestor {
                 .as_ref()
                 .is_none_or(|t| t.width != width || t.height != height);
             if needs_recreate {
-                inner.slots[target_idx] = Some(GpuTexture2dSrv::new(
+                inner.slots[target_idx] = Some(GpuTexture2dSrv::new_with_budget(
                     device,
                     width,
                     height,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
                     None,
+                    self.budget.as_ref(),
+                    MemoryPool::Capture,
                 )?);
             }
             let dst_tex = inner.slots[target_idx]
@@ -1298,12 +1343,14 @@ impl GpuSourceIngestor {
                 .as_ref()
                 .is_none_or(|t| t.width != width || t.height != height);
             if needs_recreate {
-                inner.slots[target_idx] = Some(GpuTexture2dSrv::new(
+                inner.slots[target_idx] = Some(GpuTexture2dSrv::new_with_budget(
                     device,
                     width,
                     height,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
                     Some(&bgra[..needed]),
+                    self.budget.as_ref(),
+                    MemoryPool::Capture,
                 )?);
             }
             let dst_tex = inner.slots[target_idx]
@@ -1432,12 +1479,14 @@ pub(crate) const NV12_POOL_LEN: usize = 8;
 const PREVIEW_RING_LEN: usize = 2;
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)] // Campos de metadados expostos para M5 e telemetria.
 pub(crate) struct SlotMetadata {
     pub(crate) slot_idx: usize,
     pub(crate) gen_id: u64,
+    #[allow(dead_code)]
     pub(crate) sequence: u64,
+    #[allow(dead_code)]
     pub(crate) width: u32,
+    #[allow(dead_code)]
     pub(crate) height: u32,
     pub(crate) y_stride: usize,
     pub(crate) uv_stride: usize,
@@ -1446,11 +1495,12 @@ pub(crate) struct SlotMetadata {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // Consumido por windows.rs no M5.
 pub(crate) struct HarvestedNv12Frame {
     pub(crate) gen_id: u64,
+    #[allow(dead_code)]
     pub(crate) sequence: u64,
     pub(crate) captured_at: Instant,
+    #[allow(dead_code)]
     pub(crate) submitted_at: Instant,
     pub(crate) data: Arc<Vec<u8>>,
 }
@@ -1689,10 +1739,18 @@ struct Nv12OutputTarget {
     in_flight: Vec<Arc<Vec<u8>>>,
     last_frame: Option<HarvestedNv12Frame>,
     next_sequence: u64,
+    _compositor_vram_lease: Option<BudgetLease>,
+    _staging_vram_lease: Option<BudgetLease>,
+    nv12_ram_lease: Option<BudgetLease>,
 }
 
 impl Nv12OutputTarget {
-    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+    fn new(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        budget: Option<&Arc<MemoryBudget>>,
+    ) -> Result<Self> {
         let uv_w = width / 2;
         let uv_h = height / 2;
         let (y_tex, y_uav, y_srv) =
@@ -1716,6 +1774,23 @@ impl Nv12OutputTarget {
         for _ in 0..NV12_POOL_LEN {
             free_vecs.push(vec![0u8; total]);
         }
+        let plane_bytes = total as u64;
+        let _compositor_vram_lease =
+            budget.map(|b| b.reserve(MemoryKind::GpuVram, MemoryPool::Compositor, plane_bytes));
+        let _staging_vram_lease = budget.map(|b| {
+            b.reserve(
+                MemoryKind::GpuVram,
+                MemoryPool::Staging,
+                plane_bytes.saturating_mul(STAGING_RING_LEN as u64),
+            )
+        });
+        let nv12_ram_lease = budget.map(|b| {
+            b.reserve(
+                MemoryKind::CpuRam,
+                MemoryPool::Nv12Pool,
+                plane_bytes.saturating_mul(NV12_POOL_LEN as u64),
+            )
+        });
         Ok(Self {
             width,
             height,
@@ -1732,7 +1807,18 @@ impl Nv12OutputTarget {
             in_flight: Vec::with_capacity(NV12_POOL_LEN),
             last_frame: None,
             next_sequence: 1,
+            _compositor_vram_lease,
+            _staging_vram_lease,
+            nv12_ram_lease,
         })
+    }
+
+    fn sync_ram_lease(&mut self) {
+        if let Some(lease) = self.nv12_ram_lease.as_mut() {
+            let count = (self.free_vecs.len() + self.in_flight.len()) as u64;
+            let bytes = (nv12_frame_bytes(self.width, self.height) as u64).saturating_mul(count);
+            lease.resize(bytes);
+        }
     }
 
     fn reclaim_in_flight(&mut self) {
@@ -1764,6 +1850,10 @@ impl Nv12OutputTarget {
                 return (vec, 1);
             }
             return (vec, 0);
+        }
+        if let Some(lease) = self.nv12_ram_lease.as_mut() {
+            let next = lease.bytes().saturating_add(total as u64);
+            lease.resize(next);
         }
         (vec![0u8; total], 1)
     }
@@ -1839,6 +1929,7 @@ impl Nv12OutputTarget {
             self.last_frame = Some(frame);
         }
         self.reclaim_in_flight();
+        self.sync_ram_lease();
     }
 
     fn occupied_slots(&self) -> usize {
@@ -1884,9 +1975,15 @@ impl Nv12OutputTarget {
 pub(crate) struct CheckedOutPreview {
     width: u32,
     height: u32,
-    candidates: [Option<(usize, ID3D11Texture2D)>; PREVIEW_RING_LEN],
+    candidates: [Option<(usize, PreviewStagingSlot)>; PREVIEW_RING_LEN],
     candidate_len: usize,
     buf: Option<Vec<u8>>,
+}
+
+#[derive(Clone)]
+struct PreviewStagingSlot {
+    tex: ID3D11Texture2D,
+    event_query: Option<ID3D11Query>,
 }
 
 pub(crate) struct HarvestedPreview {
@@ -1924,10 +2021,10 @@ impl CheckedOutPreview {
         let mut chosen_idx: Option<usize> = None;
         let mut failed_mask = [false; PREVIEW_RING_LEN];
         for idx in (0..self.candidate_len).rev() {
-            let Some((_, ref staging)) = self.candidates[idx] else {
+            let Some((_, ref slot)) = self.candidates[idx] else {
                 continue;
             };
-            match MappedRead::try_map_nonblocking(context, staging, None) {
+            match MappedRead::try_map_nonblocking(context, &slot.tex, slot.event_query.as_ref()) {
                 Ok(MapOutcome::Ready(mapped)) => {
                     let ok = mapped.copy_rows_into(width as usize * 4, height as usize, &mut buf);
                     drop(mapped);
@@ -2013,16 +2110,23 @@ struct PreviewTarget {
     height: u32,
     rgba_tex: ID3D11Texture2D,
     rgba_uav: ID3D11UnorderedAccessView,
-    staging_ring: [ID3D11Texture2D; PREVIEW_RING_LEN],
+    staging_ring: [PreviewStagingSlot; PREVIEW_RING_LEN],
     free_slots: VecDeque<usize>,
     pending_slots: VecDeque<usize>,
     #[cfg(test)]
     rgba_scratch: Vec<u8>,
     async_buf: Option<Vec<u8>>,
+    _vram_lease: Option<BudgetLease>,
+    _ram_lease: Option<BudgetLease>,
 }
 
 impl PreviewTarget {
-    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+    fn new(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        budget: Option<&Arc<MemoryBudget>>,
+    ) -> Result<Self> {
         let gpu_desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
@@ -2054,15 +2158,27 @@ impl PreviewTarget {
                 .context("CreateUnorderedAccessView (preview)")?;
         }
         let rgba_uav = rgba_uav.ok_or_else(|| anyhow!("UAV preview vazia"))?;
-        let staging_ring = [
-            create_staging_read(device, width, height, DXGI_FORMAT_R8G8B8A8_UNORM)?,
-            create_staging_read(device, width, height, DXGI_FORMAT_R8G8B8A8_UNORM)?,
-        ];
+        let make_slot = || -> Result<PreviewStagingSlot> {
+            Ok(PreviewStagingSlot {
+                tex: create_staging_read(device, width, height, DXGI_FORMAT_R8G8B8A8_UNORM)?,
+                event_query: create_event_query(device).ok(),
+            })
+        };
+        let staging_ring = [make_slot()?, make_slot()?];
         let mut free_slots = VecDeque::with_capacity(PREVIEW_RING_LEN);
         for idx in 0..PREVIEW_RING_LEN {
             free_slots.push_back(idx);
         }
         let byte_len = width as usize * height as usize * 4;
+        let _vram_lease = budget.map(|b| {
+            b.reserve(
+                MemoryKind::GpuVram,
+                MemoryPool::Preview,
+                (byte_len as u64).saturating_mul((PREVIEW_RING_LEN + 1) as u64),
+            )
+        });
+        let _ram_lease =
+            budget.map(|b| b.reserve(MemoryKind::CpuRam, MemoryPool::Preview, byte_len as u64));
         Ok(Self {
             width,
             height,
@@ -2074,13 +2190,18 @@ impl PreviewTarget {
             #[cfg(test)]
             rgba_scratch: vec![0u8; byte_len],
             async_buf: Some(vec![0u8; byte_len]),
+            _vram_lease,
+            _ram_lease,
         })
     }
 
     fn checkout_pending(
         &mut self,
-    ) -> ([Option<(usize, ID3D11Texture2D)>; PREVIEW_RING_LEN], usize) {
-        let mut out: [Option<(usize, ID3D11Texture2D)>; PREVIEW_RING_LEN] = [None, None];
+    ) -> (
+        [Option<(usize, PreviewStagingSlot)>; PREVIEW_RING_LEN],
+        usize,
+    ) {
+        let mut out: [Option<(usize, PreviewStagingSlot)>; PREVIEW_RING_LEN] = [None, None];
         let mut len = 0usize;
         while let Some(slot_idx) = self.pending_slots.pop_front() {
             if len < PREVIEW_RING_LEN {
@@ -2089,6 +2210,12 @@ impl PreviewTarget {
             }
         }
         (out, len)
+    }
+
+    fn recycle_buf(&mut self, mut buf: Vec<u8>) {
+        let byte_len = self.width as usize * self.height as usize * 4;
+        buf.resize(byte_len, 0);
+        self.async_buf = Some(buf);
     }
 
     fn commit_harvest(&mut self, harvested: HarvestedPreview) {
@@ -2201,14 +2328,19 @@ fn create_uav_srv_only(
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    budget: Option<&Arc<MemoryBudget>>,
 ) -> Result<GpuTexture2dUavSrv> {
     let (tex, uav, srv) = create_uav_srv_pair(device, width, height, format)?;
+    let vram_bytes = texture_bytes_estimate(width, height, format);
+    let _vram_lease =
+        budget.map(|b| b.reserve(MemoryKind::GpuVram, MemoryPool::Compositor, vram_bytes));
     Ok(GpuTexture2dUavSrv {
         width,
         height,
         _tex: tex,
         uav,
         srv,
+        _vram_lease,
     })
 }
 
@@ -2325,10 +2457,12 @@ pub(crate) struct GpuAsyncHarvest {
 }
 
 /// Resultado final de um tick assíncrono após `commit_async_tick`.
-#[allow(dead_code)] // Novos campos consumidos por windows.rs no M5.
 pub(crate) struct GpuAsyncTickOutput {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) horizontal: Option<(u64, Arc<Vec<u8>>)>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) vertical: Option<(u64, Arc<Vec<u8>>)>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) preview: Option<(u32, u32, Vec<u8>)>,
     pub(crate) h_frame: Option<HarvestedNv12Frame>,
     pub(crate) h_fresh_frame: Option<HarvestedNv12Frame>,
@@ -2355,7 +2489,6 @@ pub(crate) struct GpuAsyncTickOutput {
 }
 
 /// Resultado da drenagem de quadros pendentes no encerramento da sessão (N1).
-#[allow(dead_code)] // Consumido por windows.rs no M5.
 pub(crate) struct GpuDrainResult {
     pub(crate) h_frames: Vec<HarvestedNv12Frame>,
     pub(crate) v_frames: Vec<HarvestedNv12Frame>,
@@ -2385,6 +2518,7 @@ pub(crate) struct D3D11GpuCompositor {
     cb_preview: ID3D11Buffer,
     dummy_tex: GpuTexture2dSrv,
     source_ingestor: Arc<GpuSourceIngestor>,
+    memory_budget: Option<Arc<MemoryBudget>>,
     downscale_2x_cache: Option<(u64, GpuTexture2dUavSrv)>,
     filter_mode: DownscaleFilterMode,
     cam_tex: Option<(u64, GpuTexture2dSrv)>,
@@ -2398,13 +2532,28 @@ pub(crate) struct D3D11GpuCompositor {
 
 impl D3D11GpuCompositor {
     pub(crate) fn new(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {
-        Self::new_with_ingestor(device, context, Arc::new(GpuSourceIngestor::new(1)))
+        Self::new_with_ingestor_and_budget(
+            device,
+            context,
+            Arc::new(GpuSourceIngestor::new(1)),
+            None,
+        )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new_with_ingestor(
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         source_ingestor: Arc<GpuSourceIngestor>,
+    ) -> Result<Self> {
+        Self::new_with_ingestor_and_budget(device, context, source_ingestor, None)
+    }
+
+    pub(crate) fn new_with_ingestor_and_budget(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        source_ingestor: Arc<GpuSourceIngestor>,
+        memory_budget: Option<Arc<MemoryBudget>>,
     ) -> Result<Self> {
         let bytecode = compiled_shaders().map_err(|msg| anyhow!("{msg}"))?;
 
@@ -2487,6 +2636,7 @@ impl D3D11GpuCompositor {
             cb_preview,
             dummy_tex,
             source_ingestor,
+            memory_budget,
             downscale_2x_cache: None,
             filter_mode: DownscaleFilterMode::from_env(),
             cam_tex: None,
@@ -2563,7 +2713,13 @@ impl D3D11GpuCompositor {
             .as_ref()
             .is_none_or(|(_, t)| t.width != half_w || t.height != half_h);
         let half_tex = if needs_recreate {
-            create_uav_srv_only(&self.device, half_w, half_h, DXGI_FORMAT_R8G8B8A8_UNORM)?
+            create_uav_srv_only(
+                &self.device,
+                half_w,
+                half_h,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                self.memory_budget.as_ref(),
+            )?
         } else {
             let (_, existing) = self
                 .downscale_2x_cache
@@ -2624,12 +2780,14 @@ impl D3D11GpuCompositor {
             .as_ref()
             .is_none_or(|(_, t)| t.width != cam.width || t.height != cam.height);
         if needs_recreate {
-            let tex = GpuTexture2dSrv::new(
+            let tex = GpuTexture2dSrv::new_with_budget(
                 &self.device,
                 cam.width,
                 cam.height,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
                 Some(&cam.data[..needed]),
+                self.memory_budget.as_ref(),
+                MemoryPool::Cache,
             )?;
             self.cam_tex = Some((cam.generation, tex));
         } else if let Some((cached_gen, tex)) = &mut self.cam_tex {
@@ -2669,12 +2827,14 @@ impl D3D11GpuCompositor {
             .as_ref()
             .is_none_or(|(_, t)| t.width != img.width || t.height != img.height);
         if needs_recreate {
-            let tex = GpuTexture2dSrv::new(
+            let tex = GpuTexture2dSrv::new_with_budget(
                 &self.device,
                 img.width,
                 img.height,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
                 Some(&img.data[..needed]),
+                self.memory_budget.as_ref(),
+                MemoryPool::Cache,
             )?;
             self.img_tex = Some((img_gen, tex));
         } else if let Some((cached_gen, tex)) = &mut self.img_tex {
@@ -2703,7 +2863,12 @@ impl D3D11GpuCompositor {
             .as_ref()
             .is_none_or(|t| t.width != out_w || t.height != out_h);
         if needs_target {
-            self.h_target = Some(Nv12OutputTarget::new(&self.device, out_w, out_h)?);
+            self.h_target = Some(Nv12OutputTarget::new(
+                &self.device,
+                out_w,
+                out_h,
+                self.memory_budget.as_ref(),
+            )?);
             self.h_last_key = None;
         }
         Ok(())
@@ -2718,7 +2883,12 @@ impl D3D11GpuCompositor {
             .as_ref()
             .is_none_or(|t| t.width != out_w || t.height != out_h);
         if needs_target {
-            self.v_target = Some(Nv12OutputTarget::new(&self.device, out_w, out_h)?);
+            self.v_target = Some(Nv12OutputTarget::new(
+                &self.device,
+                out_w,
+                out_h,
+                self.memory_budget.as_ref(),
+            )?);
             self.v_last_key = None;
         }
         Ok(())
@@ -2919,7 +3089,7 @@ impl D3D11GpuCompositor {
             let (sy, py, dy) = match spec.settings.pip_style {
                 VerticalPipStyle::SplitScreenTop => (0, sh, sh),
                 VerticalPipStyle::SplitCameraTop => (ph, 0, ph),
-                VerticalPipStyle::Floating => unreachable!(),
+                VerticalPipStyle::Floating => (0, out_h, 0),
             };
             (sy, sh, py, ph, dy)
         } else {
@@ -3261,7 +3431,12 @@ impl D3D11GpuCompositor {
             .as_ref()
             .is_none_or(|t| t.width != dst_w || t.height != dst_h);
         if needs_preview {
-            self.preview_target = Some(PreviewTarget::new(&self.device, dst_w, dst_h)?);
+            self.preview_target = Some(PreviewTarget::new(
+                &self.device,
+                dst_w,
+                dst_h,
+                self.memory_budget.as_ref(),
+            )?);
         }
 
         let params = PreviewParams {
@@ -3313,7 +3488,7 @@ impl D3D11GpuCompositor {
         for idx in 0..PREVIEW_RING_LEN {
             ptarget.free_slots.push_back(idx);
         }
-        let staging = ptarget.staging_ring[0].clone();
+        let staging = ptarget.staging_ring[0].tex.clone();
         // SAFETY: `staging` tem mesmo formato e dimensão que `rgba_tex`.
         unsafe {
             self.context.CopyResource(&staging, &ptarget.rgba_tex);
@@ -3464,7 +3639,7 @@ impl D3D11GpuCompositor {
                 .as_ref()
                 .is_none_or(|t| t.width != pw || t.height != ph);
             if needs_preview {
-                match PreviewTarget::new(&self.device, pw, ph) {
+                match PreviewTarget::new(&self.device, pw, ph, self.memory_budget.as_ref()) {
                     Ok(pt) => self.preview_target = Some(pt),
                     Err(err) => log::debug!("erro ao criar alvo preview GPU: {err:#}"),
                 }
@@ -3496,7 +3671,10 @@ impl D3D11GpuCompositor {
                         let staging = &ptarget.staging_ring[slot_idx];
                         // SAFETY: `staging` tem mesmo formato e dimensão que `rgba_tex`.
                         unsafe {
-                            self.context.CopyResource(staging, &ptarget.rgba_tex);
+                            self.context.CopyResource(&staging.tex, &ptarget.rgba_tex);
+                            if let Some(ref query) = staging.event_query {
+                                self.context.End(query);
+                            }
                         }
                         ptarget.pending_slots.push_back(slot_idx);
                         gpu_enqueued = true;
@@ -3646,9 +3824,16 @@ impl D3D11GpuCompositor {
         }
     }
 
+    /// Devolve o buffer RGBA consumido do preview GPU para reuso sem alocar.
+    #[allow(dead_code)]
+    pub(crate) fn recycle_preview_buf(&mut self, buf: Vec<u8>) {
+        if let Some(ptarget) = self.preview_target.as_mut() {
+            ptarget.recycle_buf(buf);
+        }
+    }
+
     /// Drena slots de staging ainda pendentes no encerramento da sessão até
     /// `timeout`, preservando `captured_at` e `sequence` originais (N1).
-    #[allow(dead_code)] // Consumido por windows.rs no M5.
     pub(crate) fn drain_pending(&mut self, timeout: Duration) -> GpuDrainResult {
         let deadline = Instant::now() + timeout;
         let mut h_frames = Vec::new();
@@ -3682,7 +3867,6 @@ impl D3D11GpuCompositor {
     }
 }
 
-#[allow(dead_code)] // Consumido por drain_pending (windows.rs no M5).
 fn drain_target_once(
     target: &mut Nv12OutputTarget,
     context: &ID3D11DeviceContext,
@@ -4144,7 +4328,7 @@ mod tests {
     #[test]
     fn d3d11_nv12_pool_reuses_free_vecs_zero_alloc() {
         let (device, context) = create_test_device();
-        let mut target = Nv12OutputTarget::new(&device, 64, 36).expect("nv12 target");
+        let mut target = Nv12OutputTarget::new(&device, 64, 36, None).expect("nv12 target");
         assert_eq!(target.free_vecs.len(), NV12_POOL_LEN);
         assert!(target.in_flight.is_empty());
 
@@ -4190,6 +4374,19 @@ mod tests {
         }
         let (_, extra_allocs) = target.take_nv12_buf();
         assert_eq!(extra_allocs, 0);
+        // Valida devolução de bytes ao MemoryBudget quando `Nv12OutputTarget` é descartado.
+        let budget = MemoryBudget::new(64 * 1024 * 1024, 64 * 1024 * 1024);
+        {
+            let _scoped = Nv12OutputTarget::new(&device, 64, 36, Some(&budget)).expect("budgeted");
+            let snap = budget.snapshot();
+            assert!(snap.ram_used_bytes > 0);
+            assert!(snap.vram_used_bytes > 0);
+            assert!(snap.pool(MemoryPool::Nv12Pool).ram_used_bytes > 0);
+            assert!(snap.pool(MemoryPool::Staging).vram_used_bytes > 0);
+            assert!(snap.pool(MemoryPool::Compositor).vram_used_bytes > 0);
+        }
+        assert_eq!(budget.ram_used_bytes(), 0);
+        assert_eq!(budget.vram_used_bytes(), 0);
     }
 
     #[test]

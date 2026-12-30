@@ -674,6 +674,7 @@ fn run_live_gpu_dual_scenario(
         overlay_config: Arc::new(RwLock::new(CameraOverlay::default())),
         preview_buffer: preview_buffer.clone(),
         preview_interval: DUAL_MIN_INTERVAL,
+        memory_budget: None,
     };
 
     let started_gpu =
