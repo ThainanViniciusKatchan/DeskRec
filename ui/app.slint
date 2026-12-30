@@ -1399,6 +1399,177 @@ component DesktopIconGridTile inherits Rectangle {
     }
 }
 
+// Pré-visualização de posição, estilo e animações de entrada/saída da legenda
+component SubtitleStylePreview inherits VerticalLayout {
+    // 0 = Superior, 1 = Centro, 2 = Inferior
+    in property <int> position: 2;
+    // 0 = Clássico, 1 = Caixa escura, 2 = Amarelo destaque, 3 = Minimalista, 4 = Alto contraste
+    in property <int> caption-style: 0;
+    // 0 = Nenhuma, 1 = Fade, 2 = Zoom, 3 = Deslizar
+    in property <int> enter-animation: 0;
+    in property <int> exit-animation: 0;
+    in property <bool> active: true;
+
+    private property <int> elapsed-ms: 0;
+    private property <bool> manual-pulse: false;
+    private property <bool> has-animation: root.enter-animation != 0 || root.exit-animation != 0;
+
+    // Durações alinhadas com `src/subtitles/ass.rs`.
+    private property <int> enter-ms: root.enter-animation == 1 ? 200
+        : (root.enter-animation == 2 ? 180
+        : (root.enter-animation == 3 ? 200 : 0));
+    private property <int> exit-ms: root.exit-animation == 1 ? 180
+        : (root.exit-animation == 2 ? 160
+        : (root.exit-animation == 3 ? 180 : 0));
+    private property <int> hold-ms: 1100;
+    private property <int> gap-ms: 350;
+    private property <int> exit-start-ms: root.enter-ms + root.hold-ms;
+    private property <int> gap-start-ms: root.exit-start-ms + root.exit-ms;
+    private property <int> total-ms: root.gap-start-ms + root.gap-ms;
+
+    private property <bool> in-enter: root.enter-ms > 0 && root.elapsed-ms < root.enter-ms;
+    private property <bool> in-exit: root.exit-ms > 0 && root.elapsed-ms >= root.exit-start-ms && root.elapsed-ms < root.gap-start-ms;
+    private property <bool> in-gap: (root.has-animation || root.manual-pulse) && root.elapsed-ms >= root.gap-start-ms;
+
+    private property <float> enter-t: root.in-enter
+        ? Math.max(0.0, Math.min(1.0, (root.elapsed-ms * 1.0) / Math.max(1.0, root.enter-ms * 1.0)))
+        : 1.0;
+    private property <float> exit-t: root.in-exit
+        ? Math.max(0.0, Math.min(1.0, ((root.elapsed-ms - root.exit-start-ms) * 1.0) / Math.max(1.0, root.exit-ms * 1.0)))
+        : 0.0;
+
+    // A saída com Deslizar também aplica fade, reproduzindo `\fad(0, exit_dur_ms)\move(...)` do ASS.
+    private property <float> anim-opacity: root.in-gap ? 0.0
+        : (root.in-enter && root.enter-animation == 1 ? root.enter-t
+        : (root.in-exit && (root.exit-animation == 1 || root.exit-animation == 3) ? 1.0 - root.exit-t
+        : 1.0));
+    private property <float> anim-scale: root.in-enter && root.enter-animation == 2
+        ? 0.8 + 0.2 * root.enter-t
+        : (root.in-exit && root.exit-animation == 2
+            ? 1.0 - 0.2 * root.exit-t
+            : 1.0);
+    private property <float> slide-dir: root.position == 0 ? -1.0 : 1.0;
+    private property <length> slide-dist: 14px;
+    private property <length> anim-offset-y: root.in-enter && root.enter-animation == 3
+        ? root.slide-dir * root.slide-dist * (1.0 - root.enter-t)
+        : (root.in-exit && root.exit-animation == 3
+            ? root.slide-dir * root.slide-dist * root.exit-t
+            : 0px);
+
+    private property <length> base-font-size: root.caption-style == 2 ? Tokens.font-title
+        : (root.caption-style == 3 ? Tokens.font-meta : Tokens.font-body);
+    private property <string> phase-label: !root.has-animation && !root.manual-pulse ? "Sem animação"
+        : (root.in-enter ? "Entrada"
+        : (root.in-exit ? "Saída"
+        : (root.in-gap ? "Pausa" : "Visível")));
+
+    public function replay() {
+        root.elapsed-ms = 0;
+        root.manual-pulse = !root.has-animation;
+    }
+
+    spacing: Tokens.space-sm;
+
+    Timer {
+        interval: 16ms;
+        running: root.active && (root.has-animation || root.manual-pulse);
+        triggered() => {
+            if (root.has-animation) {
+                root.manual-pulse = false;
+            }
+            if (root.elapsed-ms + 16 >= root.total-ms) {
+                root.elapsed-ms = 0;
+                if (!root.has-animation) {
+                    root.manual-pulse = false;
+                }
+            } else {
+                root.elapsed-ms += 16;
+            }
+        }
+    }
+
+    HorizontalLayout {
+        height: 24px;
+        spacing: Tokens.space-sm;
+
+        Text {
+            text: "Pré-visualização";
+            color: Tokens.text-secondary;
+            font-size: Tokens.font-micro;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: phase-text.preferred-width + 12px;
+                height: 20px;
+                border-radius: Tokens.radius-sm;
+                background: root.in-enter || root.in-exit ? Tokens.accent-soft : Tokens.bg-elevated;
+
+                phase-text := Text {
+                    text: root.phase-label;
+                    color: root.in-enter || root.in-exit ? Tokens.selected-detail : Tokens.text-muted;
+                    font-size: 10px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Rectangle { horizontal-stretch: 1; }
+
+        ActionButton {
+            text: "Reproduzir";
+            variant: 3;
+            min-width: 76px;
+            height: 24px;
+            clicked => { root.replay(); }
+        }
+    }
+
+    stage := Rectangle {
+        height: 84px;
+        border-radius: Tokens.radius-md;
+        background: Tokens.bg-preview;
+        border-width: 1px;
+        border-color: Tokens.border-subtle;
+        clip: true;
+
+        caption-box := Rectangle {
+            x: (stage.width - self.width) / 2;
+            y: (root.position == 0 ? Tokens.space-sm
+                : (root.position == 1 ? (stage.height - self.height) / 2
+                : stage.height - self.height - Tokens.space-sm)) + root.anim-offset-y;
+            width: caption-layout.preferred-width;
+            height: caption-layout.preferred-height;
+            border-radius: Tokens.radius-sm * root.anim-scale;
+            opacity: root.anim-opacity;
+            background: root.caption-style == 1 ? Tokens.sub-box-bg
+                : (root.caption-style == 4 ? Tokens.sub-contrast-bg : Tokens.transparent);
+
+            caption-layout := HorizontalLayout {
+                padding-left: Tokens.space-sm * root.anim-scale;
+                padding-right: Tokens.space-sm * root.anim-scale;
+                padding-top: 2px * root.anim-scale;
+                padding-bottom: 2px * root.anim-scale;
+
+                Text {
+                    text: "Exemplo de legenda";
+                    font-size: root.base-font-size * root.anim-scale;
+                    font-weight: root.caption-style == 3 ? 400 : 700;
+                    color: root.caption-style == 2 ? Tokens.sub-yellow-fg
+                        : (root.caption-style == 3 ? Tokens.sub-minimal-fg
+                        : (root.caption-style == 4 ? Tokens.sub-contrast-fg : Tokens.sub-classic-fg));
+                }
+            }
+        }
+    }
+}
+
 // ---------- JANELA PRINCIPAL ----------
 
 export component AppWindow inherits Window {
@@ -4115,6 +4286,7 @@ export component AppWindow inherits Window {
                                                 interactive: !root.recording;
                                                 clicked => {
                                                     root.subtitles-position = 0;
+                                                    sub-preview.replay();
                                                     root.subtitles-settings-changed();
                                                 }
                                             }
@@ -4126,6 +4298,7 @@ export component AppWindow inherits Window {
                                                 interactive: !root.recording;
                                                 clicked => {
                                                     root.subtitles-position = 1;
+                                                    sub-preview.replay();
                                                     root.subtitles-settings-changed();
                                                 }
                                             }
@@ -4137,6 +4310,7 @@ export component AppWindow inherits Window {
                                                 interactive: !root.recording;
                                                 clicked => {
                                                     root.subtitles-position = 2;
+                                                    sub-preview.replay();
                                                     root.subtitles-settings-changed();
                                                 }
                                             }
@@ -4161,6 +4335,7 @@ export component AppWindow inherits Window {
                                                 interactive: !root.recording;
                                                 clicked => {
                                                     root.subtitles-style = 0;
+                                                    sub-preview.replay();
                                                     root.subtitles-settings-changed();
                                                 }
                                             }
@@ -4172,6 +4347,7 @@ export component AppWindow inherits Window {
                                                 interactive: !root.recording;
                                                 clicked => {
                                                     root.subtitles-style = 1;
+                                                    sub-preview.replay();
                                                     root.subtitles-settings-changed();
                                                 }
                                             }
@@ -4183,6 +4359,7 @@ export component AppWindow inherits Window {
                                                 interactive: !root.recording;
                                                 clicked => {
                                                     root.subtitles-style = 2;
+                                                    sub-preview.replay();
                                                     root.subtitles-settings-changed();
                                                 }
                                             }
@@ -4199,6 +4376,7 @@ export component AppWindow inherits Window {
                                                 interactive: !root.recording;
                                                 clicked => {
                                                     root.subtitles-style = 3;
+                                                    sub-preview.replay();
                                                     root.subtitles-settings-changed();
                                                 }
                                             }
@@ -4210,50 +4388,18 @@ export component AppWindow inherits Window {
                                                 interactive: !root.recording;
                                                 clicked => {
                                                     root.subtitles-style = 4;
+                                                    sub-preview.replay();
                                                     root.subtitles-settings-changed();
                                                 }
                                             }
                                         }
 
-                                        Rectangle {
-                                            height: 60px;
-                                            border-radius: Tokens.radius-md;
-                                            background: Tokens.bg-preview;
-                                            border-width: 1px;
-                                            border-color: Tokens.border-subtle;
-
-                                            VerticalLayout {
-                                                padding: Tokens.space-sm;
-                                                alignment: root.subtitles-position == 0 ? start
-                                                    : (root.subtitles-position == 1 ? center : end);
-
-                                                HorizontalLayout {
-                                                    alignment: center;
-
-                                                    Rectangle {
-                                                        border-radius: Tokens.radius-sm;
-                                                        background: root.subtitles-style == 1 ? Tokens.sub-box-bg
-                                                            : (root.subtitles-style == 4 ? Tokens.sub-contrast-bg : Tokens.transparent);
-
-                                                        HorizontalLayout {
-                                                            padding-left: Tokens.space-sm;
-                                                            padding-right: Tokens.space-sm;
-                                                            padding-top: 2px;
-                                                            padding-bottom: 2px;
-
-                                                            Text {
-                                                                text: "Exemplo de legenda";
-                                                                font-size: root.subtitles-style == 2 ? Tokens.font-title
-                                                                    : (root.subtitles-style == 3 ? Tokens.font-meta : Tokens.font-body);
-                                                                font-weight: root.subtitles-style == 3 ? 400 : 700;
-                                                                color: root.subtitles-style == 2 ? Tokens.sub-yellow-fg
-                                                                    : (root.subtitles-style == 3 ? Tokens.sub-minimal-fg
-                                                                    : (root.subtitles-style == 4 ? Tokens.sub-contrast-fg : Tokens.sub-classic-fg));
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
+                                        sub-preview := SubtitleStylePreview {
+                                            position: root.subtitles-position;
+                                            caption-style: root.subtitles-style;
+                                            enter-animation: root.subtitles-enter-animation;
+                                            exit-animation: root.subtitles-exit-animation;
+                                            active: root.page == 1 && root.settings-tab == 1 && root.general-section == 3 && root.subtitles-enabled;
                                         }
                                     }
 
@@ -4275,6 +4421,7 @@ export component AppWindow inherits Window {
                                                 interactive: !root.recording;
                                                 clicked => {
                                                     root.subtitles-enter-animation = 0;
+                                                    sub-preview.replay();
                                                     root.subtitles-settings-changed();
                                                 }
                                             }
@@ -4286,6 +4433,7 @@ export component AppWindow inherits Window {
                                                 interactive: !root.recording;
                                                 clicked => {
                                                     root.subtitles-enter-animation = 1;
+                                                    sub-preview.replay();
                                                     root.subtitles-settings-changed();
                                                 }
                                             }
@@ -4297,6 +4445,7 @@ export component AppWindow inherits Window {
                                                 interactive: !root.recording;
                                                 clicked => {
                                                     root.subtitles-enter-animation = 2;
+                                                    sub-preview.replay();
                                                     root.subtitles-settings-changed();
                                                 }
                                             }
@@ -4308,6 +4457,7 @@ export component AppWindow inherits Window {
                                                 interactive: !root.recording;
                                                 clicked => {
                                                     root.subtitles-enter-animation = 3;
+                                                    sub-preview.replay();
                                                     root.subtitles-settings-changed();
                                                 }
                                             }
@@ -4326,6 +4476,7 @@ export component AppWindow inherits Window {
                                                 interactive: !root.recording;
                                                 clicked => {
                                                     root.subtitles-exit-animation = 0;
+                                                    sub-preview.replay();
                                                     root.subtitles-settings-changed();
                                                 }
                                             }
@@ -4337,6 +4488,7 @@ export component AppWindow inherits Window {
                                                 interactive: !root.recording;
                                                 clicked => {
                                                     root.subtitles-exit-animation = 1;
+                                                    sub-preview.replay();
                                                     root.subtitles-settings-changed();
                                                 }
                                             }
@@ -4348,6 +4500,7 @@ export component AppWindow inherits Window {
                                                 interactive: !root.recording;
                                                 clicked => {
                                                     root.subtitles-exit-animation = 2;
+                                                    sub-preview.replay();
                                                     root.subtitles-settings-changed();
                                                 }
                                             }
@@ -4359,6 +4512,7 @@ export component AppWindow inherits Window {
                                                 interactive: !root.recording;
                                                 clicked => {
                                                     root.subtitles-exit-animation = 3;
+                                                    sub-preview.replay();
                                                     root.subtitles-settings-changed();
                                                 }
                                             }
